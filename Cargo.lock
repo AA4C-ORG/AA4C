@@ -101,6 +101,8 @@ name = "aa4c-wire"
 version = "0.0.0"
 dependencies = [
  "aa4c-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
