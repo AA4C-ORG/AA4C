@@ -126,11 +126,26 @@ impl StateStore {
     pub fn open(data_dir: &Path) -> Result<Self, StateError> {
         fs::create_dir_all(data_dir)?;
         let db_path = data_dir.join("state.redb");
-        let existed = db_path.exists();
-        let db = Database::create(&db_path).map_err(|e| StateError::Database(e.to_string()))?;
 
+        if db_path.exists()
+            && let Some(found) = probe_existing_schema_version(&db_path)?
+        {
+            if found > CURRENT_SCHEMA_VERSION {
+                return Err(StateError::UnsupportedSchemaVersion {
+                    found,
+                    max_supported: CURRENT_SCHEMA_VERSION,
+                });
+            }
+            if found < CURRENT_SCHEMA_VERSION {
+                // 此时探测句柄已关闭，Windows 强制文件锁已释放，备份升级前原样旧库。
+                let backup_path = db_path.with_extension(format!("redb.bak-v{found}"));
+                copy_file_with_parent(&db_path, &backup_path)?;
+            }
+        }
+
+        let db = Database::create(&db_path).map_err(|e| StateError::Database(e.to_string()))?;
         let mut store = Self { db, db_path };
-        store.ensure_tables_and_migrate(existed)?;
+        store.ensure_tables_and_stamp_version()?;
         Ok(store)
     }
 
@@ -153,13 +168,10 @@ impl StateStore {
             .map_err(|e| StateError::InvalidData(format!("bad schema_version: {e}")))
     }
 
-    /// 备份 `state.redb` 到指定路径（用于升级前或用户手动备份）。
-    pub fn backup_to(&self, dest: &Path) -> Result<(), StateError> {
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::copy(&self.db_path, dest)?;
-        Ok(())
+    /// 在未持有打开的 `StateStore` 时备份 `state.redb` 到指定路径（跨平台兼容 Windows 强制文件锁）。
+    pub fn backup_file(data_dir: &Path, dest: &Path) -> Result<(), StateError> {
+        let db_path = data_dir.join("state.redb");
+        copy_file_with_parent(&db_path, dest)
     }
 
     /// 压缩空闲页，回收大量删除后的空间（ADR 0006）。
@@ -491,17 +503,36 @@ impl StateStore {
         Ok(wtx)
     }
 
-    fn ensure_tables_and_migrate(&mut self, existed: bool) -> Result<(), StateError> {
-        // 先确保所有表存在。
+    fn ensure_tables_and_stamp_version(&mut self) -> Result<(), StateError> {
         let init_tx = self.begin_immediate_write()?;
-        let current_ver_str = {
-            let meta = init_tx
+        {
+            let mut meta = init_tx
                 .open_table(TABLE_META)
                 .map_err(|e| StateError::Database(e.to_string()))?;
-            let existing = meta
+            let needs_stamp = match meta
                 .get(META_KEY_SCHEMA_VERSION)
                 .map_err(|e| StateError::Database(e.to_string()))?
-                .map(|v| v.value().to_string());
+            {
+                None => true,
+                Some(raw) => {
+                    let found = raw
+                        .value()
+                        .parse::<u32>()
+                        .map_err(|e| StateError::InvalidData(format!("bad schema_version: {e}")))?;
+                    if found > CURRENT_SCHEMA_VERSION {
+                        return Err(StateError::UnsupportedSchemaVersion {
+                            found,
+                            max_supported: CURRENT_SCHEMA_VERSION,
+                        });
+                    }
+                    found < CURRENT_SCHEMA_VERSION
+                }
+            };
+            if needs_stamp {
+                let v = CURRENT_SCHEMA_VERSION.to_string();
+                meta.insert(META_KEY_SCHEMA_VERSION, v.as_str())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+            }
             let _ = init_tx
                 .open_table(TABLE_ME)
                 .map_err(|e| StateError::Database(e.to_string()))?;
@@ -523,55 +554,41 @@ impl StateStore {
             let _ = init_tx
                 .open_table(TABLE_SERVICES)
                 .map_err(|e| StateError::Database(e.to_string()))?;
-            existing
-        };
-        commit_tx(init_tx)?;
-
-        match current_ver_str {
-            None => {
-                // 全新库：写入当前版本号。
-                let wtx = self.begin_immediate_write()?;
-                {
-                    let mut meta = wtx
-                        .open_table(TABLE_META)
-                        .map_err(|e| StateError::Database(e.to_string()))?;
-                    let v = CURRENT_SCHEMA_VERSION.to_string();
-                    meta.insert(META_KEY_SCHEMA_VERSION, v.as_str())
-                        .map_err(|e| StateError::Database(e.to_string()))?;
-                }
-                commit_tx(wtx)?;
-            }
-            Some(ver_text) => {
-                let found = ver_text
-                    .parse::<u32>()
-                    .map_err(|e| StateError::InvalidData(format!("bad schema_version: {e}")))?;
-                if found > CURRENT_SCHEMA_VERSION {
-                    return Err(StateError::UnsupportedSchemaVersion {
-                        found,
-                        max_supported: CURRENT_SCHEMA_VERSION,
-                    });
-                }
-                if found < CURRENT_SCHEMA_VERSION {
-                    // 升级前自动备份旧数据库（ADR 0006）。
-                    if existed {
-                        let backup_path = self.db_path.with_extension(format!("redb.bak-v{found}"));
-                        self.backup_to(&backup_path)?;
-                    }
-                    let wtx = self.begin_immediate_write()?;
-                    {
-                        let mut meta = wtx
-                            .open_table(TABLE_META)
-                            .map_err(|e| StateError::Database(e.to_string()))?;
-                        let v = CURRENT_SCHEMA_VERSION.to_string();
-                        meta.insert(META_KEY_SCHEMA_VERSION, v.as_str())
-                            .map_err(|e| StateError::Database(e.to_string()))?;
-                    }
-                    commit_tx(wtx)?;
-                }
-            }
         }
-        Ok(())
+        commit_tx(init_tx)
     }
+}
+
+/// 只读探测已有数据库文件的 schema 版本，函数返回时关闭句柄释放文件锁。
+fn probe_existing_schema_version(db_path: &Path) -> Result<Option<u32>, StateError> {
+    let db = Database::open(db_path).map_err(|e| StateError::Database(e.to_string()))?;
+    let rtx = db
+        .begin_read()
+        .map_err(|e| StateError::Database(e.to_string()))?;
+    let table = match rtx.open_table(TABLE_META) {
+        Ok(table) => table,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(StateError::Database(e.to_string())),
+    };
+    let Some(raw) = table
+        .get(META_KEY_SCHEMA_VERSION)
+        .map_err(|e| StateError::Database(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let version = raw
+        .value()
+        .parse::<u32>()
+        .map_err(|e| StateError::InvalidData(format!("bad schema_version: {e}")))?;
+    Ok(Some(version))
+}
+
+fn copy_file_with_parent(src: &Path, dest: &Path) -> Result<(), StateError> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::copy(src, dest)?;
+    Ok(())
 }
 
 fn commit_tx(wtx: redb::WriteTransaction) -> Result<(), StateError> {
