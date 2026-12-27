@@ -1,7 +1,8 @@
 # 连接阶梯与中转站
 
-> 决定见 [ADR 0004](../../../docs/adr/0004-quic-only.md)（只用 QUIC）与
-> [ADR 0010](../../../docs/adr/0010-self-hosted-relays-only.md)（只用自建中转站）。
+> 决定见 [ADR 0004](../../../docs/adr/0004-quic-only.md)（直连只用 QUIC）、
+> [ADR 0010](../../../docs/adr/0010-self-hosted-relays-only.md)（只用自建中转站）与
+> [ADR 0022](../../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)（中转站保留极窄 TLS/TCP 回退，S12 实现）。
 
 ## 远程连接要解决两件事
 

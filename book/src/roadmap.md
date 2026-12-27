@@ -1,43 +1,53 @@
 # 路线图
 
-按**用户场景**切里程碑，每一步都在图形界面里交付、都能演示；完成标准是「真人用真设备做到了这件事」，并有对应的自动化测试守住。
+按**小步可验证模块 + 真实用户场景**切分推进。核心原则：
 
-| | 用户能做到什么 | 交付在 | 完成标准 |
-|---|---|---|---|
-| **M0 地基** | — | — | 见下 |
-| **M1 附近互传** | 同一 WiFi 里看到身边的人，发文件、文件夹、文字；附近的人点接收即可 | 桌面版 + `aa4c` | 两台真机局域网互发；测试台覆盖自动接收、确认、拒绝、冷却、续传 |
-| **M2 手机版** | 手机 ↔ 电脑互传；系统分享菜单「用 AA4C 发送」；相册选图 | Android | 真机：从相册分享到电脑、电脑发到手机 |
-| **M3 近场免安装** | 对方没装 App：共同网络里扫码收发；没有共同路由器时，按平台能力建立本地链路或使用系统直传 | 桌面版 + Android | iOS Safari、Android Chrome、微信内置浏览器在共同局域网都能收和传；Android 真机至少跑通一种无路由器本地链路；能力不可用、取消和权限拒绝都如实显示 |
-| **M4 我的设备与联系人** | 新设备扫码加入「我」；当面或邀请链接加联系人；一次性发送链接（接收方需安装）；跨网直连 / IPv6 / 端口映射 / 打洞；一键中转站与社交中转；连不上时给出原因和出路；agent 经 MCP 在我的设备之间直接收发 | 全部 | netsim 下「家 / 单位 / 手机」与「双方对称 NAT」场景全绿；真机清单走通；开始统计各档成功率；链接离线/过期/地址失效都给出真实原因；agent 经 MCP 把文件发到我的另一台设备，那台设备上的 agent 收到后接着处理，发给未授予的联系人被拒 |
-| **M5 共享空间与常开设备** | 建家庭 / 团队空间、共享文件夹、手机相册自动备份到 NAS；在手机或电脑上远程管理 NAS | 全部 + `aa4c` | 一家三口场景真机走通：两部手机的照片汇到 NAS，三人都能浏览 |
-| **M6 远程访问** | 在单位或外面 `ssh` 到自己的 NAS（直连或经自建中转站可达时）；用 SubnetDesk 或系统远程桌面控制自己的电脑 | 桌面版 + `aa4c` + Android | 见[远程访问](network/remote-access.md)的「M6 完成标准」|
-| **M7 iOS** | iPhone 加入以上全部 | iOS | 同 M2–M6 的 iOS 部分（远程访问在 iOS 上只作前台发起端）|
-| **M8 Skill 与插件** | AA4C Skill、Wasm 插件（归档规则）| `skills/aa4c` + 各外壳「更多」| skill 校验通过；恶意插件与越权意图全部被拒 |
-| **M9 发布** | 安装包、应用商店、Docker 镜像、aa4c.com 上线 | — | 一条命令或一次点击装好；NAS 上一个容器跑起中转站 |
+1. **每一步都能看到可运行结果**，并有自动化测试守住接缝，不长期停留在空壳或未集成的实验上。
+2. **先打实纯 Rust 内核与无界面闭环，再叠外壳与高复杂度扩展**：平台依赖重、实验成本高、测试环境复杂的项（桌面 UI 选型、中转站 TCP 回退、Android/iOS、分布式文件夹同步、Wasm 插件）按依赖关系放到对应前置阶段开工前验证，不阻塞核心内核落地。
 
-每个里程碑开工前，[待细化的问题](open-questions.md)里期限是它的条目必须已有结论（改了对应章节或写了 ADR）。
+## 已完成地基（S0）
 
-M6 不需要新的连接层：M4 的连接阶梯、中转站与 M5 的常开设备就是它的全部前提
-（[ADR 0017](../../docs/adr/0017-remote-access-by-service-forwarding.md)）。
+- 仓库骨架与门禁：本书、`AGENTS.md`、`GLOSSARY.md`、ADR；Cargo 工作区与 11 个分层 crate 骨架、`[workspace.lints]`、`xtask layers/deps`、三平台 CI（Linux / macOS / Windows + mdBook）。
+- 核心技术验证：原始公钥 QUIC（[ADR 0005](../../docs/adr/0005-raw-public-keys.md)，三平台 CI 通过）与默认隐私信标（[ADR 0015](../../docs/adr/0015-private-nearby-discovery.md)）。
+- 命令注册表骨架：`aa4c-types`、`aa4c-engine`（`CallerContext`、事件流、4 个骨架命令）、`aa4c commands --json`、`registry` / `panic_hunt` / `policy_hunt`。
+- 基础决定：Apache-2.0 许可证（[ADR 0019](../../docs/adr/0019-apache-2-license.md)）、redb（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md)）、cap-std（[ADR 0020](../../docs/adr/0020-cap-std-for-granted-roots.md)）、主设备分层与二次验证（[ADR 0021](../../docs/adr/0021-primary-devices-and-two-step-trust.md)）、中转站极窄 TLS/TCP 回退预留（[ADR 0022](../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）。
 
-## M0 地基
+## 阶段一：纯 Rust 内核与 CLI / MCP 闭环（S1–S7）
 
-1. 仓库骨架：本书、`AGENTS.md`、`GLOSSARY.md`、ADR（已完成）；Cargo 工作区与各 crate 空壳、`[workspace.lints]`、`xtask layers/deps`、三平台 CI。
-2. 四个实验，各自一个最小可运行程序，结论写回对应 ADR：
-   - **原始公钥 QUIC**：两端用 Ed25519 原始公钥完成 QUIC 握手并互相校验指纹，同时定下 rustls 的 crypto provider
-     （[ADR 0005](../../docs/adr/0005-raw-public-keys.md)）。
-   - **UniFFI + Android**：Rust 引擎在 Android 模拟器上跑起来，Kotlin 薄壳调用一个命令并收到事件（[ADR 0001](../../docs/adr/0001-rust-engine-native-mobile-shells.md)）。
-   - **桌面界面**：首页（附近与联系人）分别用 egui 和 Slint 做原型，离屏截图对比，按[桌面版](surfaces/desktop.md)的标准定案。
-   - **默认信标隐私**：用发现密钥做最小帧实验，抓包证明信标载荷没有稳定公开身份（包括真实条目数），测出 100 个联系人时的
-     填充档位、大小与发现延迟上限（[ADR 0015](../../docs/adr/0015-private-nearby-discovery.md)）。
-3. 选型：redb（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md)）与 cap-std（[ADR 0020](../../docs/adr/0020-cap-std-for-granted-roots.md)）
-   已定，两条 ADR 各带 M0 验证条件，须在 M0 内做完；首份依赖清单（`cargo xtask deps`）随引入的依赖生成。
-4. 命令注册表、`CallerContext` 与事件流的骨架；`aa4c commands --json` 能列出命令描述；MCP 的目标/路径/字节预算越权测试先于真实发送。
-5. 自动门禁骨架：`xtask layers/deps`、文档构建与链接检查、skill 校验、三平台 CI。
-6. 许可证已定为 Apache-2.0（[ADR 0019](../../docs/adr/0019-apache-2-license.md)）。
+每一步都是纯 Rust、可独立运行自动化测试的模块，不依赖手机 SDK、GUI 框架或真实路由器。
 
-M0 的全部任务以本节为准，其他章节写到「M0」时都应能在这里找到。近场平台能力矩阵不进 M0，放到 M3 开工前
-（[近场交付](network/proximity.md)）。
+| 步骤 | 模块与内容 | 可见结果与完成标准 |
+|---|---|---|
+| **S1 身份与信任核心** | `aa4c-id`：身份根、主设备清单（`PrimaryEpoch`）、主设备/普通设备证书、多主设备 2-of-N 二次验证、吊销、核对码、确定性二进制签名布局（[ADR 0021](../../docs/adr/0021-primary-devices-and-two-step-trust.md)）| 纯计算单元测试全绿；覆盖「单设备上手」「普通设备失窃无权签发/吊销」「2 台主设备下失窃 1 台无法独自吊销其他主设备」「身份根强制吊销」与畸形字节拒绝 |
+| **S2 线路协议编解码** | `aa4c-wire`：4 字节长度前缀 JSON 帧、版本协商、`hello` / `send.*` / `file.*` / `cancel` / `tunnel.*` / `cmd.*` 消息编解码与上限检查 | 往返测试 + 敌意畸形/超限帧拒绝测试全绿 |
+| **S3 本地状态与沙箱文件根** | `aa4c-state`（`redb` 核心表强持久化、强杀恢复、升级备份、`config.toml` 原子读写、密钥与发现密钥擦除）+ `cap-std` 封装 `GrantedRoot` 并对齐命令路径契约（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md)、[ADR 0020](../../docs/adr/0020-cap-std-for-granted-roots.md)）| 三平台 CI 跑通 `cap-std` 越权/符号链接/Windows 设备名测试；`redb` 强杀恢复与删除联系人擦除发现密钥测试全绿 |
+| **S4 本地发现与 QUIC 收口** | `aa4c-net`：将 `experiments/raw-quic` 与 `experiments/beacon` 收口为生产模块并删除实验目录；补齐 `hello` 证书链验签、关系判定、双栈监听与优雅关停 | 进程内多设备回环自动发现并建立双向认证 QUIC 连接，关停无端口/线程泄漏 |
+| **S5 文件与文字传输** | `aa4c-files`：文件/文件夹/文字发送与接收、路径净化、BLAKE3 流式校验、`.aa4c-part` 4 MiB 续传、`send.done` 半关闭收尾、显式取消与拒绝冷却 | 进程内测试覆盖自动接收、确认、拒绝、冷却、断线续传、取消清理 |
+| **S6 引擎异步编排与局域网互传** | `aa4c-engine` + `apps/aa4c`：异步运行时与统一关停、打通纵向切片 `nearby.list` → `send.files` → `inbox.accept` → `transfer.done`；补齐 `xtask commands/docs/skills` | 两台真机经 `aa4c` 局域网互传文件、文件夹与文字；多设备测试台全绿 |
+| **S7 我的设备、联系人与 MCP** | `aa4c-engine` + `apps/aa4c`：加入我的设备（普通设备 / 主设备）、当面加联系人、多主设备二次验证命令、`aa4c mcp`、跨设备 `devices.run`（[ADR 0018](../../docs/adr/0018-agents-act-directly-across-my-devices.md)）| AI agent 经 MCP 把文件发到我的另一台设备并在对端触发处理；越权目标、越界路径、超字节预算与 trust 越权全被拒 |
+
+## 阶段二：跨网连接、远程访问与桌面版（S8–S10）
+
+| 步骤 | 模块与内容 | 可见结果与完成标准 |
+|---|---|---|
+| **S8 跨网连接阶梯与 UDP 中转站** | 公网 IPv6 / IPv4、假后端 UPnP、打洞、自建中转站（UDP 汇合与 circuit 转发、社交中转、链接担保）、邀请链接、一次性发送链接、`netsim` 模拟台 | `netsim` 下「家 / 单位 / 手机」与「双方对称 NAT」场景全绿；真机跨网互传成功；离线/过期/不可达全部给出真实原因 |
+| **S9 远程访问（服务转发）** | `services.publish`、`tunnel.open`、`aa4c connect`（`ssh ProxyCommand`）、`aa4c ssh-config`（[ADR 0017](../../docs/adr/0017-remote-access-by-service-forwarding.md)）| 跨网 `ssh nas` 与 SubnetDesk 本地端口转发在直连/打洞/中转档位跑通；被吊销设备立即断连 |
+| **S10 桌面版外壳** | `apps/aa4c-desktop`：开工前完成 egui vs Slint 最小原型对比定案（[open-questions.md #14](open-questions.md)）；交付四页主界面、托盘、拖放、系统通知 | 三平台桌面版真机可日常使用；离屏截图走查通过；界面动作 100% 映射到 `aa4c commands` |
+
+## 阶段三：免安装、TCP 回退、移动端与高复杂度扩展（S11–S16）
+
+以下每一项均边界独立，按需推进，不拖慢核心可用版本。
+
+| 步骤 | 内容 | 开工前验证与完成标准 |
+|---|---|---|
+| **S11 扫码收发页（Web drop）** | 局域网临时 HTTP 网页收发 | iOS Safari、Android Chrome、微信内置浏览器在共同局域网都能收和传 |
+| **S12 中转站 TLS/TCP 回退** | 仅为中转站增加极窄的 TLS 1.3 over TCP 回退通道（[ADR 0022](../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）| `netsim` 屏蔽全部 UDP 时可经自建中转站 TCP 回退完成传输与 SSH 转发，队列丢包有上限 |
+| **S13 Android 与近场交付** | 开工前完成 UniFFI + Android 模拟器验证与近场平台能力矩阵；交付 Android 薄壳、系统分享菜单、相册选图、无路由器本地链路与系统直传 | 真机相册分享到电脑、电脑发到手机；至少跑通一种无路由器本地链路；权限拒绝与取消如实显示 |
+| **S14 共享空间与常开设备备份** | 开工前完成 `redb` 百万级 `folder_index` 压测与 `compact()` 验证（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md) 剩余条件）；交付空间成员链、共享文件夹同步、回收站与冲突策略、相册自动备份与远程管理 NAS | 一家三口场景真机走通：两部手机照片汇到 NAS，三人都能浏览 |
+| **S15 iOS 版** | iPhone 薄壳接入以上能力（远程访问只作前台发起端）| 真机走通收发、联系人、空间与前台发起远程访问 |
+| **S16 Wasm 插件与正式发布** | `aa4c-plugins`（`wasmi` 沙箱、归档示例）、`skills/aa4c` 完整校验、安装包、应用商店、Docker 镜像、`aa4c.com` 静态站上线 | 恶意插件与越权意图全被拒；一条命令或一次点击装好；NAS 一个容器跑起中转站 |
+
+每个步骤开工前，[待细化的问题](open-questions.md)里期限是它的条目必须已有结论（改了对应章节或写了 ADR）。
 
 ## 第一代的状态
 

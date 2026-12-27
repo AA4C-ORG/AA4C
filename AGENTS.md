@@ -5,8 +5,8 @@ AA4C 是一个让人与人之间、设备与设备之间直接传文件，并让
 （[ADR 0018](docs/adr/0018-agents-act-directly-across-my-devices.md)）。
 一个 Rust 引擎，配桌面版、手机版、无界面版 `aa4c`、扫码收发页四个外壳。
 
-**当前阶段：设计。** 还没有代码。在 [book/src/roadmap.md](book/src/roadmap.md) 的 M0 开始之前，
-不要写产品代码；改动只针对文档。
+**当前阶段：分模块实现（从 S1 起按 [book/src/roadmap.md](book/src/roadmap.md) 推进）。**
+地基骨架、命令注册表原型与核心网络/信标实验（S0）已完成。每步只落地当前模块的纵向切片与自动化测试，不越界堆功能。
 
 ## 先读
 

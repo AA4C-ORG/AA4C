@@ -6,14 +6,14 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
 全部功能都通过命令行与 MCP 开放；在你信任的设备之间，agent 不用先配置就能收发文件、操作另一台设备。
 
-[![Status: design](https://img.shields.io/badge/status-design-orange)](book/src/roadmap.md)
+[![Status: early implementation](https://img.shields.io/badge/status-early%20implementation-blue)](book/src/roadmap.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
 [![Agents: CLI + MCP](https://img.shields.io/badge/agents-CLI%20%2B%20MCP-6f42c1)](book/src/surfaces/agents.md)
 [![Docs: design book](https://img.shields.io/badge/docs-design%20book-blue)](book/src/SUMMARY.md)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> 项目处于**设计阶段**：仓库目前只有设计文档，还没有可运行的代码和安装包。实现按[路线图](book/src/roadmap.md)推进，欢迎参与设计讨论。
+> 项目处于**早期分模块实现阶段**：设计书、ADR、工作区骨架、命令注册表原型与 QUIC/信标核心实验（S0）已完成，正按[路线图](book/src/roadmap.md)逐模块落地纯 Rust 引擎与外壳，尚未发布安装包。
 
 ## 目录
 
@@ -125,18 +125,12 @@ mdbook serve book
 
 ## 路线图
 
-| 里程碑 | 内容 |
+| 阶段 | 内容 |
 |---|---|
-| M0 | 地基：关键技术实验、命令注册表骨架、CI 门禁 |
-| M1 | 附近互传（桌面版、命令行）|
-| M2 | Android 版 |
-| M3 | 近场免安装：扫码收发与系统直传 |
-| M4 | 我的设备、联系人、跨网连接与中转站；MCP 与 agent 跨设备收发 |
-| M5 | 共享空间与常开设备 |
-| M6 | 远程访问 |
-| M7 | iOS 版 |
-| M8 | Skill 与插件 |
-| M9 | 发布 |
+| S0（已完成） | 地基：工作区骨架、分层/依赖门禁、三平台 CI、命令注册表原型、原始公钥 QUIC 与隐私信标实验 |
+| S1–S7 | 纯 Rust 内核与无界面闭环：身份与主设备二次验证 → 线路协议 → 本地状态与 `cap-std` 文件根 → 发现与 QUIC 收口 → 文件传输 → 局域网互传 → 我的设备/联系人与 MCP |
+| S8–S10 | 跨网连接阶梯与 UDP 自建中转站、远程访问（SSH / 远程桌面服务转发）、桌面版外壳 |
+| S11–S16 | 扫码收发页、中转站极窄 TLS/TCP 回退、Android 与近场交付、共享空间与同步、iOS、Wasm 插件与正式发布 |
 
 每个里程碑以「真人在真设备上完成场景」加自动化测试为完成标准，详见[路线图](book/src/roadmap.md)。
 
