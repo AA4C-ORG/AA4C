@@ -41,6 +41,11 @@ serde_json = "1"
 blake3 = { version = "1", default-features = false, features = ["pure"] }
 ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
 getrandom = "0.3"
+zeroize = { version = "1", default-features = false }
+redb = "2.6"
+cap-std = "4.0"
+cap-fs-ext = "4.0"
+toml = "1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

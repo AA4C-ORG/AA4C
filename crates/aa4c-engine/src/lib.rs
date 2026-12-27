@@ -8,5 +8,5 @@ mod engine;
 mod events;
 mod policy;
 
-pub use context::{CallerContext, Origin, Scope};
+pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};

@@ -1,4 +1,4 @@
-//! `send.*`：先只做授权，真实发送在 M1。授权通过后返回 `unsupported`。
+//! `send.*`：完成目标、句柄级文件根与字节预算授权；真实发送在 S5/S6 接入。
 
 use aa4c_types::{CommandDescriptor, CommandError, Effect, PathAccess, Tier};
 use serde::Deserialize;
@@ -7,26 +7,15 @@ use serde_json::{Value, json};
 use super::describe;
 use crate::context::CallerContext;
 use crate::engine::{Command, Engine, Session};
-use crate::policy;
+use crate::policy::{self, PathSpec};
 
 /// 单次请求最多带多少个路径。
 const MAX_PATHS: usize = 1000;
 
-fn check_target(ctx: &CallerContext, to: &str) -> Result<(), CommandError> {
-    if ctx.allowed_targets.allows(&to.to_string()) {
-        Ok(())
-    } else {
-        Err(
-            CommandError::permission_denied("target was not granted to this session")
-                .with_hint("ask the user to grant it with --allow-to"),
-        )
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendFiles {
-    paths: Vec<String>,
+    paths: Vec<PathSpec>,
     to: String,
 }
 
@@ -52,17 +41,11 @@ impl Command for SendFilesCommand {
 
     fn authorize(&self, ctx: &CallerContext, params: &Value) -> Result<(), CommandError> {
         let parsed = Self::parse(params)?;
-        check_target(ctx, &parsed.to)?;
+        policy::check_target(ctx, &parsed.to)?;
         let mut total: u64 = 0;
-        for path in &parsed.paths {
-            let meta = policy::check_read(ctx, path)?;
-            if !meta.is_file() {
-                // Directories and links need recursive accounting; not before M1.
-                return Err(CommandError::unsupported(
-                    "only regular files are supported so far",
-                ));
-            }
-            total = total.saturating_add(meta.len());
+        for spec in &parsed.paths {
+            let len = policy::check_read_file_len(ctx, spec)?;
+            total = total.saturating_add(len);
         }
         if let Some(budget) = ctx.max_send_bytes
             && total > budget
@@ -70,6 +53,14 @@ impl Command for SendFilesCommand {
             return Err(
                 CommandError::permission_denied("request exceeds the byte budget")
                     .with_hint("ask the user to raise it with --max-send-bytes"),
+            );
+        }
+        if let Some(session_budget) = ctx.max_session_send_bytes
+            && total > session_budget
+        {
+            return Err(
+                CommandError::permission_denied("request exceeds the session byte budget")
+                    .with_hint("start a new session or raise the session budget"),
             );
         }
         Ok(())
@@ -100,7 +91,7 @@ impl Command for SendTextCommand {
     fn authorize(&self, ctx: &CallerContext, params: &Value) -> Result<(), CommandError> {
         let parsed = SendText::deserialize(params)
             .map_err(|e| CommandError::invalid_params(e.to_string()))?;
-        check_target(ctx, &parsed.to)
+        policy::check_target(ctx, &parsed.to)
     }
 
     fn run(&self, _: &Session, _: &CallerContext, _: &Value) -> Result<Value, CommandError> {
@@ -120,7 +111,25 @@ pub(super) fn register(engine: &mut Engine) {
             "required": ["paths", "to"],
             "additionalProperties": false,
             "properties": {
-                "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_PATHS},
+                "paths": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_PATHS,
+                    "items": {
+                        "oneOf": [
+                            {
+                                "type": "object",
+                                "required": ["root", "path"],
+                                "additionalProperties": false,
+                                "properties": {
+                                    "root": {"type": "string"},
+                                    "path": {"type": "string"}
+                                }
+                            },
+                            {"type": "string"}
+                        ]
+                    }
+                },
                 "to": {"type": "string"}
             }
         }),

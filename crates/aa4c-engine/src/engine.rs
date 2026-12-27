@@ -46,8 +46,13 @@ const RESERVED_PARAM_KEYS: &[&str] = &[
     "read_roots",
     "write_roots",
     "allowed_targets",
+    "allow_my_devices",
+    "allow_share",
+    "allow_tunnel",
     "max_send_bytes",
+    "max_session_send_bytes",
     "request_id",
+    "deadline_epoch_ms",
 ];
 
 #[derive(Default)]

@@ -1,56 +1,109 @@
-//! 授权检查：根目录、目标、字节预算。命令的 `authorize` 调用这里，不各自实现。
+//! 授权检查：句柄级根目录沙箱、目标与字节预算（ADR 0018 / ADR 0020）。
+//!
+//! 在受限上下文（MCP / 插件 / 跨设备调用）下，彻底禁用 `std::fs` 按路径访问，
+//! 所有文件检查与打开一律经 [`aa4c_state::GrantedRoot`] 预打开目录句柄完成。
 
 use std::fs;
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::Path;
 
-use aa4c_types::CommandError;
+use aa4c_state::StateError;
+use aa4c_types::{CommandError, ErrorCode};
+use serde::Deserialize;
 
-use crate::context::{CallerContext, Scope};
+use crate::context::{CallerContext, RootScope};
 
-/// 检查 `path` 可被读取，返回其元数据（不跟随符号链接）。
+/// 命令参数中的文件路径表达：
+/// - 受限上下文（MCP）只接受 `{"root": "<id>", "path": "<rel>"}`；
+/// - 非受限上下文（CLI / UI）接受本机路径字符串或上述对象。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PathSpec {
+    Rooted { root: String, path: String },
+    Raw(String),
+}
+
+/// 校验发送目标是否在当前调用上下文允许范围内（ADR 0018）。
 ///
-/// 受限上下文要求：绝对路径、不含 `..`、落在某个授权根之下，且根以下的每一级都不是符号链接。
-/// 这是词法 + 逐级检查，仍有检查与使用之间的竞态；M0 选定 `cap-std` 或 `openat` 后改为相对根目录句柄打开
-/// （见 book/src/surfaces/agents.md）。
-pub(crate) fn check_read(ctx: &CallerContext, path: &str) -> Result<fs::Metadata, CommandError> {
-    let path = Path::new(path);
-    if let Scope::Only(roots) = &ctx.read_roots {
-        check_under_roots(roots.iter(), path)?;
+/// 约定：以 `"my:"` 前缀标识「我的设备」（待 S7 接入真实设备表后由设备指纹解析）；
+/// 其他目标按联系人授权名单检查。
+pub(crate) fn check_target(ctx: &CallerContext, to: &str) -> Result<(), CommandError> {
+    if to.is_empty() {
+        return Err(CommandError::invalid_params("target cannot be empty"));
     }
-    fs::symlink_metadata(path).map_err(|e| match e.kind() {
+    if let Some(dev_name) = to.strip_prefix("my:") {
+        if dev_name.is_empty() {
+            return Err(CommandError::invalid_params(
+                "device target cannot be empty",
+            ));
+        }
+        if ctx.allowed_targets.allows_my_device() {
+            return Ok(());
+        }
+        return Err(CommandError::permission_denied(
+            "sending to my devices is disabled in this session",
+        )
+        .with_hint("remove --no-my-devices to allow acting across your own devices"));
+    }
+
+    if ctx.allowed_targets.allows_contact(to) {
+        Ok(())
+    } else {
+        Err(
+            CommandError::permission_denied("target was not granted to this session")
+                .with_hint("ask the user to grant it with --allow-to"),
+        )
+    }
+}
+
+/// 检查 `spec` 可被读取，返回普通文件的字节长度。
+///
+/// 受限上下文完全走 `cap-std` 预打开目录句柄，绝不调用 `std::fs` 按路径打开。
+pub(crate) fn check_read_file_len(
+    ctx: &CallerContext,
+    spec: &PathSpec,
+) -> Result<u64, CommandError> {
+    match (&ctx.read_roots, spec) {
+        (RootScope::Granted(roots), PathSpec::Rooted { root, path }) => {
+            let Some(handle) = roots.get(root) else {
+                return Err(denied_root());
+            };
+            handle.file_len(path).map_err(map_state_error)
+        }
+        (RootScope::Granted(_), PathSpec::Raw(_)) => Err(denied_root()),
+        (RootScope::Unrestricted, PathSpec::Raw(raw)) => {
+            let meta = fs::symlink_metadata(Path::new(raw)).map_err(map_io_error)?;
+            if !meta.is_file() {
+                return Err(CommandError::unsupported(
+                    "only regular files are supported so far",
+                ));
+            }
+            Ok(meta.len())
+        }
+        (RootScope::Unrestricted, PathSpec::Rooted { .. }) => Err(CommandError::invalid_params(
+            "rooted path requires a granted root id",
+        )),
+    }
+}
+
+fn denied_root() -> CommandError {
+    CommandError::permission_denied("path is outside the granted read roots")
+        .with_hint("pass {root, path} relative to a directory granted with --read-root")
+}
+
+fn map_state_error(err: StateError) -> CommandError {
+    match err {
+        StateError::SandboxDenied(_) => denied_root(),
+        StateError::NotFound(_) => CommandError::not_found("no such file"),
+        StateError::InvalidData(_) => CommandError::invalid_params("invalid path"),
+        _ => CommandError::new(ErrorCode::Io, "cannot read file"),
+    }
+}
+
+fn map_io_error(err: io::Error) -> CommandError {
+    match err.kind() {
         io::ErrorKind::NotFound => CommandError::not_found("no such file"),
         io::ErrorKind::InvalidInput => CommandError::invalid_params("invalid path"),
-        _ => CommandError::new(aa4c_types::ErrorCode::Io, "cannot read file"),
-    })
-}
-
-fn denied() -> CommandError {
-    CommandError::permission_denied("path is outside the granted read roots")
-        .with_hint("ask the user to grant the directory with --read-root")
-}
-
-fn check_under_roots<'a>(
-    roots: impl Iterator<Item = &'a PathBuf>,
-    path: &Path,
-) -> Result<(), CommandError> {
-    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(denied());
+        _ => CommandError::new(ErrorCode::Io, "cannot read file"),
     }
-    let Some((root, below)) = roots
-        .filter_map(|root| path.strip_prefix(root).ok().map(|below| (root, below)))
-        .next()
-    else {
-        return Err(denied());
-    };
-    let mut current = root.clone();
-    for component in below.components() {
-        current.push(component);
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.file_type().is_symlink() => return Err(denied()),
-            // A missing or unreadable component is reported by the caller as not_found / io.
-            _ => {}
-        }
-    }
-    Ok(())
 }
