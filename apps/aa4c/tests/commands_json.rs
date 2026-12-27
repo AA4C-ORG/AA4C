@@ -37,3 +37,31 @@ fn unknown_subcommand_is_a_usage_error() {
     let output = aa4c(&["frobnicate"]);
     assert_eq!(output.status.code(), Some(2));
 }
+
+#[test]
+fn run_command_returns_json_and_stable_exit_codes() {
+    let ok = aa4c(&["run", "status.show", "--json"]);
+    assert_eq!(ok.status.code(), Some(0));
+    let val: serde_json::Value = serde_json::from_slice(&ok.stdout).unwrap();
+    assert!(val["version"].is_string());
+
+    // 找不到命令 -> 退出码 3
+    let nf = aa4c(&["run", "no.such.command", "--json"]);
+    assert_eq!(nf.status.code(), Some(3));
+    let err: serde_json::Value = serde_json::from_slice(&nf.stdout).unwrap();
+    assert_eq!(err["error"]["code"], "not_found");
+
+    // 信任级命令（devices.revoke）CLI 权限不足 -> 退出码 5
+    let denied = aa4c(&[
+        "run",
+        "devices.revoke",
+        "--params",
+        r#"{"device":"abc"}"#,
+        "--json",
+    ]);
+    assert_eq!(denied.status.code(), Some(5));
+
+    // 无效 JSON 参数 -> 退出码 2
+    let bad_json = aa4c(&["run", "status.show", "--params", "{bad", "--json"]);
+    assert_eq!(bad_json.status.code(), Some(2));
+}

@@ -13,8 +13,6 @@ members = [
     "apps/aa4c-desktop",
     "ffi/aa4c-mobile",
     "xtask",
-    "experiments/raw-quic",
-    "experiments/beacon",
 ]
 
 [workspace.package]
@@ -38,6 +36,19 @@ aa4c-engine = { path = "crates/aa4c-engine" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+getrandom = "0.3"
+zeroize = { version = "1", default-features = false }
+redb = "2.6"
+cap-std = "4.0"
+cap-fs-ext = "4.0"
+toml = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+socket2 = "0.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "io-util", "io-std", "sync"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

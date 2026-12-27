@@ -27,6 +27,9 @@ jobs:
       - run: cargo test --workspace
       - run: cargo xtask layers
       - run: cargo xtask deps
+      - run: cargo xtask commands
+      - run: cargo xtask docs
+      - run: cargo xtask skills
 
   docs:
     runs-on: ubuntu-latest

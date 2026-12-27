@@ -21,8 +21,8 @@
 | [0001](0001-rust-engine-native-mobile-shells.md) | Rust 引擎 + 原生手机薄壳，不用 webview | 已接受 |
 | [0002](0002-person-device-contact-space.md) | 人 · 设备 · 联系人 · 空间，不要账号 | 已接受 |
 | [0003](0003-stranger-send-and-receive-mode.md) | 附近的人一次性发送与接收模式 | 已接受 |
-| [0004](0004-quic-only.md) | 只用 QUIC | 已接受 |
-| [0005](0005-raw-public-keys.md) | 原始公钥代替 X.509 | 已接受（macOS 实测，三平台待 CI）|
+| [0004](0004-quic-only.md) | 只用 QUIC（直连维持；中转站 TCP 回退由 ADR 0022 补充） | 已接受 |
+| [0005](0005-raw-public-keys.md) | 原始公钥代替 X.509 | 已接受（三平台 CI 已过）|
 | [0006](0006-redb-not-sqlite.md) | redb + config.toml 代替 SQLite | 已接受（附 M0 验证条件）|
 | [0007](0007-json-control-messages.md) | 线路控制消息用 JSON | 已接受 |
 | [0008](0008-wasm-plugins-not-lua.md) | 插件用 wasmi，不用 Lua | 已接受 |
@@ -38,3 +38,5 @@
 | [0018](0018-agents-act-directly-across-my-devices.md) | Agent 在我的设备之间直接动手 | 已接受 |
 | [0019](0019-apache-2-license.md) | 许可证用 Apache-2.0 | 已接受 |
 | [0020](0020-cap-std-for-granted-roots.md) | 授予的文件根用 cap-std，不自研 openat 沙箱 | 已接受（附 M0 验证条件）|
+| [0021](0021-primary-devices-and-two-step-trust.md) | 主设备分层与多主设备二次验证 | 已接受 |
+| [0022](0022-narrow-tcp-fallback-for-relay-only.md) | 仅为中转站保留极窄的 TLS/TCP 回退通道 | 已接受（延后实现）|
