@@ -1,0 +1,822 @@
+//! 桌面端可序列化视图模型与瘦壳命令适配器（book/src/surfaces/desktop.md）。
+//!
+//! 原则：
+//! - 所有状态变更与读取都通过 `Engine::run(&CallerContext::ui(true), ...)` 完成；
+//! - 视图模型可完整序列化为 JSON，便于自动化检查与回归；
+//! - 文案面向普通人，不出现技术黑话，失败时给出原因与可做的事。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+use aa4c_engine::{CallerContext, Engine};
+use aa4c_types::{CommandError, Event};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::actions::DesktopAction;
+
+/// 桌面版四项主导航（book/src/surfaces/desktop.md）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavPage {
+    Home,
+    Inbox,
+    Spaces,
+    Settings,
+}
+
+impl NavPage {
+    pub fn title_zh(self) -> &'static str {
+        match self {
+            Self::Home => "首页",
+            Self::Inbox => "收到的",
+            Self::Spaces => "空间",
+            Self::Settings => "设置",
+        }
+    }
+
+    pub fn subtitle_zh(self) -> &'static str {
+        match self {
+            Self::Home => "附近的人、联系人与我的设备",
+            Self::Inbox => "待确认的请求与已收到的内容",
+            Self::Spaces => "家庭与团队共享文件夹",
+            Self::Settings => "名字、接收模式、中转站与安全",
+        }
+    }
+}
+
+/// 提示横幅严重程度。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BannerKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+/// 顶部可见反馈横幅（失败时展示「原因 + 建议」）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackBanner {
+    pub kind: BannerKind,
+    pub title: String,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+/// 桌面通知记录（对应系统通知事件，可审计、可测试）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopNotification {
+    pub title: String,
+    pub body: String,
+    pub event_kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceCardVm {
+    pub device_hex: String,
+    pub short_id: String,
+    pub name: String,
+    pub platform: String,
+    pub role: String,
+    pub is_self: bool,
+    pub revoked: bool,
+    pub connection_tier: Option<String>,
+    pub connection_label: String,
+    pub has_addr: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactCardVm {
+    pub short_id: String,
+    pub remark: String,
+    pub auto_accept: bool,
+    pub allow_social_relay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NearbyCardVm {
+    pub device_hex: String,
+    pub short_id: String,
+    pub display_name: String,
+    pub relation: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingInboxVm {
+    pub transfer_id: String,
+    pub from_device: String,
+    pub relation: String,
+    pub files: Vec<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceivedInboxVm {
+    pub transfer_id: String,
+    pub from_device: String,
+    pub relation: String,
+    pub status: String,
+    pub files: Vec<String>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferVm {
+    pub id: String,
+    pub direction: String,
+    pub peer_device: String,
+    pub status: String,
+    pub files: Vec<String>,
+    pub text: Option<String>,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceVm {
+    pub name: String,
+    pub target_addr: String,
+    pub max_connections: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelVm {
+    pub id: String,
+    pub device: String,
+    pub service: String,
+    pub local_addr: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayVm {
+    pub enabled: bool,
+    pub control_addr: String,
+    pub data_addr: String,
+    pub reachability_note: String,
+    pub max_bandwidth_mbps: u32,
+    pub active_circuits: u64,
+    pub total_bytes_forwarded: u64,
+    pub registered_peers: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendTarget {
+    pub target_id: String,
+    pub display_name: String,
+    pub category_zh: String,
+}
+
+/// 可完整序列化的桌面视图模型快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopViewModel {
+    pub active_page: NavPage,
+    pub device_name: String,
+    pub receive_mode: String,
+    pub save_to: String,
+    pub remote_enabled: bool,
+    pub port_mapping_enabled: bool,
+    pub close_to_tray: bool,
+    pub launch_at_login: bool,
+    pub devices: Vec<DeviceCardVm>,
+    pub contacts: Vec<ContactCardVm>,
+    pub nearby: Vec<NearbyCardVm>,
+    pub pending_inbox: Vec<PendingInboxVm>,
+    pub received_inbox: Vec<ReceivedInboxVm>,
+    pub transfers: Vec<TransferVm>,
+    pub services: Vec<ServiceVm>,
+    pub tunnels: Vec<TunnelVm>,
+    pub relay: RelayVm,
+    pub selected_target: Option<SendTarget>,
+    pub staged_files: Vec<PathBuf>,
+    pub draft_text: String,
+    pub draft_file_input: String,
+    pub draft_device_name: String,
+    pub draft_invite_link_input: String,
+    pub draft_share_link_input: String,
+    pub draft_service_name: String,
+    pub draft_service_addr: String,
+    pub last_generated_invite: Option<String>,
+    pub last_generated_share: Option<String>,
+    pub last_recovery_code: Option<String>,
+    pub banner: Option<FeedbackBanner>,
+    pub notifications: Vec<DesktopNotification>,
+    pub loaded_cjk_font: Option<String>,
+}
+
+impl Default for DesktopViewModel {
+    fn default() -> Self {
+        Self {
+            active_page: NavPage::Home,
+            device_name: "AA4C 设备".to_string(),
+            receive_mode: "contacts_only".to_string(),
+            save_to: "Downloads/AA4C".to_string(),
+            remote_enabled: true,
+            port_mapping_enabled: true,
+            close_to_tray: true,
+            launch_at_login: true,
+            devices: Vec::new(),
+            contacts: Vec::new(),
+            nearby: Vec::new(),
+            pending_inbox: Vec::new(),
+            received_inbox: Vec::new(),
+            transfers: Vec::new(),
+            services: Vec::new(),
+            tunnels: Vec::new(),
+            relay: RelayVm::default(),
+            selected_target: None,
+            staged_files: Vec::new(),
+            draft_text: String::new(),
+            draft_file_input: String::new(),
+            draft_device_name: String::new(),
+            draft_invite_link_input: String::new(),
+            draft_share_link_input: String::new(),
+            draft_service_name: "ssh".to_string(),
+            draft_service_addr: "127.0.0.1:22".to_string(),
+            last_generated_invite: None,
+            last_generated_share: None,
+            last_recovery_code: None,
+            banner: None,
+            notifications: Vec::new(),
+            loaded_cjk_font: None,
+        }
+    }
+}
+
+/// 桌面外壳控制器：持有引擎引用、事件订阅与视图模型，所有业务操作一律走命令注册表。
+pub struct DesktopController {
+    engine: Arc<Engine>,
+    events_rx: Receiver<Event>,
+    pub vm: DesktopViewModel,
+}
+
+impl std::fmt::Debug for DesktopController {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DesktopController")
+            .field("active_page", &self.vm.active_page)
+            .field("device_name", &self.vm.device_name)
+            .finish_non_exhaustive()
+    }
+}
+
+impl DesktopController {
+    pub fn new(engine: Arc<Engine>) -> Self {
+        let events_rx = engine.subscribe();
+        let mut controller = Self {
+            engine,
+            events_rx,
+            vm: DesktopViewModel::default(),
+        };
+        controller.refresh_all();
+        controller.vm.draft_device_name = controller.vm.device_name.clone();
+        controller
+    }
+
+    /// 通过引擎命令注册表执行一个桌面动作（唯一业务入口）。
+    pub fn invoke(&mut self, action: DesktopAction, params: Value) -> Result<Value, CommandError> {
+        let ctx = CallerContext::ui(true);
+        let res = self.engine.run(&ctx, action.command_id(), params);
+        if let Err(ref err) = res {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Error,
+                title: "操作未完成".to_string(),
+                detail: err.message.clone(),
+                suggestion: err.hint.clone(),
+            });
+        }
+        res
+    }
+
+    /// 从引擎事件流拉取异步通知（收到请求、传输完成、传输失败、中转状态变化）。
+    pub fn poll_events(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(ev) = self.events_rx.try_recv() {
+            changed = true;
+            match ev.kind.as_str() {
+                "inbox.request" => {
+                    let from = ev
+                        .data
+                        .get("from_device")
+                        .and_then(Value::as_str)
+                        .unwrap_or("其他设备");
+                    self.push_notification(
+                        "收到新的发送请求",
+                        format!("来自 {from}，请在「收到的」页面确认接收或拒绝。"),
+                        &ev.kind,
+                    );
+                }
+                "transfer.done" => {
+                    self.push_notification(
+                        "传输已完成",
+                        "文件已校验并保存完毕。".to_string(),
+                        &ev.kind,
+                    );
+                }
+                "transfer.failed" => {
+                    let msg = ev
+                        .data
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("请检查对方设备是否在线");
+                    self.push_notification("传输未完成", msg.to_string(), &ev.kind);
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Warning,
+                        title: "传输未完成".to_string(),
+                        detail: msg.to_string(),
+                        suggestion: Some(
+                            "确认对方设备在线，或在设置中开启常开中转站以便跨网连接".to_string(),
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if changed {
+            self.refresh_all();
+        }
+        changed
+    }
+
+    fn push_notification(&mut self, title: &str, body: String, event_kind: &str) {
+        self.vm.notifications.insert(
+            0,
+            DesktopNotification {
+                title: title.to_string(),
+                body,
+                event_kind: event_kind.to_string(),
+            },
+        );
+        self.vm.notifications.truncate(20);
+    }
+
+    /// 刷新全部四个页面所需快照（全部走只读命令）。
+    pub fn refresh_all(&mut self) {
+        let ctx = CallerContext::ui(true);
+
+        if let Ok(status) =
+            self.engine
+                .run(&ctx, DesktopAction::RefreshStatus.command_id(), json!({}))
+            && let Some(mode) = status.get("receive_mode").and_then(Value::as_str)
+        {
+            self.vm.receive_mode = mode.to_string();
+        }
+
+        if let Ok(cfg) = self
+            .engine
+            .run(&ctx, DesktopAction::RefreshConfig.command_id(), json!({}))
+        {
+            if let Some(name) = cfg
+                .get("me")
+                .and_then(|v| v.get("device_name"))
+                .and_then(Value::as_str)
+            {
+                self.vm.device_name = name.to_string();
+            }
+            if let Some(save) = cfg
+                .get("receive")
+                .and_then(|v| v.get("save_to"))
+                .and_then(Value::as_str)
+            {
+                self.vm.save_to = save.to_string();
+            }
+            if let Some(net) = cfg.get("network") {
+                if let Some(r) = net.get("remote").and_then(Value::as_bool) {
+                    self.vm.remote_enabled = r;
+                }
+                if let Some(pm) = net.get("port_mapping").and_then(Value::as_bool) {
+                    self.vm.port_mapping_enabled = pm;
+                }
+            }
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListDevices.command_id(), json!({}))
+            && let Some(arr) = val.get("devices").and_then(Value::as_array)
+        {
+            self.vm.devices = arr
+                .iter()
+                .map(|d| {
+                    let is_self = d.get("is_self").and_then(Value::as_bool).unwrap_or(false);
+                    let revoked = d.get("revoked").and_then(Value::as_bool).unwrap_or(false);
+                    let has_addr = d.get("addr").and_then(Value::as_str).is_some();
+                    let tier = d
+                        .get("connection_tier")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let tier_label = d
+                        .get("connection_tier_label")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let connection_label = if revoked {
+                        "已移除".to_string()
+                    } else if is_self {
+                        "本机在线".to_string()
+                    } else if let Some(lbl) = tier_label {
+                        format!("已连接 · {lbl}")
+                    } else if has_addr {
+                        "同一网络可达".to_string()
+                    } else {
+                        "暂未直连 · 可经中转站连接".to_string()
+                    };
+                    DeviceCardVm {
+                        device_hex: str_field(d, "device_hex"),
+                        short_id: str_field(d, "device_fingerprint"),
+                        name: str_field(d, "name"),
+                        platform: str_field(d, "platform"),
+                        role: str_field(d, "role"),
+                        is_self,
+                        revoked,
+                        connection_tier: tier,
+                        connection_label,
+                        has_addr,
+                    }
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListContacts.command_id(), json!({}))
+            && let Some(arr) = val.get("contacts").and_then(Value::as_array)
+        {
+            self.vm.contacts = arr
+                .iter()
+                .map(|c| ContactCardVm {
+                    short_id: str_field(c, "person_fingerprint"),
+                    remark: str_field(c, "remark"),
+                    auto_accept: c
+                        .get("auto_accept")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    allow_social_relay: c
+                        .get("allow_social_relay")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListNearby.command_id(), json!({}))
+            && let Some(arr) = val.get("peers").and_then(Value::as_array)
+        {
+            self.vm.nearby = arr
+                .iter()
+                .map(|n| NearbyCardVm {
+                    device_hex: str_field(n, "device_hex"),
+                    short_id: str_field(n, "device_fingerprint"),
+                    display_name: str_field(n, "display_name"),
+                    relation: str_field(n, "relation"),
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListInbox.command_id(), json!({}))
+        {
+            if let Some(arr) = val.get("pending").and_then(Value::as_array) {
+                self.vm.pending_inbox = arr
+                    .iter()
+                    .map(|p| PendingInboxVm {
+                        transfer_id: str_field(p, "transfer_id"),
+                        from_device: str_field(p, "from_device"),
+                        relation: str_field(p, "relation"),
+                        files: string_vec_field(p, "files"),
+                        text: p.get("text").and_then(Value::as_str).map(str::to_string),
+                    })
+                    .collect();
+            }
+            if let Some(arr) = val.get("received").and_then(Value::as_array) {
+                self.vm.received_inbox = arr
+                    .iter()
+                    .map(|r| ReceivedInboxVm {
+                        transfer_id: str_field(r, "transfer_id"),
+                        from_device: str_field(r, "from_device"),
+                        relation: str_field(r, "relation"),
+                        status: str_field(r, "status"),
+                        files: string_vec_field(r, "files"),
+                        text: r.get("text").and_then(Value::as_str).map(str::to_string),
+                    })
+                    .collect();
+            }
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListTransfers.command_id(), json!({}))
+            && let Some(arr) = val.get("transfers").and_then(Value::as_array)
+        {
+            self.vm.transfers = arr
+                .iter()
+                .map(|t| TransferVm {
+                    id: str_field(t, "id"),
+                    direction: str_field(t, "direction"),
+                    peer_device: str_field(t, "peer_device"),
+                    status: str_field(t, "status"),
+                    files: string_vec_field(t, "files"),
+                    text: t.get("text").and_then(Value::as_str).map(str::to_string),
+                    bytes_done: t.get("bytes_done").and_then(Value::as_u64).unwrap_or(0),
+                    bytes_total: t.get("bytes_total").and_then(Value::as_u64).unwrap_or(0),
+                    error: t.get("error").and_then(Value::as_str).map(str::to_string),
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListServices.command_id(), json!({}))
+            && let Some(arr) = val.get("services").and_then(Value::as_array)
+        {
+            self.vm.services = arr
+                .iter()
+                .map(|s| ServiceVm {
+                    name: str_field(s, "name"),
+                    target_addr: str_field(s, "target_addr"),
+                    max_connections: s
+                        .get("max_connections")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(8) as u32,
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListTunnels.command_id(), json!({}))
+            && let Some(arr) = val.get("tunnels").and_then(Value::as_array)
+        {
+            self.vm.tunnels = arr
+                .iter()
+                .map(|t| TunnelVm {
+                    id: str_field(t, "id"),
+                    device: str_field(t, "device"),
+                    service: str_field(t, "service"),
+                    local_addr: str_field(t, "local_addr"),
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::RelayStatus.command_id(), json!({}))
+        {
+            self.vm.relay = RelayVm {
+                enabled: val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+                control_addr: str_field(&val, "control_addr"),
+                data_addr: str_field(&val, "data_addr"),
+                reachability_note: str_field(&val, "reachability_note"),
+                max_bandwidth_mbps: val
+                    .get("limits")
+                    .and_then(|l| l.get("max_bandwidth_mbps"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(20) as u32,
+                active_circuits: val
+                    .get("stats")
+                    .and_then(|s| s.get("active_circuits"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                total_bytes_forwarded: val
+                    .get("stats")
+                    .and_then(|s| s.get("total_bytes_forwarded"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                registered_peers: val
+                    .get("stats")
+                    .and_then(|s| s.get("registered_peers"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            };
+        }
+    }
+
+    /// 接受拖入窗口的文件列表，聚焦首页并准备选择发送对象。
+    pub fn stage_dropped_files(&mut self, paths: Vec<PathBuf>) {
+        if paths.is_empty() {
+            return;
+        }
+        for p in paths {
+            if !self.vm.staged_files.contains(&p) {
+                self.vm.staged_files.push(p);
+            }
+        }
+        self.vm.active_page = NavPage::Home;
+        self.vm.banner = Some(FeedbackBanner {
+            kind: BannerKind::Info,
+            title: format!("已添加 {} 个待发送文件", self.vm.staged_files.len()),
+            detail: "在下方选择接收人或我的设备，点击「立即发送」即可开始。".to_string(),
+            suggestion: None,
+        });
+    }
+
+    /// 触发发送动作（文件优先；若无文件则发送文字）。
+    pub fn trigger_send(&mut self) {
+        let Some(target) = self.vm.selected_target.clone() else {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Warning,
+                title: "还没有选择接收对象".to_string(),
+                detail: "请先在首页点击一位联系人、附近的人或你的另一台设备。".to_string(),
+                suggestion: None,
+            });
+            return;
+        };
+
+        if !self.vm.staged_files.is_empty() {
+            let paths: Vec<String> = self
+                .vm
+                .staged_files
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            if self
+                .invoke(
+                    DesktopAction::SendFiles,
+                    json!({
+                        "to": target.target_id,
+                        "paths": paths,
+                    }),
+                )
+                .is_ok()
+            {
+                self.vm.staged_files.clear();
+                self.vm.banner = Some(FeedbackBanner {
+                    kind: BannerKind::Success,
+                    title: format!("已开始向「{}」发送文件", target.display_name),
+                    detail: "可在首页底部查看传输进度。".to_string(),
+                    suggestion: None,
+                });
+                self.refresh_all();
+            }
+        } else if !self.vm.draft_text.trim().is_empty() {
+            let text = self.vm.draft_text.clone();
+            if self
+                .invoke(
+                    DesktopAction::SendText,
+                    json!({
+                        "to": target.target_id,
+                        "text": text,
+                    }),
+                )
+                .is_ok()
+            {
+                self.vm.draft_text.clear();
+                self.vm.banner = Some(FeedbackBanner {
+                    kind: BannerKind::Success,
+                    title: format!("已向「{}」发送文字", target.display_name),
+                    detail: "内容已加密发往对方设备。".to_string(),
+                    suggestion: None,
+                });
+                self.refresh_all();
+            }
+        } else {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Warning,
+                title: "没有待发送内容".to_string(),
+                detail: "请把文件拖入窗口、填写路径，或输入要发送的文字。".to_string(),
+                suggestion: None,
+            });
+        }
+    }
+
+    pub fn set_receive_mode(&mut self, mode: &str) {
+        if self
+            .invoke(DesktopAction::SetReceiveMode, json!({ "mode": mode }))
+            .is_ok()
+        {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Success,
+                title: "接收模式已更新".to_string(),
+                detail: format!("当前模式：{}", receive_mode_label_zh(mode)),
+                suggestion: None,
+            });
+            self.refresh_all();
+        }
+    }
+
+    pub fn save_device_name(&mut self) {
+        let name = self.vm.draft_device_name.trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        if self
+            .invoke(
+                DesktopAction::UpdateConfig,
+                json!({ "key": "me.device_name", "value": name }),
+            )
+            .is_ok()
+        {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Success,
+                title: "设备名字已保存".to_string(),
+                detail: format!("其他设备现在会看到你叫「{}」。", name),
+                suggestion: None,
+            });
+            self.refresh_all();
+        }
+    }
+
+    pub fn toggle_relay(&mut self, enable: bool) {
+        let action = if enable {
+            DesktopAction::EnableRelay
+        } else {
+            DesktopAction::DisableRelay
+        };
+        if self.invoke(action, json!({})).is_ok() {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Success,
+                title: if enable {
+                    "本机中转站已开启".to_string()
+                } else {
+                    "本机中转站已关闭".to_string()
+                },
+                detail: if enable {
+                    "默认仅为你的其他设备服务，不转发陌生人流量。".to_string()
+                } else {
+                    "已停止转发并关闭所有中转通道。".to_string()
+                },
+                suggestion: None,
+            });
+            self.refresh_all();
+        }
+    }
+
+    pub fn open_service_shortcut(&mut self, device_name: &str, service_name: &str) {
+        let target = format!("my:{device_name}");
+        if let Ok(val) = self.invoke(
+            DesktopAction::OpenTunnel,
+            json!({
+                "device": target,
+                "service": service_name,
+                "local_port": 0,
+            }),
+        ) {
+            let local = str_field(&val, "local_addr");
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Success,
+                title: format!("已打开「{device_name}」的 {service_name} 入口"),
+                detail: format!("本机专用入口：{local}（仅本机可连）。"),
+                suggestion: Some("可在终端或远程桌面客户端中连接上述本地地址".to_string()),
+            });
+            self.refresh_all();
+        }
+    }
+}
+
+pub fn receive_mode_label_zh(mode: &str) -> &'static str {
+    match mode {
+        "contacts_only" => "仅联系人（推荐）",
+        "everyone" => "所有人 · 最多 10 分钟",
+        "off" => "关闭接收",
+        _ => "仅联系人",
+    }
+}
+
+pub fn relation_label_zh(rel: &str) -> &'static str {
+    match rel {
+        "my_device" => "我的设备",
+        "contact" => "联系人",
+        "stranger" => "附近的人",
+        "share_link" => "一次性链接",
+        _ => "其他设备",
+    }
+}
+
+pub fn format_bytes_human(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn str_field(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn string_vec_field(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}

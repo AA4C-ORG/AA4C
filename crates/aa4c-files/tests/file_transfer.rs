@@ -62,6 +62,7 @@ async fn connected_pair() -> (QuicEndpoint, QuicEndpoint, PeerConnection, PeerCo
         revocations: BTreeMap::new(),
         contacts: BTreeMap::new(),
         receive_mode: ReceiveMode::ContactsOnly,
+        allow_stranger_with_token: false,
         features: vec!["resume".into()],
     };
     let ctx_b = LocalHandshakeContext {
@@ -71,6 +72,7 @@ async fn connected_pair() -> (QuicEndpoint, QuicEndpoint, PeerConnection, PeerCo
         revocations: BTreeMap::new(),
         contacts: BTreeMap::new(),
         receive_mode: ReceiveMode::ContactsOnly,
+        allow_stranger_with_token: false,
         features: vec!["resume".into()],
     };
 

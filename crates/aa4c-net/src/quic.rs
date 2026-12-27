@@ -405,10 +405,10 @@ impl QuicEndpoint {
             .map_err(|e| NetError::Quic(format!("connect handshake: {e}")))
     }
 
-    /// 优雅关停：通知所有活跃连接并等待后台驱动完全退出，避免端口和任务泄漏。
+    /// 优雅关停：通知所有活跃连接并限时等待后台驱动退出，避免对端黑洞/断网时卡死 60 秒空闲超时。
     pub async fn shutdown(&self) {
         self.endpoint.close(0u32.into(), b"shutdown");
-        self.endpoint.wait_idle().await;
+        let _ = tokio::time::timeout(Duration::from_millis(500), self.endpoint.wait_idle()).await;
     }
 }
 

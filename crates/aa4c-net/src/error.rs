@@ -25,6 +25,13 @@ pub enum NetError {
     StrangerRejected,
     /// 握手首条消息不是 `hello` 或对端提前关闭。
     UnexpectedHandshake(&'static str),
+    /// 中转站拒绝请求（未授权、已吊销、超限、无效担保等）。
+    RelayRejected(String),
+    /// 跨网连接阶梯所有候选路径均失败（附带明确诊断原因）。
+    LadderFailed {
+        kind: crate::ladder::ConnectFailureKind,
+        detail: String,
+    },
 }
 
 impl fmt::Display for NetError {
@@ -42,6 +49,10 @@ impl fmt::Display for NetError {
             Self::PeerRevoked => write!(f, "peer device has been revoked"),
             Self::StrangerRejected => write!(f, "stranger connection rejected by receive mode"),
             Self::UnexpectedHandshake(msg) => write!(f, "handshake failed: {msg}"),
+            Self::RelayRejected(msg) => write!(f, "relay rejected: {msg}"),
+            Self::LadderFailed { kind, detail } => {
+                write!(f, "connect ladder failed ({kind:?}): {detail}")
+            }
         }
     }
 }

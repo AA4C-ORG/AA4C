@@ -51,6 +51,7 @@ fn make_primary_node(root_seed: u8, dev_seed: u8, name: &str, mode: ReceiveMode)
         revocations: BTreeMap::new(),
         contacts: BTreeMap::new(),
         receive_mode: mode,
+        allow_stranger_with_token: false,
         features: vec!["resume".into(), "remote-access".into()],
     };
     TestNode {
@@ -167,6 +168,7 @@ async fn beacon_discovery_to_contact_handshake_my_device_and_revocation_rejectio
         revocations: BTreeMap::new(),
         contacts: BTreeMap::new(),
         receive_mode: ReceiveMode::ContactsOnly,
+        allow_stranger_with_token: false,
         features: vec!["resume".into()],
     };
 

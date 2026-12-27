@@ -4,9 +4,9 @@ Windows、macOS、Linux。绝大多数用户使用的形态。
 
 ## 技术
 
-- 界面用 Rust：**egui** 或 **Slint**，由 M0 的两个原型决定（[路线图](../roadmap.md)）。评判标准：
-  中文输入法、中日韩字体（打包子集或回落系统字体）、托盘、系统通知、拖放、无障碍、普通人眼里的观感、依赖数。
-- 引擎在桌面进程内运行，同时开本地 IPC，让 `aa4c` 命令行与 AI agent 能操作正在运行的桌面版。
+- 界面用纯 Rust 的 **egui / eframe**（[ADR 0023](../../../docs/adr/0023-egui-for-desktop-shell.md)），严格隔离在 L5 `apps/aa4c-desktop`。
+  运行时自动回落系统 CJK 字体（PingFang / Microsoft YaHei / Noto Sans CJK）支持清晰中文显示与输入。
+- 引擎在桌面进程内运行，后续可同时开本地 IPC，让 `aa4c` 命令行与 AI agent 操作正在运行的桌面版。
 - 界面是**瘦**的：每个按钮都调一个命令；界面状态可序列化，便于离屏截图验证与自动化检查。
 
 ## 常驻与系统集成

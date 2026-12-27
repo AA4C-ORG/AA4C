@@ -7,6 +7,7 @@ mod context;
 mod engine;
 mod events;
 mod policy;
+mod relay_runtime;
 mod runtime;
 
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};

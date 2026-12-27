@@ -26,6 +26,9 @@ pub struct LocalHandshakeContext {
     pub contacts: BTreeMap<PublicKey, String>,
     /// 本机当前接收模式（决定是否允许陌生人连接）。
     pub receive_mode: ReceiveMode,
+    /// 本机是否存在未过期邀请链接、一次性发送链接或开启了中转站链接担保：
+    /// 若为 true，允许未知来电先通过 Hello 标记为 Stranger，再在业务流层严格校验一次性口令或担保许可。
+    pub allow_stranger_with_token: bool,
     /// 本机支持的特性名列表。
     pub features: Vec<String>,
 }
@@ -251,8 +254,10 @@ fn verify_peer_relation(
         });
     }
 
-    // 未知 Person：入站来电只在「所有人」模式允许作为 Stranger 接入；出站主动拨号按 Stranger 标记。
-    if is_inbound && local.receive_mode != ReceiveMode::Everyone {
+    // 未知 Person：入站来电只在「所有人」模式，或本机持有活跃一次性口令/中转担保时允许接入；
+    // 业务层必须对非 Everyone 模式的 Stranger 仅放行有效口令/担保流。
+    if is_inbound && local.receive_mode != ReceiveMode::Everyone && !local.allow_stranger_with_token
+    {
         return Err(NetError::StrangerRejected);
     }
     let verified = verify_device(&cert.person, &chain, &cert, known_revs).ok();

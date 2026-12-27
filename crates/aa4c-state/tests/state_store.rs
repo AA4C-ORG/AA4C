@@ -84,6 +84,8 @@ fn state_store_persists_identity_contacts_revocations_policy_services_and_erases
                 addr: "192.168.1.10:41234".to_string(),
                 kind: "lan".to_string(),
                 observed_at: 400,
+                failed_attempts: 0,
+                ttl_secs: aa4c_state::DEFAULT_ADDRESS_TTL_SECS,
             })
             .unwrap();
     }
@@ -105,6 +107,45 @@ fn state_store_persists_identity_contacts_revocations_policy_services_and_erases
         assert_eq!(store.receive_policy().unwrap().mode, ReceiveMode::Everyone);
         assert_eq!(store.list_services().unwrap(), vec![svc]);
         assert_eq!(store.list_address_cache().unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_valid_addresses_for(&dev.public_key().to_hex(), 500)
+                .unwrap()
+                .len(),
+            1
+        );
+        // 连续 3 次失败后地址缓存标为失效（S8 定案 #8）。
+        for _ in 0..3 {
+            let _ = store
+                .record_address_failure(&dev.public_key().to_hex(), "192.168.1.10:41234")
+                .unwrap();
+        }
+        assert!(
+            store
+                .list_valid_addresses_for(&dev.public_key().to_hex(), 500)
+                .unwrap()
+                .is_empty()
+        );
+        // 连接成功后重置失败计数；超过 7 天 TTL 自动过期。
+        store
+            .record_address_success(&dev.public_key().to_hex(), "192.168.1.10:41234", "lan", 600)
+            .unwrap();
+        assert_eq!(
+            store
+                .list_valid_addresses_for(&dev.public_key().to_hex(), 700)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .list_valid_addresses_for(
+                    &dev.public_key().to_hex(),
+                    600 + aa4c_state::DEFAULT_ADDRESS_TTL_SECS + 1
+                )
+                .unwrap()
+                .is_empty()
+        );
 
         // 删除联系人后，其发现密钥一并清除（#7）。
         assert!(store.remove_contact(&alice.public_key()).unwrap());
