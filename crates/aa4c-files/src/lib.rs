@@ -1,1 +1,16 @@
-//! 发送/接收/续传、共享文件夹同步与扫码收发页。
+//! 文件、文件夹与内联文字传输层（L3）：
+//! BLAKE3 流式校验、`.aa4c-part` 4 MiB 续传、`send.done` 半关闭收尾、显式取消与拒绝冷却。
+
+mod error;
+mod gate;
+mod transfer;
+
+pub use error::FilesError;
+pub use gate::{
+    GateDecision, InboxGate, MAX_PENDING_GLOBAL, MAX_PENDING_PER_PEER, REJECT_COOLDOWN_SECS,
+};
+pub use transfer::{
+    CancelHandle, CancelToken, FileSource, MAX_FILE_RETRIES, OfferDecision, PART_SUFFIX,
+    PlannedEntry, ReceiveOutcome, SendOutcome, SendPlan, TransferProgress, cancel_channel,
+    receive_transfer, send_transfer,
+};

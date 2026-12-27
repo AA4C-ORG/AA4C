@@ -42,6 +42,9 @@ dependencies = [
  "aa4c-state",
  "aa4c-types",
  "aa4c-wire",
+ "blake3",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

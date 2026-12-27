@@ -144,6 +144,57 @@ impl GrantedRoot {
         Ok(())
     }
 
+    /// 以读写方式打开或创建普通文件（用于 `.aa4c-part` 续传写入，严禁符号链接）。
+    pub fn open_read_write(&self, rel_path: &str) -> Result<File, StateError> {
+        let components = split_validated_components(rel_path)?;
+        let (parent, file_name) = self.open_parent_dir(&components)?;
+        ensure_not_symlink_or_dir_if_exists(&parent, file_name)?;
+
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        opts.follow(FollowSymlinks::No);
+        let file = parent.open_with(file_name, &opts).map_err(map_open_error)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(StateError::SandboxDenied("target is not a regular file"));
+        }
+        Ok(file)
+    }
+
+    /// 在同一父目录句柄内将未完成文件（如 `.aa4c-part`）原子重命名为最终文件（拒绝覆写符号链接或目录）。
+    pub fn rename_file(&self, from_rel: &str, to_rel: &str) -> Result<(), StateError> {
+        let from_parts = split_validated_components(from_rel)?;
+        let to_parts = split_validated_components(to_rel)?;
+        let (from_parent, from_name) = self.open_parent_dir(&from_parts)?;
+        let (to_parent, to_name) = self.open_parent_dir(&to_parts)?;
+        ensure_not_symlink_or_dir_if_exists(&from_parent, from_name)?;
+        ensure_not_symlink_or_dir_if_exists(&to_parent, to_name)?;
+        from_parent
+            .rename(from_name, &to_parent, to_name)
+            .map_err(map_open_error)?;
+        Ok(())
+    }
+
+    /// 安全删除普通文件（用于显式取消时清理 `.aa4c-part`，拒绝删除符号链接或目录）。
+    pub fn remove_file_if_exists(&self, rel_path: &str) -> Result<bool, StateError> {
+        let components = split_validated_components(rel_path)?;
+        let (parent, file_name) = self.open_parent_dir(&components)?;
+        match parent.symlink_metadata(file_name) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(StateError::SandboxDenied("refusing to remove symlink"))
+            }
+            Ok(meta) if meta.is_dir() => Err(StateError::SandboxDenied(
+                "refusing to remove directory as file",
+            )),
+            Ok(_) => {
+                parent.remove_file(file_name).map_err(map_open_error)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(map_open_error(err)),
+        }
+    }
+
     /// 列出根目录或指定子目录下的非符号链接条目（按名称排序）。
     pub fn read_dir(&self, rel_path: Option<&str>) -> Result<Vec<RootEntry>, StateError> {
         let target = match rel_path {

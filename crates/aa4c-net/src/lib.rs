@@ -16,6 +16,7 @@ pub use quic::{
     ExpectPeer, IDLE_TIMEOUT, KEEP_ALIVE_INTERVAL, QuicEndpoint, QuicIdentity, bind_udp_socket,
     peer_public_key, public_key_from_spki,
 };
+pub use quinn::{RecvStream, SendStream};
 pub use session::{
     LocalHandshakeContext, PeerConnection, PeerRelation, finish_gracefully, handshake_inbound,
     handshake_outbound, read_frame, write_frame,
