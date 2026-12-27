@@ -19,7 +19,7 @@ use crate::quic::QuicEndpoint;
 use crate::relay::{RelayClientBridge, hex_decode_exact};
 use crate::session::{LocalHandshakeContext, PeerConnection, handshake_outbound};
 
-/// 连接档位（严格对齐 book/src/network/ladder.md）。
+/// 连接档位（严格对齐 book/src/network/ladder.md 与 ADR 0022）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionTier {
@@ -29,6 +29,7 @@ pub enum ConnectionTier {
     PortMapped = 3,
     Punched = 4,
     Relayed = 5,
+    RelayedTcp = 6,
 }
 
 impl ConnectionTier {
@@ -40,6 +41,7 @@ impl ConnectionTier {
             Self::PortMapped => "port_mapped",
             Self::Punched => "punched",
             Self::Relayed => "relayed",
+            Self::RelayedTcp => "relayed_tcp",
         }
     }
 
@@ -51,6 +53,7 @@ impl ConnectionTier {
             Self::PortMapped => "公网直连（路由器转发）",
             Self::Punched => "打洞",
             Self::Relayed => "经中转站（较慢）",
+            Self::RelayedTcp => "经中转站（TCP 回退，较慢）",
         }
     }
 
@@ -72,6 +75,7 @@ impl ConnectionTier {
             "port_mapped" => Self::PortMapped,
             "punched" => Self::Punched,
             "relay" | "relayed" => Self::Relayed,
+            "relayed_tcp" => Self::RelayedTcp,
             _ => Self::PublicV4,
         }
     }
@@ -120,13 +124,14 @@ pub struct DirectCandidate {
     pub tier: ConnectionTier,
 }
 
-/// 阶梯建连成功结果（若走 `Relayed` 档位，附带需要伴随连接存活的 `RelayClientBridge`）。
+/// 阶梯建连成功结果（若走 `Relayed` / `RelayedTcp` 档位，附带需要伴随连接存活的桥接守卫）。
 #[derive(Debug)]
 pub struct LadderConnection {
     pub peer: PeerConnection,
     pub tier: ConnectionTier,
     pub remote_addr: SocketAddr,
     pub bridge: Option<RelayClientBridge>,
+    pub tcp_guard: Option<crate::relay_tcp::RelayTcpBridgeGuard>,
 }
 
 /// 并发尝试一组候选直连地址，选择优先级最高（同档位最先成功）的一条连接，并关闭其余连接。
@@ -193,6 +198,7 @@ pub async fn connect_direct_candidates(
                         tier: cand.tier,
                         remote_addr: cand.addr,
                         bridge: None,
+                        tcp_guard: None,
                     });
                     if is_best_possible {
                         break;
@@ -260,6 +266,7 @@ pub async fn connect_via_relay_circuit(
         tier: ConnectionTier::Relayed,
         remote_addr: relay_data_addr,
         bridge: Some(bridge),
+        tcp_guard: None,
     })
 }
 

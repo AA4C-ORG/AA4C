@@ -8,6 +8,7 @@ mod ladder;
 mod netsim;
 mod quic;
 mod relay;
+mod relay_tcp;
 mod session;
 mod tunnel;
 
@@ -33,6 +34,10 @@ pub use relay::{
     MAX_RELAY_DATAGRAM_BYTES, MAX_RELAY_PAYLOAD_BYTES, RELAY_HEADER_LEN, RELAY_PACKET_MAGIC,
     RelayClientBridge, RelayPeerPush, RelayPolicyLimits, RelayServer, RelayStats,
     build_relay_packet, derive_voucher_digest, hex_decode_exact, hex_encode,
+};
+pub use relay_tcp::{
+    HandshakeContextProvider, MAX_TCP_FALLBACK_QUEUE_LEN, RELAY_TCP_ALPN, RelayTcpBridgeGuard,
+    RelayTcpFallbackServer, connect_via_relay_tcp_fallback, register_with_relay_via_tcp,
 };
 pub use session::{
     LocalHandshakeContext, PeerConnection, PeerRelation, finish_gracefully, handshake_inbound,

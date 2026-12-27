@@ -21,8 +21,9 @@ use aa4c_id::{
 };
 use aa4c_net::{
     ConnectionTier, DirectCandidate, ExpectPeer, LocalHandshakeContext, PeerConnection,
-    PeerRelation, QuicEndpoint, RelayClientBridge, RelayServer, bridge_quic_and_io,
-    bridge_quic_and_tcp, finish_gracefully, handshake_inbound, read_frame, write_frame,
+    PeerRelation, QuicEndpoint, RelayClientBridge, RelayServer, RelayTcpBridgeGuard,
+    RelayTcpFallbackServer, bridge_quic_and_io, bridge_quic_and_tcp, finish_gracefully,
+    handshake_inbound, read_frame, write_frame,
 };
 use aa4c_state::{
     AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
@@ -233,7 +234,9 @@ pub(crate) struct LiveRuntime {
     pub(crate) runtime: tokio::runtime::Runtime,
     pub(crate) endpoint: QuicEndpoint,
     pub(crate) relay_server: RelayServer,
+    pub(crate) relay_tcp_server: OnceLock<RelayTcpFallbackServer>,
     pub(crate) relay_bridges: Mutex<Vec<RelayClientBridge>>,
+    pub(crate) relay_tcp_guards: Mutex<Vec<RelayTcpBridgeGuard>>,
     pub(crate) local_addr: SocketAddr,
     data_dir: PathBuf,
     config_path: PathBuf,
@@ -362,7 +365,9 @@ impl LiveRuntime {
             runtime,
             endpoint,
             relay_server,
+            relay_tcp_server: OnceLock::new(),
             relay_bridges: Mutex::new(Vec::new()),
+            relay_tcp_guards: Mutex::new(Vec::new()),
             local_addr,
             data_dir: options.data_dir,
             config_path,
@@ -378,6 +383,35 @@ impl LiveRuntime {
             shutdown_tx,
             seq: AtomicU64::new(1),
         });
+
+        // 启动与 UDP RelayServer 共享策略/吊销/circuit 的极窄 TLS 1.3 over TCP 回退监听（ADR 0022）。
+        let weak_live = Arc::downgrade(&live);
+        let tcp_ctx_provider: aa4c_net::HandshakeContextProvider = Arc::new(move || {
+            let Some(strong) = weak_live.upgrade() else {
+                return Err(aa4c_net::NetError::RelayRejected(
+                    "engine shutting down".to_string(),
+                ));
+            };
+            strong
+                .handshake_context()
+                .map_err(|e| aa4c_net::NetError::RelayRejected(e.message))
+        });
+        let tcp_bind = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let tcp_srv = live
+            .runtime
+            .block_on(async {
+                RelayTcpFallbackServer::bind(
+                    tcp_bind,
+                    &device_key,
+                    live.relay_server.clone(),
+                    tcp_ctx_provider,
+                )
+                .await
+            })
+            .map_err(|e| {
+                CommandError::new(ErrorCode::Io, format!("bind relay tcp fallback: {e}"))
+            })?;
+        let _ = live.relay_tcp_server.set(tcp_srv);
 
         spawn_accept_loop(live.clone(), shutdown_rx);
         Ok(live)
@@ -1545,6 +1579,20 @@ impl LiveRuntime {
         bridges.push(bridge);
     }
 
+    pub(crate) fn push_relay_tcp_guard(&self, guard: RelayTcpBridgeGuard) {
+        let mut guards = self
+            .relay_tcp_guards
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guards.push(guard);
+    }
+
+    pub(crate) fn relay_tcp_addr(&self) -> Option<SocketAddr> {
+        self.relay_tcp_server
+            .get()
+            .map(RelayTcpFallbackServer::listen_addr)
+    }
+
     pub(crate) fn record_connected_tier(
         &self,
         peer: PublicKey,
@@ -1574,6 +1622,9 @@ impl LiveRuntime {
     pub(crate) fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
         self.relay_server.shutdown();
+        if let Some(tcp_srv) = self.relay_tcp_server.get() {
+            tcp_srv.shutdown();
+        }
         {
             let mut bridges = self
                 .relay_bridges
@@ -1581,6 +1632,15 @@ impl LiveRuntime {
                 .unwrap_or_else(PoisonError::into_inner);
             for b in bridges.drain(..) {
                 b.shutdown();
+            }
+        }
+        {
+            let mut guards = self
+                .relay_tcp_guards
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for g in guards.drain(..) {
+                g.shutdown();
             }
         }
         let staged_leftovers = {
@@ -1610,7 +1670,7 @@ impl LiveRuntime {
         });
     }
 
-    fn load_device_key(&self) -> Result<DeviceKey, CommandError> {
+    pub(crate) fn load_device_key(&self) -> Result<DeviceKey, CommandError> {
         let secret = self
             .secrets
             .get_secret(SECRET_SLOT_DEVICE_KEY)

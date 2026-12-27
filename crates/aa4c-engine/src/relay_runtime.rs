@@ -13,8 +13,9 @@ use aa4c_id::{PublicKey, derive_safety_code};
 use aa4c_net::{
     ConnectionTier, DirectCandidate, LadderConnection, PeerConnection, PeerRelation,
     RelayClientBridge, RelayPeerPush, RelayPolicyLimits, connect_direct_candidates,
-    connect_via_relay_circuit, derive_voucher_digest, diagnose_connect_failure, finish_gracefully,
-    handshake_outbound, hex_decode_exact, hex_encode, read_frame, write_frame,
+    connect_via_relay_circuit, connect_via_relay_tcp_fallback, derive_voucher_digest,
+    diagnose_connect_failure, finish_gracefully, handshake_outbound, hex_decode_exact, hex_encode,
+    read_frame, register_with_relay_via_tcp, write_frame,
 };
 use aa4c_state::{
     ContactRecord, DiscoverySecret, InviteRecord, KnownRelayRecord, RelaySettings, ShareRecord,
@@ -200,6 +201,7 @@ impl LiveRuntime {
             "enabled": settings.enabled,
             "control_addr": self.local_addr.to_string(),
             "data_addr": self.relay_server.data_addr().to_string(),
+            "tcp_fallback_addr": self.relay_tcp_addr().map(|a| a.to_string()),
             "public_addr": settings.public_addr,
             "reachable_externally": reachable_externally,
             "reachability_note": reachability_note,
@@ -369,12 +371,13 @@ impl LiveRuntime {
         }))
     }
 
-    /// 配置一台已知中转站并向其建立持久登记流，以便其他设备在无直连时经该中转站拉起 circuit。
+    /// 配置一台已知中转站并向其建立持久登记流：优先 UDP QUIC 控制面，UDP 不可达时自动回退至 TLS 1.3 over TCP（ADR 0022）。
     pub(crate) fn register_with_relay(
         self: &Arc<Self>,
         relay_device_hex: &str,
         relay_person_hex: Option<&str>,
         control_addr_str: &str,
+        tcp_fallback_addr_str: Option<&str>,
         is_social: bool,
     ) -> Result<Value, CommandError> {
         let relay_device = PublicKey::from_hex(relay_device_hex)
@@ -387,7 +390,15 @@ impl LiveRuntime {
         let control_addr: SocketAddr = control_addr_str
             .parse()
             .map_err(|_| CommandError::invalid_params("invalid relay control_addr"))?;
+        let tcp_fallback_addr: Option<SocketAddr> = match tcp_fallback_addr_str {
+            Some(s) => Some(
+                s.parse()
+                    .map_err(|_| CommandError::invalid_params("invalid relay tcp_fallback_addr"))?,
+            ),
+            None => None,
+        };
         let handshake_ctx = self.handshake_context()?;
+        let device_key = self.load_device_key()?;
         let advertised_addrs = vec![ObservedAddr {
             addr: self.local_addr.to_string(),
             kind: AddrKind::Lan,
@@ -395,97 +406,146 @@ impl LiveRuntime {
         }];
 
         let this = Arc::clone(self);
-        let (ack_data_addr, observed_addr, expires_at) = self.runtime.block_on(async move {
-            let raw = tokio::time::timeout(
-                Duration::from_secs(3),
-                this.endpoint.dial(control_addr, relay_device),
-            )
-            .await
-            .map_err(|_| CommandError::new(ErrorCode::Unreachable, "relay dial timed out"))?
-            .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+        let udp_timeout = if tcp_fallback_addr.is_some() {
+            Duration::from_millis(700)
+        } else {
+            Duration::from_secs(3)
+        };
+        let (ack_data_addr, observed_addr, expires_at, transport_used) =
+            self.runtime.block_on(async move {
+                let udp_attempt: Result<(String, String, u64), CommandError> = async {
+                    let raw = tokio::time::timeout(
+                        udp_timeout,
+                        this.endpoint.dial(control_addr, relay_device),
+                    )
+                    .await
+                    .map_err(|_| CommandError::new(ErrorCode::Unreachable, "relay dial timed out"))?
+                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
 
-            let peer = handshake_outbound(raw, &handshake_ctx)
-                .await
-                .map_err(|e| CommandError::permission_denied(e.to_string()))?;
-            let (mut send, mut recv) = peer
-                .open_bi()
-                .await
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                    let peer = handshake_outbound(raw, &handshake_ctx)
+                        .await
+                        .map_err(|e| CommandError::permission_denied(e.to_string()))?;
+                    let (mut send, mut recv) = peer
+                        .open_bi()
+                        .await
+                        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
 
-            write_frame(
-                &mut send,
-                &WireMessage::RelayRegister(RelayRegister {
-                    addrs: advertised_addrs,
-                    data_udp_addr: None,
-                    ttl_secs: 300,
-                }),
-            )
-            .await
-            .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                    write_frame(
+                        &mut send,
+                        &WireMessage::RelayRegister(RelayRegister {
+                            addrs: advertised_addrs.clone(),
+                            data_udp_addr: None,
+                            ttl_secs: 300,
+                        }),
+                    )
+                    .await
+                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
 
-            let reply = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv))
-                .await
-                .map_err(|_| CommandError::new(ErrorCode::Unreachable, "relay register timed out"))?
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                    let reply = tokio::time::timeout(Duration::from_secs(3), read_frame(&mut recv))
+                        .await
+                        .map_err(|_| {
+                            CommandError::new(ErrorCode::Unreachable, "relay register timed out")
+                        })?
+                        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
 
-            let ack = match reply {
-                WireMessage::RelayRegisterAck(ack) => ack,
-                WireMessage::Error(err) => {
-                    peer.close(b"rejected");
-                    return Err(CommandError::new(err.code, err.message));
-                }
-                _ => {
-                    peer.close(b"bad reply");
-                    return Err(CommandError::internal("unexpected reply to relay.register"));
-                }
-            };
-
-            let data_addr_str = ack.relay_data_addr.clone();
-            let observed = ack.observed_addr.clone();
-            let expires = ack.expires_at;
-
-            // 后台常驻读取中转站推送的 RelayCircuitReady，立即拉起本地响应端桥接器！
-            let bg_this = Arc::clone(&this);
-            let mut shutdown_rx = this.shutdown_tx.subscribe();
-            tokio::spawn(async move {
-                let _hold_send = send;
-                let _hold_peer = peer;
-                loop {
-                    let msg = tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            if *shutdown_rx.borrow() {
-                                break;
-                            }
-                            continue;
+                    let ack = match reply {
+                        WireMessage::RelayRegisterAck(ack) => ack,
+                        WireMessage::Error(err) => {
+                            peer.close(b"rejected");
+                            return Err(CommandError::new(err.code, err.message));
                         }
-                        frame = read_frame(&mut recv) => match frame {
-                            Ok(m) => m,
-                            Err(_) => break,
+                        _ => {
+                            peer.close(b"bad reply");
+                            return Err(CommandError::internal(
+                                "unexpected reply to relay.register",
+                            ));
                         }
                     };
-                    if let WireMessage::RelayCircuitReady(ready) = msg
-                        && let Ok(relay_data_addr) = ready.relay_data_addr.parse::<SocketAddr>()
-                        && let Some(cid) = hex_decode_exact::<16>(&ready.circuit_id)
-                        && let Ok(bridge) = RelayClientBridge::spawn_responder(
-                            relay_data_addr,
-                            cid,
-                            bg_this.local_addr,
+
+                    let data_addr_str = ack.relay_data_addr.clone();
+                    let observed = ack.observed_addr.clone();
+                    let expires = ack.expires_at;
+
+                    let bg_this = Arc::clone(&this);
+                    let mut shutdown_rx = this.shutdown_tx.subscribe();
+                    tokio::spawn(async move {
+                        let _hold_send = send;
+                        let _hold_peer = peer;
+                        loop {
+                            let msg = tokio::select! {
+                                _ = shutdown_rx.changed() => {
+                                    if *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                frame = read_frame(&mut recv) => match frame {
+                                    Ok(m) => m,
+                                    Err(_) => break,
+                                }
+                            };
+                            if let WireMessage::RelayCircuitReady(ready) = msg
+                                && let Ok(relay_data_addr) =
+                                    ready.relay_data_addr.parse::<SocketAddr>()
+                                && let Some(cid) = hex_decode_exact::<16>(&ready.circuit_id)
+                                && let Ok(bridge) = RelayClientBridge::spawn_responder(
+                                    relay_data_addr,
+                                    cid,
+                                    bg_this.local_addr,
+                                )
+                                .await
+                            {
+                                bg_this.push_relay_bridge(bridge);
+                            }
+                        }
+                    });
+                    Ok((data_addr_str, observed, expires))
+                }
+                .await;
+
+                match udp_attempt {
+                    Ok((d, o, e)) => Ok((d, o, e, "udp")),
+                    Err(udp_err) => {
+                        // 仅当 UDP 不可达且配置了中转站 TLS/TCP 回退地址时降级（ADR 0022）。
+                        if udp_err.code == ErrorCode::PermissionDenied {
+                            return Err(udp_err);
+                        }
+                        let Some(tcp_addr) = tcp_fallback_addr else {
+                            return Err(udp_err);
+                        };
+                        let (ack, guard) = register_with_relay_via_tcp(
+                            tcp_addr,
+                            relay_device,
+                            &device_key,
+                            &handshake_ctx,
+                            this.local_addr,
+                            advertised_addrs,
                         )
                         .await
-                    {
-                        bg_this.push_relay_bridge(bridge);
+                        .map_err(|e| match e {
+                            aa4c_net::NetError::PeerRevoked
+                            | aa4c_net::NetError::RelayRejected(_) => {
+                                CommandError::permission_denied(e.to_string())
+                            }
+                            other => CommandError::new(ErrorCode::Unreachable, other.to_string()),
+                        })?;
+                        this.push_relay_tcp_guard(guard);
+                        Ok((
+                            ack.relay_data_addr,
+                            ack.observed_addr,
+                            ack.expires_at,
+                            "tcp_fallback",
+                        ))
                     }
                 }
-            });
-
-            Ok::<_, CommandError>((data_addr_str, observed, expires))
-        })?;
+            })?;
 
         let rec = KnownRelayRecord {
             device: relay_device,
             person: relay_person,
             control_addr: control_addr.to_string(),
             data_addr: ack_data_addr.clone(),
+            tcp_fallback_addr: tcp_fallback_addr.map(|a| a.to_string()),
             is_social,
             updated_at: now_secs(),
         };
@@ -497,9 +557,11 @@ impl LiveRuntime {
         }
         Ok(json!({
             "registered": true,
+            "transport": transport_used,
             "relay_device_fingerprint": relay_device.fingerprint().short_hex(),
             "control_addr": control_addr.to_string(),
             "relay_data_addr": ack_data_addr,
+            "tcp_fallback_addr": tcp_fallback_addr.map(|a| a.to_string()),
             "observed_addr": observed_addr,
             "expires_at": expires_at,
         }))
@@ -565,10 +627,10 @@ impl LiveRuntime {
             }
         }
 
-        // 2. 收集候选可用中转站（显式指定优先，再查本地已知中转站列表）。
-        let mut relays: Vec<(PublicKey, SocketAddr)> = Vec::new();
-        if let Some(explicit) = explicit_relay {
-            relays.push(explicit);
+        // 2. 收集候选可用中转站（显式指定优先，再查本地已知中转站列表，同时记录可选 TLS/TCP 回退地址）。
+        let mut relays: Vec<(PublicKey, SocketAddr, Option<SocketAddr>)> = Vec::new();
+        if let Some((dev, ctrl)) = explicit_relay {
+            relays.push((dev, ctrl, None));
         }
         let known_relays = {
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -576,26 +638,36 @@ impl LiveRuntime {
         };
         for rec in known_relays {
             if let Ok(addr) = rec.control_addr.parse::<SocketAddr>()
-                && !relays.iter().any(|(d, _)| *d == rec.device)
+                && !relays.iter().any(|(d, _, _)| *d == rec.device)
             {
-                relays.push((rec.device, addr));
+                let tcp_addr = rec
+                    .tcp_fallback_addr
+                    .as_deref()
+                    .and_then(|s| s.parse::<SocketAddr>().ok());
+                relays.push((rec.device, addr, tcp_addr));
             }
         }
         // 若本机自己就开启了中转站，也纳入本地汇合候选。
         if self.relay_server.current_limits().enabled {
             let self_dev = self.local_identity().device;
-            if !relays.iter().any(|(d, _)| *d == self_dev) {
-                relays.push((self_dev, self.local_addr));
+            if !relays.iter().any(|(d, _, _)| *d == self_dev) {
+                relays.push((self_dev, self.local_addr, self.relay_tcp_addr()));
             }
         }
 
         let has_any_relay = !relays.is_empty();
         let mut relay_reported_offline = false;
 
-        for (relay_dev, relay_ctrl_addr) in relays {
+        // 2a. 先尝试 UDP 中转（严格优先于 TCP 回退，ADR 0022）。
+        for (relay_dev, relay_ctrl_addr, tcp_opt) in &relays {
+            let dial_timeout = if tcp_opt.is_some() {
+                Duration::from_millis(700)
+            } else {
+                Duration::from_secs(2)
+            };
             let Ok(raw) = tokio::time::timeout(
-                Duration::from_secs(2),
-                self.endpoint.dial(relay_ctrl_addr, relay_dev),
+                dial_timeout,
+                self.endpoint.dial(*relay_ctrl_addr, *relay_dev),
             )
             .await
             .map_err(|_| ())
@@ -709,6 +781,43 @@ impl LiveRuntime {
                 && err.code == ErrorCode::PermissionDenied
             {
                 saw_rejection = true;
+            }
+        }
+
+        // 2c. 最后一档：仅当 UDP 中转未成功且存在配置了 TLS/TCP 回退的中转站时启用（ADR 0022）。
+        if let Ok(device_key) = self.load_device_key() {
+            for (relay_dev, _, tcp_opt) in &relays {
+                let Some(tcp_addr) = tcp_opt else {
+                    continue;
+                };
+                match connect_via_relay_tcp_fallback(
+                    &self.endpoint,
+                    peer_key,
+                    *tcp_addr,
+                    *relay_dev,
+                    &device_key,
+                    &handshake_ctx,
+                    voucher_digest.clone(),
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    Ok(conn) => {
+                        self.record_connected_tier(peer_key, ConnectionTier::RelayedTcp, None);
+                        return Ok(conn);
+                    }
+                    Err(aa4c_net::NetError::RelayRejected(msg)) if msg.contains("offline") => {
+                        relay_reported_offline = true;
+                    }
+                    Err(
+                        aa4c_net::NetError::StrangerRejected
+                        | aa4c_net::NetError::PeerRevoked
+                        | aa4c_net::NetError::RelayRejected(_),
+                    ) => {
+                        saw_rejection = true;
+                    }
+                    Err(_) => {}
+                }
             }
         }
 

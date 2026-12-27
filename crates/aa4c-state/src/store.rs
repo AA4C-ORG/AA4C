@@ -172,6 +172,8 @@ pub struct KnownRelayRecord {
     pub person: PublicKey,
     pub control_addr: String,
     pub data_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_fallback_addr: Option<String>,
     pub is_social: bool,
     pub updated_at: u64,
 }

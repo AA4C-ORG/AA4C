@@ -167,6 +167,8 @@ struct ActiveCircuit {
     b_device: PublicKey,
     a_addr: Option<SocketAddr>,
     b_addr: Option<SocketAddr>,
+    a_tcp_tx: Option<mpsc::Sender<Vec<u8>>>,
+    b_tcp_tx: Option<mpsc::Sender<Vec<u8>>>,
     is_social: bool,
     expires_at: u64,
     last_activity: Instant,
@@ -221,10 +223,11 @@ struct RelayState {
     captured_payloads: Vec<Vec<u8>>,
 }
 
-/// 自建 UDP 中转站实例：管理控制面授权/汇合/打洞/担保与数据面不可靠 UDP 转发。
+/// 自建 UDP 中转站实例：管理控制面授权/汇合/打洞/担保与数据面不可靠 UDP/TCP 回退转发。
 #[derive(Clone)]
 pub struct RelayServer {
     data_addr: SocketAddr,
+    data_socket: Arc<UdpSocket>,
     state: Arc<Mutex<RelayState>>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -270,6 +273,7 @@ impl RelayServer {
 
         Ok(Self {
             data_addr,
+            data_socket: socket,
             state,
             shutdown_tx,
         })
@@ -321,6 +325,55 @@ impl RelayServer {
             .lock()
             .map(|g| g.limits.clone())
             .unwrap_or_default()
+    }
+
+    /// 将 TCP 回退连接的一侧（0 或 1）绑定到活跃 circuit 的有界发送队列（ADR 0022）。
+    pub fn bind_tcp_circuit_side(
+        &self,
+        circuit_id: [u8; 16],
+        side: u8,
+        tx: mpsc::Sender<Vec<u8>>,
+    ) -> bool {
+        if side > 1 {
+            return false;
+        }
+        if let Ok(mut guard) = self.state.lock()
+            && let Some(circuit) = guard.circuits.get_mut(&circuit_id)
+        {
+            if side == 0 {
+                circuit.a_tcp_tx = Some(tx);
+            } else {
+                circuit.b_tcp_tx = Some(tx);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 处理来自 TLS/TCP 回退通道的数据报帧（ADR 0022）：
+    /// 共享同一套开关、限速、字节上限、吊销与抓包边界；拥塞时丢包不阻塞，同时支持 TCP↔TCP 与 TCP↔UDP 互通。
+    pub async fn forward_datagram_from_tcp(
+        &self,
+        circuit_id: [u8; 16],
+        side: u8,
+        payload: &[u8],
+        sender_tcp_tx: &mpsc::Sender<Vec<u8>>,
+    ) {
+        if side > 1 || payload.len() > MAX_RELAY_PAYLOAD_BYTES {
+            if let Ok(mut g) = self.state.lock() {
+                g.stats.total_packets_dropped += 1;
+            }
+            return;
+        }
+        let delivery = route_circuit_datagram(
+            &self.state,
+            circuit_id,
+            side,
+            None,
+            Some(sender_tcp_tx.clone()),
+            payload,
+        );
+        deliver_routed(&self.data_socket, &self.state, delivery).await;
     }
 
     /// 吊销设备：立即移除登记并废止其所有活跃 circuit。
@@ -731,6 +784,8 @@ impl RelayServer {
                     b_device: target_device,
                     a_addr,
                     b_addr: target_push_and_addr.1,
+                    a_tcp_tx: None,
+                    b_tcp_tx: None,
                     is_social: grant.is_social,
                     expires_at,
                     last_activity: now_inst,
@@ -921,107 +976,166 @@ async fn run_data_plane_loop(
             continue;
         }
         let payload = packet.get(RELAY_HEADER_LEN..).unwrap_or(&[]);
+        let delivery =
+            route_circuit_datagram(&state, circuit_id, side, Some(src_addr), None, payload);
+        deliver_routed(&socket, &state, delivery).await;
+    }
+}
 
-        let now = now_unix_secs();
-        let forward_target: Option<(SocketAddr, Vec<u8>)> = {
-            let Ok(mut guard) = state.lock() else {
-                break;
-            };
-            if !guard.limits.enabled {
-                guard.stats.total_packets_dropped += 1;
-                None
-            } else {
-                let idle_secs = guard.limits.circuit_idle_secs.max(5);
-                let owner_bw_limit = guard.limits.max_bandwidth_bytes_per_sec;
-                let social_bw_limit = guard.limits.social_max_bandwidth_bytes_per_sec;
-                let now_inst = Instant::now();
+enum RoutedDelivery {
+    None,
+    Udp(SocketAddr, Vec<u8>),
+    Tcp(mpsc::Sender<Vec<u8>>, Vec<u8>),
+}
 
-                let mut expired_or_over = false;
-                let mut is_social = false;
-                let mut target_addr = None;
+fn route_circuit_datagram(
+    state: &Arc<Mutex<RelayState>>,
+    circuit_id: [u8; 16],
+    side: u8,
+    udp_src: Option<SocketAddr>,
+    tcp_src_tx: Option<mpsc::Sender<Vec<u8>>>,
+    payload: &[u8],
+) -> RoutedDelivery {
+    let now = now_unix_secs();
+    let Ok(mut guard) = state.lock() else {
+        return RoutedDelivery::None;
+    };
+    if !guard.limits.enabled {
+        guard.stats.total_packets_dropped += 1;
+        return RoutedDelivery::None;
+    }
 
-                if let Some(circuit) = guard.circuits.get_mut(&circuit_id) {
-                    if circuit.expires_at <= now
-                        || now_inst.duration_since(circuit.last_activity)
-                            > Duration::from_secs(idle_secs)
-                    {
-                        expired_or_over = true;
-                    } else {
-                        circuit.last_activity = now_inst;
-                        is_social = circuit.is_social;
-                        // 学习 NAT 后的真实 UDP 来源地址。
-                        if side == 0 {
-                            circuit.a_addr = Some(src_addr);
-                            target_addr = circuit.b_addr;
-                        } else {
-                            circuit.b_addr = Some(src_addr);
-                            target_addr = circuit.a_addr;
-                        }
-                        if !payload.is_empty() {
-                            let next_bytes =
-                                circuit.bytes_forwarded.saturating_add(payload.len() as u64);
-                            if next_bytes > circuit.max_bytes {
-                                expired_or_over = true;
-                                target_addr = None;
-                            } else {
-                                circuit.bytes_forwarded = next_bytes;
-                            }
-                        }
-                    }
-                } else {
-                    guard.stats.total_packets_dropped += 1;
+    let idle_secs = guard.limits.circuit_idle_secs.max(5);
+    let owner_bw_limit = guard.limits.max_bandwidth_bytes_per_sec;
+    let social_bw_limit = guard.limits.social_max_bandwidth_bytes_per_sec;
+    let now_inst = Instant::now();
+
+    let mut expired_or_over = false;
+    let mut is_social = false;
+    let mut target_udp = None;
+    let mut target_tcp = None;
+
+    if let Some(circuit) = guard.circuits.get_mut(&circuit_id) {
+        if circuit.expires_at <= now
+            || now_inst.duration_since(circuit.last_activity) > Duration::from_secs(idle_secs)
+        {
+            expired_or_over = true;
+        } else {
+            circuit.last_activity = now_inst;
+            is_social = circuit.is_social;
+            if side == 0 {
+                if let Some(addr) = udp_src {
+                    circuit.a_addr = Some(addr);
                 }
-
-                if expired_or_over {
-                    guard.circuits.remove(&circuit_id);
-                    guard.stats.total_packets_dropped += 1;
-                    refresh_counts(&mut guard);
-                    None
-                } else if payload.is_empty() {
-                    // 纯绑定/保活包只学习地址，不转发。
-                    None
-                } else if let Some(dst) = target_addr {
-                    let allowed_bw = if is_social {
-                        guard
-                            .social_bw
-                            .try_consume(payload.len() as u64, social_bw_limit)
-                    } else {
-                        guard
-                            .owner_bw
-                            .try_consume(payload.len() as u64, owner_bw_limit)
-                    };
-                    if !allowed_bw {
-                        guard.stats.total_packets_dropped += 1;
-                        None
-                    } else {
-                        guard.stats.total_packets_forwarded += 1;
-                        guard.stats.total_bytes_forwarded = guard
-                            .stats
-                            .total_bytes_forwarded
-                            .saturating_add(payload.len() as u64);
-                        if guard.capture_enabled && guard.captured_payloads.len() < 128 {
-                            guard.captured_payloads.push(payload.to_vec());
-                        }
-                        // 重新封装保持原样密文转发（方向标记翻转告知对端）。
-                        let mut out = Vec::with_capacity(RELAY_HEADER_LEN + payload.len());
-                        out.extend_from_slice(&RELAY_PACKET_MAGIC);
-                        out.extend_from_slice(&circuit_id);
-                        out.push(if side == 0 { 1 } else { 0 });
-                        out.extend_from_slice(payload);
-                        Some((dst, out))
-                    }
+                if let Some(tx) = tcp_src_tx {
+                    circuit.a_tcp_tx = Some(tx);
+                }
+                target_tcp = circuit.b_tcp_tx.clone();
+                target_udp = circuit.b_addr;
+            } else {
+                if let Some(addr) = udp_src {
+                    circuit.b_addr = Some(addr);
+                }
+                if let Some(tx) = tcp_src_tx {
+                    circuit.b_tcp_tx = Some(tx);
+                }
+                target_tcp = circuit.a_tcp_tx.clone();
+                target_udp = circuit.a_addr;
+            }
+            if !payload.is_empty() {
+                let next_bytes = circuit.bytes_forwarded.saturating_add(payload.len() as u64);
+                if next_bytes > circuit.max_bytes {
+                    expired_or_over = true;
+                    target_tcp = None;
+                    target_udp = None;
                 } else {
-                    guard.stats.total_packets_dropped += 1;
-                    None
+                    circuit.bytes_forwarded = next_bytes;
                 }
             }
-        };
+        }
+    } else {
+        guard.stats.total_packets_dropped += 1;
+    }
 
-        if let Some((dst, out)) = forward_target
-            && socket.send_to(&out, dst).await.is_err()
-            && let Ok(mut guard) = state.lock()
-        {
-            guard.stats.total_packets_dropped += 1;
+    if expired_or_over {
+        guard.circuits.remove(&circuit_id);
+        guard.stats.total_packets_dropped += 1;
+        refresh_counts(&mut guard);
+        return RoutedDelivery::None;
+    }
+    if payload.is_empty() {
+        // 纯绑定/保活包只学习地址或绑定队列，不转发。
+        return RoutedDelivery::None;
+    }
+    if target_tcp.is_none() && target_udp.is_none() {
+        guard.stats.total_packets_dropped += 1;
+        return RoutedDelivery::None;
+    }
+
+    let allowed_bw = if is_social {
+        guard
+            .social_bw
+            .try_consume(payload.len() as u64, social_bw_limit)
+    } else {
+        guard
+            .owner_bw
+            .try_consume(payload.len() as u64, owner_bw_limit)
+    };
+    if !allowed_bw {
+        guard.stats.total_packets_dropped += 1;
+        return RoutedDelivery::None;
+    }
+
+    guard.stats.total_packets_forwarded += 1;
+    guard.stats.total_bytes_forwarded = guard
+        .stats
+        .total_bytes_forwarded
+        .saturating_add(payload.len() as u64);
+    if guard.capture_enabled && guard.captured_payloads.len() < 128 {
+        guard.captured_payloads.push(payload.to_vec());
+    }
+
+    let flipped_side = if side == 0 { 1 } else { 0 };
+    if let Some(tcp_tx) = target_tcp {
+        // TCP 回退载荷格式：circuit_id(16) + side(1) + raw_quic_payload
+        let mut frame = Vec::with_capacity(17 + payload.len());
+        frame.extend_from_slice(&circuit_id);
+        frame.push(flipped_side);
+        frame.extend_from_slice(payload);
+        RoutedDelivery::Tcp(tcp_tx, frame)
+    } else if let Some(dst) = target_udp {
+        let mut out = Vec::with_capacity(RELAY_HEADER_LEN + payload.len());
+        out.extend_from_slice(&RELAY_PACKET_MAGIC);
+        out.extend_from_slice(&circuit_id);
+        out.push(flipped_side);
+        out.extend_from_slice(payload);
+        RoutedDelivery::Udp(dst, out)
+    } else {
+        RoutedDelivery::None
+    }
+}
+
+async fn deliver_routed(
+    socket: &Arc<UdpSocket>,
+    state: &Arc<Mutex<RelayState>>,
+    delivery: RoutedDelivery,
+) {
+    match delivery {
+        RoutedDelivery::None => {}
+        RoutedDelivery::Udp(dst, out) => {
+            if socket.send_to(&out, dst).await.is_err()
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.stats.total_packets_dropped += 1;
+            }
+        }
+        RoutedDelivery::Tcp(tx, frame) => {
+            // 严格有界队列非阻塞投递：满则直接丢包，杜绝 TCP 回退无限缓存（ADR 0022）。
+            if tx.try_send(frame).is_err()
+                && let Ok(mut guard) = state.lock()
+            {
+                guard.stats.total_packets_dropped += 1;
+            }
         }
     }
 }
