@@ -13,3 +13,10 @@ workspace = true
 
 [dependencies]
 aa4c-types.workspace = true
+blake3.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

@@ -38,6 +38,9 @@ aa4c-engine = { path = "crates/aa4c-engine" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+blake3 = { version = "1", default-features = false, features = ["pure"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["zeroize"] }
+getrandom = "0.3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
