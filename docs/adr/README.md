@@ -40,3 +40,4 @@
 | [0020](0020-cap-std-for-granted-roots.md) | 授予的文件根用 cap-std，不自研 openat 沙箱 | 已接受（附 M0 验证条件）|
 | [0021](0021-primary-devices-and-two-step-trust.md) | 主设备分层与多主设备二次验证 | 已接受 |
 | [0022](0022-narrow-tcp-fallback-for-relay-only.md) | 仅为中转站保留极窄的 TLS/TCP 回退通道 | 已接受（延后实现）|
+| [0023](0023-egui-for-desktop-shell.md) | 桌面版外壳采用 egui | 已接受 |
