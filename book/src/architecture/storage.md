@@ -1,6 +1,6 @@
 # 存储
 
-> 决定见 [ADR 0006](../../../docs/adr/0006-redb-not-sqlite.md)（已接受，附 M0 验证条件）。
+> 决定见 [ADR 0006](../../../docs/adr/0006-redb-not-sqlite.md)（已接受并全部验证通过，含 100 万条 `folder_index` 压测与 `compact()` 验证）。
 
 ## 数据目录
 

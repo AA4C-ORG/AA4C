@@ -66,7 +66,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 | `share` | `share.list` | `share.create`、`share.revoke` | `share.accept` |
 | `webdrop` | `webdrop.list` | `webdrop.stop` | `webdrop.start` |
 | `spaces` | `spaces.list` | `spaces.create` | `spaces.invite.accept`、`spaces.member.add`、`spaces.member.remove`、`spaces.member.role`、`spaces.leave` |
-| `folders` | `folders.list`、`folders.browse` | `folders.create`、`folders.fetch`、`folders.camera_upload.set` | — |
+| `folders` | `folders.list`、`folders.browse` | `folders.create`、`folders.fetch`、`folders.sync`、`folders.camera_upload.set` | — |
 | `relay` | `relay.status` | `relay.enable`、`relay.disable`、`relay.use` | `relay.social.set` |
 | `services` | `services.list` | — | `services.publish`、`services.unpublish` |
 | `tunnel` | `tunnel.list` | `tunnel.open`、`tunnel.close` | — |
