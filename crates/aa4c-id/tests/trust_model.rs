@@ -467,4 +467,13 @@ fn hostile_inputs_json_roundtrip_debug_redaction_and_safety_code() {
     assert_eq!(c1, c2);
     assert_ne!(c1, c3);
     assert_eq!(c1.digits.len(), 7); // "NNN NNN"
+
+    // 恢复码往返、大小写与空白容错、单字符篡改校验和拦截。
+    let code = aa4c_id::encode_recovery_code(&me);
+    let restored = aa4c_id::decode_recovery_code(&code.to_lowercase().replace('-', " ")).unwrap();
+    assert_eq!(restored.public_key(), me.public_key());
+    let mut bad_chars: Vec<char> = code.chars().collect();
+    bad_chars[0] = if bad_chars[0] == '0' { '2' } else { '0' };
+    let bad_code: String = bad_chars.into_iter().collect();
+    assert!(aa4c_id::decode_recovery_code(&bad_code).is_err());
 }

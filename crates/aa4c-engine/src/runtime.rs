@@ -1,4 +1,4 @@
-//! 引擎持久化运行时：管理 `tokio` 执行器、身份与状态库、QUIC 监听、附近设备表、收件箱与传输状态。
+//! 引擎持久化运行时：管理 `tokio` 执行器、身份与状态库、QUIC 监听、附近设备表、收件箱、传输与跨设备调用。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -6,29 +6,34 @@ use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aa4c_files::{
     CancelHandle, GateDecision, InboxGate, OfferDecision, SendPlan, cancel_channel,
-    receive_transfer_async, send_transfer,
+    receive_transfer_on_stream, send_transfer,
 };
-use aa4c_id::{DeviceCert, DeviceKey, DeviceRole, IdentityRootKey, PrimaryEpoch, PublicKey};
+use aa4c_id::{
+    DeviceCert, DeviceKey, DeviceRole, IdentityRootKey, IssuerType, PrimaryEpoch, PublicKey,
+    Revocation, decode_recovery_code, encode_recovery_code,
+};
 use aa4c_net::{
-    ExpectPeer, LocalHandshakeContext, PeerRelation, QuicEndpoint, handshake_inbound,
-    handshake_outbound,
+    ExpectPeer, LocalHandshakeContext, PeerConnection, PeerRelation, QuicEndpoint,
+    finish_gracefully, handshake_inbound, handshake_outbound, read_frame, write_frame,
 };
 use aa4c_state::{
     AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
     ReceiveMode, ReceivePolicy, SecretStore, StateStore,
 };
 use aa4c_types::{CommandError, ErrorCode};
-use aa4c_wire::SendOffer;
+use aa4c_wire::{CmdCall, CmdResult, SendOffer, WireErrorMessage, WireMessage};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 use zeroize::Zeroize;
 
+use crate::context::CallerContext;
+use crate::engine::CommandDispatcher;
 use crate::events::EventBus;
 
 const SECRET_SLOT_DEVICE_KEY: &str = "device_key";
@@ -80,6 +85,20 @@ pub struct NearbyPeer {
     pub last_seen: u64,
 }
 
+/// 我的设备摘要（供 `devices.list` 与跨设备调用解析）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MyDeviceSummary {
+    pub device_hex: String,
+    pub device_fingerprint: String,
+    pub name: String,
+    pub platform: String,
+    pub role: DeviceRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<SocketAddr>,
+    pub is_self: bool,
+    pub revoked: bool,
+}
+
 /// 传输状态快照（`transfers.list` / `transfers.show` 返回）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferRecord {
@@ -109,7 +128,7 @@ pub struct InboxItem {
     pub received_at: u64,
 }
 
-/// 等待确认的收件箱条目摘要（不含内部 oneshot 通道）。
+/// 等待确认的收件箱条目摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingInboxSummary {
     pub transfer_id: String,
@@ -137,12 +156,15 @@ impl fmt::Debug for PendingInboxEntry {
 #[derive(Debug, Default)]
 struct LiveState {
     nearby: BTreeMap<String, NearbyPeer>,
+    my_devices: BTreeMap<String, MyDeviceSummary>,
     transfers: BTreeMap<String, TransferRecord>,
     cancel_handles: BTreeMap<String, CancelHandle>,
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
     inbox_history: Vec<InboxItem>,
     gate: InboxGate,
 }
+
+pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
 
 /// 持有异步运行时、QUIC 端点与持久化状态的引擎内核。
 pub(crate) struct LiveRuntime {
@@ -153,11 +175,13 @@ pub(crate) struct LiveRuntime {
     config_path: PathBuf,
     save_dir: PathBuf,
     save_root: Arc<GrantedRoot>,
+    secrets: FileSecretStore,
     store: Mutex<StateStore>,
     config: Mutex<AppConfig>,
     identity: Mutex<LocalIdentityRecord>,
     state: Mutex<LiveState>,
     events: Arc<EventBus>,
+    dispatcher: OnceLock<Weak<CommandDispatcher>>,
     shutdown_tx: watch::Sender<bool>,
     seq: AtomicU64,
 }
@@ -174,6 +198,7 @@ impl fmt::Debug for LiveRuntime {
 impl LiveRuntime {
     pub(crate) fn start(
         options: EngineOptions,
+        joined: Option<JoinedIdentityInput>,
         events: Arc<EventBus>,
     ) -> Result<Arc<Self>, CommandError> {
         fs::create_dir_all(&options.data_dir)
@@ -203,8 +228,29 @@ impl LiveRuntime {
         let secrets = FileSecretStore::new(options.data_dir.join("secrets"))
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("open secret store: {e}")))?;
 
-        let (identity, device_key) =
-            load_or_init_identity(&store, &secrets, &config.me.device_name)?;
+        let (identity, device_key) = match joined {
+            Some((person, epoch_chain, device_cert, device_key)) => {
+                let mut dev_seed = device_key.to_seed_bytes();
+                secrets
+                    .put_secret(SECRET_SLOT_DEVICE_KEY, &dev_seed)
+                    .map_err(|e| {
+                        CommandError::new(ErrorCode::Io, format!("save device key: {e}"))
+                    })?;
+                dev_seed.zeroize();
+                let record = LocalIdentityRecord {
+                    person,
+                    device: device_key.public_key(),
+                    epoch_chain,
+                    device_cert,
+                    root_offline: true,
+                };
+                store
+                    .save_local_identity(&record)
+                    .map_err(|e| CommandError::new(ErrorCode::Io, format!("save identity: {e}")))?;
+                (record, device_key)
+            }
+            None => load_or_init_identity(&store, &secrets, &config.me.device_name)?,
+        };
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -219,6 +265,21 @@ impl LiveRuntime {
             .local_addr()
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("local addr: {e}")))?;
 
+        let mut initial_state = LiveState::default();
+        initial_state.my_devices.insert(
+            identity.device.to_hex(),
+            MyDeviceSummary {
+                device_hex: identity.device.to_hex(),
+                device_fingerprint: identity.device.fingerprint().short_hex(),
+                name: identity.device_cert.name.clone(),
+                platform: identity.device_cert.platform.clone(),
+                role: identity.device_cert.role,
+                addr: Some(local_addr),
+                is_self: true,
+                revoked: false,
+            },
+        );
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let live = Arc::new(Self {
             runtime,
@@ -228,17 +289,23 @@ impl LiveRuntime {
             config_path,
             save_dir,
             save_root,
+            secrets,
             store: Mutex::new(store),
             config: Mutex::new(config),
             identity: Mutex::new(identity),
-            state: Mutex::new(LiveState::default()),
+            state: Mutex::new(initial_state),
             events,
+            dispatcher: OnceLock::new(),
             shutdown_tx,
             seq: AtomicU64::new(1),
         });
 
         spawn_accept_loop(live.clone(), shutdown_rx);
         Ok(live)
+    }
+
+    pub(crate) fn attach_dispatcher(&self, dispatcher: Weak<CommandDispatcher>) {
+        let _ = self.dispatcher.set(dispatcher);
     }
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
@@ -290,6 +357,173 @@ impl LiveRuntime {
             .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
     }
 
+    /// 导出恢复码；若 `go_offline = true`，则安全擦除本机身份根私钥并标记 `root_offline = true`。
+    pub(crate) fn export_recovery_code(
+        &self,
+        go_offline: bool,
+    ) -> Result<(String, bool), CommandError> {
+        let secret = self
+            .secrets
+            .get_secret(SECRET_SLOT_IDENTITY_ROOT)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+            .ok_or_else(|| {
+                CommandError::not_found("identity root key is already offline on this device")
+            })?;
+        let mut seed: [u8; 32] = secret
+            .expose()
+            .try_into()
+            .map_err(|_| CommandError::internal("corrupt identity root seed"))?;
+        let root = IdentityRootKey::from_seed(seed);
+        seed.zeroize();
+        let code = encode_recovery_code(&root);
+
+        if go_offline {
+            self.secrets
+                .delete_secret(SECRET_SLOT_IDENTITY_ROOT)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            let mut id_guard = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
+            id_guard.root_offline = true;
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .save_local_identity(&id_guard)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        }
+
+        let offline = self.local_identity().root_offline;
+        Ok((code, offline))
+    }
+
+    /// 由当前有效主设备为新设备签发普通设备证书（不复制任何私钥，ADR 0021）。
+    pub(crate) fn issue_standard_device_join(
+        &self,
+        new_device_key: PublicKey,
+        name: &str,
+        platform: &str,
+        addr: Option<SocketAddr>,
+    ) -> Result<(LocalIdentityRecord, DeviceCert), CommandError> {
+        let id = self.local_identity();
+        let active_epoch = id
+            .epoch_chain
+            .last()
+            .ok_or_else(|| CommandError::internal("empty primary epoch chain"))?;
+        if !active_epoch.contains_primary(&id.device) {
+            return Err(CommandError::permission_denied(
+                "only an active primary device can issue new device certificates",
+            )
+            .with_hint("perform devices.join.accept on one of your primary devices"));
+        }
+
+        let dev_key = self.load_device_key()?;
+        let cert = DeviceCert::issue_standard_by_primary(
+            id.person,
+            &dev_key,
+            new_device_key,
+            name,
+            platform,
+            now_secs(),
+        )
+        .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+
+        self.register_my_device(MyDeviceSummary {
+            device_hex: new_device_key.to_hex(),
+            device_fingerprint: new_device_key.fingerprint().short_hex(),
+            name: name.to_string(),
+            platform: platform.to_string(),
+            role: DeviceRole::Standard,
+            addr,
+            is_self: false,
+            revoked: false,
+        });
+
+        Ok((id, cert))
+    }
+
+    /// 吊销我的一台设备：普通设备由单台主设备立即吊销；≥2 台主设备时吊销主设备须恢复码（或 2-of-N 联签）。
+    pub(crate) fn revoke_my_device(
+        &self,
+        target_device: PublicKey,
+        reason: &str,
+        recovery_code: Option<&str>,
+    ) -> Result<Revocation, CommandError> {
+        let mut id_guard = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
+        let active_epoch = id_guard
+            .epoch_chain
+            .last()
+            .cloned()
+            .ok_or_else(|| CommandError::internal("empty primary epoch chain"))?;
+        let target_is_primary = active_epoch.contains_primary(&target_device);
+
+        let rev = if let Some(code) = recovery_code {
+            let root = decode_recovery_code(code)
+                .map_err(|e| CommandError::invalid_params(format!("invalid recovery code: {e}")))?;
+            if root.public_key() != id_guard.person {
+                return Err(CommandError::permission_denied(
+                    "recovery code does not belong to this person",
+                ));
+            }
+            if target_is_primary && active_epoch.primaries.len() >= 2 {
+                let remaining: Vec<PublicKey> = active_epoch
+                    .primaries
+                    .iter()
+                    .copied()
+                    .filter(|k| *k != target_device)
+                    .collect();
+                let next_epoch = active_epoch
+                    .propose_next(remaining, now_secs(), IssuerType::IdentityRoot)
+                    .and_then(|d| d.sign_with_root(&root))
+                    .map_err(|e| CommandError::internal(e.to_string()))?;
+                id_guard.epoch_chain.push(next_epoch);
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                store
+                    .save_local_identity(&id_guard)
+                    .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            }
+            Revocation::by_root(&root, target_device, now_secs(), reason)
+                .map_err(|e| CommandError::invalid_params(e.to_string()))?
+        } else {
+            if !active_epoch.contains_primary(&id_guard.device) {
+                return Err(CommandError::permission_denied(
+                    "standard devices cannot revoke other devices",
+                )
+                .with_hint("revoke devices from a primary device"));
+            }
+            if target_is_primary && active_epoch.primaries.len() >= 2 {
+                return Err(CommandError::permission_denied(
+                    "revoking a primary device requires a second primary device or the recovery code",
+                )
+                .with_hint("provide recovery_code or cosign with another primary device"));
+            }
+            let dev_key = self.load_device_key()?;
+            Revocation::by_primary(id_guard.person, &dev_key, target_device, now_secs(), reason)
+                .map_err(|e| CommandError::invalid_params(e.to_string()))?
+        };
+        drop(id_guard);
+
+        {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .record_revocation(&rev)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(dev) = state.my_devices.get_mut(&target_device.to_hex()) {
+                dev.revoked = true;
+            }
+        }
+        Ok(rev)
+    }
+
+    pub(crate) fn list_my_devices(&self) -> Vec<MyDeviceSummary> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.my_devices.values().cloned().collect()
+    }
+
+    pub(crate) fn register_my_device(&self, dev: MyDeviceSummary) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.my_devices.insert(dev.device_hex.clone(), dev);
+    }
+
     pub(crate) fn add_contact(
         &self,
         contact: &ContactRecord,
@@ -298,6 +532,69 @@ impl LiveRuntime {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         store
             .accept_contact(contact, secret)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
+    pub(crate) fn list_contacts(&self) -> Result<Vec<ContactRecord>, CommandError> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .list_contacts()
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
+    pub(crate) fn update_contact<F>(
+        &self,
+        person_query: &str,
+        f: F,
+    ) -> Result<ContactRecord, CommandError>
+    where
+        F: FnOnce(&mut ContactRecord),
+    {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let contacts = store
+            .list_contacts()
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        let secrets = store
+            .list_contact_discovery_secrets()
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        let mut target = contacts
+            .into_iter()
+            .find(|c| {
+                c.person.to_hex() == person_query
+                    || c.person.fingerprint().short_hex() == person_query
+                    || c.remark == person_query
+            })
+            .ok_or_else(|| {
+                CommandError::not_found(format!("contact `{person_query}` not found"))
+            })?;
+        let secret = secrets
+            .into_iter()
+            .find(|(p, _)| *p == target.person)
+            .map(|(_, s)| s)
+            .unwrap_or_else(|| DiscoverySecret::from_bytes([0u8; 32]));
+        f(&mut target);
+        store
+            .accept_contact(&target, &secret)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        Ok(target)
+    }
+
+    pub(crate) fn remove_contact(&self, person_query: &str) -> Result<bool, CommandError> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let contacts = store
+            .list_contacts()
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        let Some(found) = contacts.into_iter().find(|c| {
+            c.person.to_hex() == person_query
+                || c.person.fingerprint().short_hex() == person_query
+                || c.remark == person_query
+        }) else {
+            return Err(CommandError::not_found(format!(
+                "contact `{person_query}` not found"
+            )));
+        };
+        store
+            .remove_contact(&found.person)
             .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
     }
 
@@ -342,8 +639,45 @@ impl LiveRuntime {
         (pending, history)
     }
 
+    pub(crate) fn resolve_my_device(
+        &self,
+        query: &str,
+    ) -> Result<(PublicKey, SocketAddr), CommandError> {
+        let needle = query.strip_prefix("my:").unwrap_or(query);
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let matches: Vec<&MyDeviceSummary> = guard
+            .my_devices
+            .values()
+            .filter(|d| {
+                !d.is_self
+                    && !d.revoked
+                    && (d.device_hex == needle
+                        || d.device_fingerprint == needle
+                        || d.name == needle)
+            })
+            .collect();
+        match matches.as_slice() {
+            [only] => {
+                let key = PublicKey::from_hex(&only.device_hex)
+                    .map_err(|_| CommandError::internal("corrupt my device public key"))?;
+                let addr = only.addr.ok_or_else(|| {
+                    CommandError::new(
+                        ErrorCode::Unreachable,
+                        format!("no known address for device `{}`", only.name),
+                    )
+                })?;
+                Ok((key, addr))
+            }
+            [] => Err(CommandError::not_found(format!(
+                "my device `{query}` not found"
+            ))),
+            _ => Err(CommandError::invalid_params(format!(
+                "my device `{query}` is ambiguous"
+            ))),
+        }
+    }
+
     pub(crate) fn resolve_target(&self, to: &str) -> Result<(PublicKey, SocketAddr), CommandError> {
-        // 支持显式直连格式 `<64-char-device-pubkey-hex>@<ip:port>`。
         if let Some((hex, addr_str)) = to.split_once('@') {
             let key = PublicKey::from_hex(hex)
                 .map_err(|_| CommandError::invalid_params("invalid target device public key"))?;
@@ -351,6 +685,12 @@ impl LiveRuntime {
                 .parse()
                 .map_err(|_| CommandError::invalid_params("invalid target socket address"))?;
             return Ok((key, addr));
+        }
+
+        if to.starts_with("my:")
+            && let Ok(found) = self.resolve_my_device(to)
+        {
+            return Ok(found);
         }
 
         let needle = to.strip_prefix("my:").unwrap_or(to);
@@ -377,6 +717,86 @@ impl LiveRuntime {
                     .with_hint("specify the device fingerprint instead of the display name"),
             ),
         }
+    }
+
+    /// 跨设备执行一个 `read` 或 `act` 命令（`devices.run` -> `cmd.call` / `cmd.result`，ADR 0018）。
+    pub(crate) fn run_remote_command(
+        &self,
+        peer_key: PublicKey,
+        peer_addr: SocketAddr,
+        command_id: String,
+        params: Value,
+    ) -> Result<Value, CommandError> {
+        let handshake_ctx = self.handshake_context()?;
+        let request_id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+
+        self.runtime.block_on(async {
+            let fut = async {
+                let raw = self
+                    .endpoint
+                    .dial(peer_addr, peer_key)
+                    .await
+                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                let peer = handshake_outbound(raw, &handshake_ctx)
+                    .await
+                    .map_err(|e| CommandError::permission_denied(e.to_string()))?;
+                if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
+                    peer.close(b"not my device");
+                    return Err(CommandError::permission_denied(
+                        "devices.run is only allowed across my own devices",
+                    ));
+                }
+
+                let (mut send, mut recv) = peer
+                    .open_bi()
+                    .await
+                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                write_frame(
+                    &mut send,
+                    &WireMessage::CmdCall(CmdCall {
+                        request_id: request_id.clone(),
+                        command_id,
+                        params,
+                    }),
+                )
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+
+                let reply = read_frame(&mut recv)
+                    .await
+                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+                finish_gracefully(&mut send, &mut recv).await;
+                peer.close(b"done");
+
+                match reply {
+                    WireMessage::CmdResult(res) if res.request_id == request_id => {
+                        if res.ok {
+                            Ok(res.result.unwrap_or_else(|| json!({})))
+                        } else if let Some(err) = res.error {
+                            let mut ce = CommandError::new(err.code, err.message);
+                            if let Some(hint) = err.hint {
+                                ce = ce.with_hint(hint);
+                            }
+                            if err.retryable {
+                                ce = ce.retryable();
+                            }
+                            Err(ce)
+                        } else {
+                            Err(CommandError::internal(
+                                "remote command failed without details",
+                            ))
+                        }
+                    }
+                    _ => Err(CommandError::internal("unexpected reply to cmd.call")),
+                }
+            };
+
+            tokio::time::timeout(Duration::from_secs(15), fut)
+                .await
+                .map_err(|_| {
+                    CommandError::new(ErrorCode::Unreachable, "remote command timed out")
+                })?
+        })
     }
 
     pub(crate) fn start_send(
@@ -568,6 +988,21 @@ impl LiveRuntime {
         });
     }
 
+    fn load_device_key(&self) -> Result<DeviceKey, CommandError> {
+        let secret = self
+            .secrets
+            .get_secret(SECRET_SLOT_DEVICE_KEY)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+            .ok_or_else(|| CommandError::internal("device private key missing"))?;
+        let mut seed: [u8; 32] = secret
+            .expose()
+            .try_into()
+            .map_err(|_| CommandError::internal("corrupt device key seed"))?;
+        let key = DeviceKey::from_seed(seed);
+        seed.zeroize();
+        Ok(key)
+    }
+
     fn handshake_context(&self) -> Result<LocalHandshakeContext, CommandError> {
         let identity = self.local_identity();
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -704,6 +1139,93 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
         return;
     };
 
+    let Ok((mut send, mut recv)) = peer.accept_bi().await else {
+        peer.close(b"no stream");
+        return;
+    };
+    let Ok(first_msg) = read_frame(&mut recv).await else {
+        peer.close(b"bad frame");
+        return;
+    };
+
+    match first_msg {
+        WireMessage::SendOffer(offer) => {
+            handle_inbound_send(live, &peer, send, recv, offer).await;
+        }
+        WireMessage::CmdCall(call) => {
+            handle_inbound_cmd_call(live, &peer, &mut send, &mut recv, call).await;
+        }
+        WireMessage::Unknown { msg_type, .. } => {
+            let _ = write_frame(&mut send, &WireMessage::unsupported_for(&msg_type)).await;
+            finish_gracefully(&mut send, &mut recv).await;
+        }
+        _ => {}
+    }
+    peer.close(b"done");
+}
+
+async fn handle_inbound_cmd_call(
+    live: Arc<LiveRuntime>,
+    peer: &PeerConnection,
+    send: &mut aa4c_net::SendStream,
+    recv: &mut aa4c_net::RecvStream,
+    call: CmdCall,
+) {
+    let reply = if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
+        cmd_err_reply(
+            &call.request_id,
+            CommandError::permission_denied("only my own devices may invoke remote commands"),
+        )
+    } else if !live.config().agents.accept_from_my_devices {
+        cmd_err_reply(
+            &call.request_id,
+            CommandError::permission_denied(
+                "this device has disabled remote commands from other devices",
+            ),
+        )
+    } else if let Some(dispatcher) = live.dispatcher.get().and_then(Weak::upgrade) {
+        let remote_ctx = CallerContext::remote_device(Arc::clone(&live.save_root));
+        match dispatcher.run(&remote_ctx, &call.command_id, call.params) {
+            Ok(result) => WireMessage::CmdResult(CmdResult {
+                request_id: call.request_id,
+                ok: true,
+                result: Some(result),
+                error: None,
+            }),
+            Err(err) => cmd_err_reply(&call.request_id, err),
+        }
+    } else {
+        cmd_err_reply(
+            &call.request_id,
+            CommandError::internal("dispatcher not initialized"),
+        )
+    };
+
+    let _ = write_frame(send, &reply).await;
+    finish_gracefully(send, recv).await;
+}
+
+fn cmd_err_reply(request_id: &str, err: CommandError) -> WireMessage {
+    WireMessage::CmdResult(CmdResult {
+        request_id: request_id.to_string(),
+        ok: false,
+        result: None,
+        error: Some(WireErrorMessage {
+            code: err.code,
+            message: err.message,
+            hint: err.hint,
+            retryable: err.retryable,
+        }),
+    })
+}
+
+async fn handle_inbound_send(
+    live: Arc<LiveRuntime>,
+    peer: &PeerConnection,
+    ctrl_send: aa4c_net::SendStream,
+    ctrl_recv: aa4c_net::RecvStream,
+    offer: SendOffer,
+) {
     let peer_device = peer.peer_device();
     let relation = peer.relation().clone();
     let relation_label = match &relation {
@@ -720,8 +1242,11 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
     let live_for_progress = Arc::clone(&live);
     let rel_for_decide = relation.clone();
 
-    let res = receive_transfer_async(
-        &peer,
+    let res = receive_transfer_on_stream(
+        peer,
+        ctrl_send,
+        ctrl_recv,
+        offer,
         &live.save_root,
         |offer: &SendOffer| {
             let offer = offer.clone();
@@ -870,7 +1395,6 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
             );
         }
     }
-    peer.close(b"done");
 }
 
 fn load_or_init_identity(

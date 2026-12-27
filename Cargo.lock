@@ -7,8 +7,10 @@ name = "aa4c"
 version = "0.0.0"
 dependencies = [
  "aa4c-engine",
+ "aa4c-state",
  "aa4c-types",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

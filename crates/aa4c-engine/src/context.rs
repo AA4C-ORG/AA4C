@@ -137,6 +137,32 @@ impl CallerContext {
         Self::restricted(Origin::Mcp, true)
     }
 
+    /// 跨设备调用（`devices.run`）在目标设备上重新生成的受限上下文（ADR 0018）：
+    /// 来源为 `Origin::Device`，最高 `act`，路径仅限目标设备的 `inbox` 根目录句柄。
+    pub fn remote_device(inbox_root: Arc<GrantedRoot>) -> Self {
+        let mut read_roots = BTreeMap::new();
+        read_roots.insert("inbox".to_string(), Arc::clone(&inbox_root));
+        let mut write_roots = BTreeMap::new();
+        write_roots.insert("inbox".to_string(), inbox_root);
+        Self {
+            origin: Origin::Device,
+            max_tier: Tier::Act,
+            human_present: false,
+            read_roots: RootScope::Granted(read_roots),
+            write_roots: RootScope::Granted(write_roots),
+            allowed_targets: TargetScope::Restricted {
+                allow_my_devices: true,
+                allowed_contacts: BTreeSet::new(),
+            },
+            allow_share: false,
+            allow_tunnel: false,
+            max_send_bytes: Some(1024 * 1024 * 1024),
+            max_session_send_bytes: None,
+            request_id: None,
+            deadline_epoch_ms: None,
+        }
+    }
+
     /// 命令行：继承系统用户权限，最高 `act`（信任变更走界面）。
     pub fn cli() -> Self {
         Self::unrestricted(Origin::Cli, Tier::Act, false)

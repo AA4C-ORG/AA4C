@@ -12,5 +12,5 @@ pub use gate::{
 pub use transfer::{
     CancelHandle, CancelToken, FileSource, MAX_FILE_RETRIES, OfferDecision, PART_SUFFIX,
     PlannedEntry, ReceiveOutcome, SendOutcome, SendPlan, TransferProgress, cancel_channel,
-    receive_transfer, receive_transfer_async, send_transfer,
+    receive_transfer, receive_transfer_async, receive_transfer_on_stream, send_transfer,
 };

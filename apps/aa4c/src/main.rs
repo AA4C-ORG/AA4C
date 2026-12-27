@@ -1,5 +1,7 @@
 //! AA4C 无界面版：常驻、CLI、本地 IPC、MCP、中转站（book/src/surfaces/cli.md）。
 
+mod mcp;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -373,9 +375,10 @@ fn main() -> ExitCode {
         ["run", rest @ ..] => run_single_command(rest),
         ["send", rest @ ..] => run_send(rest),
         ["up", rest @ ..] => run_up(rest),
+        ["mcp", rest @ ..] => mcp::run_mcp(rest),
         _ => {
             eprintln!(
-                "usage: aa4c <commands [--json] | run <id> [--params '<json>'] [--home <dir>] [--json] | send ... | up ...>"
+                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | mcp ...>"
             );
             ExitCode::from(2)
         }

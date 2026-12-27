@@ -1,6 +1,7 @@
 //! 内置命令，每组一个模块。
 
 mod config;
+mod contacts;
 mod devices;
 mod inbox;
 mod nearby;
@@ -15,6 +16,7 @@ use crate::engine::Engine;
 
 pub(crate) fn register_all(engine: &mut Engine) {
     config::register(engine);
+    contacts::register(engine);
     devices::register(engine);
     inbox::register(engine);
     nearby::register(engine);

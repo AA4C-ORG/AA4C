@@ -5,16 +5,17 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
+use aa4c_id::{DeviceCert, DeviceKey, PrimaryEpoch, PublicKey};
 use aa4c_state::{ContactRecord, DiscoverySecret, LocalIdentityRecord};
 use aa4c_types::{CommandDescriptor, CommandError, Event};
 use serde_json::Value;
 
 use crate::context::CallerContext;
 use crate::events::EventBus;
-use crate::runtime::{EngineOptions, LiveRuntime, NearbyPeer};
+use crate::runtime::{EngineOptions, LiveRuntime, MyDeviceSummary, NearbyPeer};
 
 /// 命令实现可用的引擎状态（无状态元数据模式为 `None`，`Engine::start` 后挂载持久化异步运行时）。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Session {
     events: Arc<EventBus>,
     live: Option<Arc<LiveRuntime>>,
@@ -74,16 +75,65 @@ const RESERVED_PARAM_KEYS: &[&str] = &[
     "deadline_epoch_ms",
 ];
 
+/// 可供本机入口与跨设备入站 `cmd.call` 共同复用的只读命令分发器。
+pub(crate) struct CommandDispatcher {
+    commands: BTreeMap<String, Box<dyn Command>>,
+    session: Session,
+}
+
+impl CommandDispatcher {
+    pub(crate) fn run(
+        &self,
+        ctx: &CallerContext,
+        id: &str,
+        params: Value,
+    ) -> Result<Value, CommandError> {
+        let command = self
+            .commands
+            .get(id)
+            .ok_or_else(|| CommandError::not_found(format!("unknown command: {id}")))?;
+        let descriptor = command.descriptor();
+
+        if let Some(object) = params.as_object()
+            && let Some(key) = RESERVED_PARAM_KEYS
+                .iter()
+                .find(|k| object.contains_key(**k))
+        {
+            return Err(CommandError::invalid_params(format!(
+                "parameter `{key}` is reserved"
+            )));
+        }
+        if descriptor.tier > ctx.max_tier {
+            return Err(CommandError::permission_denied(format!(
+                "{id} needs a higher capability level"
+            ))
+            .with_hint("trust-level changes are made by a person in the app"));
+        }
+        if descriptor.human_step && !ctx.human_present {
+            return Err(CommandError::needs_human(format!(
+                "{id} must be completed by a person"
+            )));
+        }
+
+        command.authorize(ctx, &params)?;
+        catch_unwind(AssertUnwindSafe(|| {
+            command.run(&self.session, ctx, &params)
+        }))
+        .unwrap_or_else(|_| Err(CommandError::internal(format!("{id} failed unexpectedly"))))
+    }
+}
+
 #[derive(Default)]
 pub struct Engine {
     commands: BTreeMap<String, Box<dyn Command>>,
     session: Session,
+    dispatcher: Option<Arc<CommandDispatcher>>,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
-            .field("commands", &self.commands.keys().collect::<Vec<_>>())
+            .field("commands", &self.command_ids())
             .field("live", &self.session.live.is_some())
             .finish()
     }
@@ -108,16 +158,45 @@ impl Engine {
     /// 启动带持久化状态库、身份密钥、QUIC 监听与收发运行时的完整引擎。
     pub fn start(options: EngineOptions) -> Result<Self, CommandError> {
         let events = Arc::new(EventBus::default());
-        let live = LiveRuntime::start(options, Arc::clone(&events))?;
-        let mut engine = Self {
-            commands: BTreeMap::new(),
-            session: Session {
-                events,
-                live: Some(live),
-            },
+        let live = LiveRuntime::start(options, None, Arc::clone(&events))?;
+        Ok(Self::finish_live_start(events, live))
+    }
+
+    /// 以已有身份签发的设备证书（例如普通设备 NAS，无身份根私钥）启动节点。
+    pub fn start_joined(
+        options: EngineOptions,
+        person: PublicKey,
+        epoch_chain: Vec<PrimaryEpoch>,
+        device_cert: DeviceCert,
+        device_key: DeviceKey,
+    ) -> Result<Self, CommandError> {
+        let events = Arc::new(EventBus::default());
+        let live = LiveRuntime::start(
+            options,
+            Some((person, epoch_chain, device_cert, device_key)),
+            Arc::clone(&events),
+        )?;
+        Ok(Self::finish_live_start(events, live))
+    }
+
+    fn finish_live_start(events: Arc<EventBus>, live: Arc<LiveRuntime>) -> Self {
+        let session = Session {
+            events,
+            live: Some(Arc::clone(&live)),
         };
-        crate::commands::register_all(&mut engine);
-        Ok(engine)
+        // 用无 live 的空壳收集注册命令，避免临时 Engine drop 时误触发 live.shutdown()。
+        let mut registrar = Self::empty();
+        crate::commands::register_all(&mut registrar);
+        let dispatcher = Arc::new(CommandDispatcher {
+            commands: std::mem::take(&mut registrar.commands),
+            session: session.clone(),
+        });
+        live.attach_dispatcher(Arc::downgrade(&dispatcher));
+        Self {
+            commands: BTreeMap::new(),
+            session,
+            dispatcher: Some(dispatcher),
+        }
     }
 
     pub fn empty() -> Self {
@@ -129,9 +208,20 @@ impl Engine {
             .insert(command.descriptor().id.clone(), command);
     }
 
+    fn command_map(&self) -> &BTreeMap<String, Box<dyn Command>> {
+        match &self.dispatcher {
+            Some(d) => &d.commands,
+            None => &self.commands,
+        }
+    }
+
+    fn command_ids(&self) -> Vec<&String> {
+        self.command_map().keys().collect()
+    }
+
     /// 全部命令描述，按 id 排序。
     pub fn descriptors(&self) -> Vec<CommandDescriptor> {
-        self.commands
+        self.command_map()
             .values()
             .map(|c| c.descriptor().clone())
             .collect()
@@ -170,7 +260,16 @@ impl Engine {
         Ok(())
     }
 
-    /// 写入一条已建立信任的联系人记录及其发现密钥（供 S7 添加联系人命令与测试台使用）。
+    /// 登记我的一台已知设备的地址与摘要（供 `devices.list` 与跨设备 `devices.run` 使用）。
+    pub fn register_my_device(&self, device: MyDeviceSummary) -> Result<(), CommandError> {
+        let Some(live) = self.session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.register_my_device(device);
+        Ok(())
+    }
+
+    /// 写入一条已建立信任的联系人记录及其发现密钥。
     pub fn add_contact(
         &self,
         contact: &ContactRecord,
@@ -191,6 +290,9 @@ impl Engine {
 
     /// 唯一的命令入口。顺序：查找 → 拒绝伪造上下文 → 能力级别 → 人类步骤 → 命令授权 → 执行（兜底捕获 panic）。
     pub fn run(&self, ctx: &CallerContext, id: &str, params: Value) -> Result<Value, CommandError> {
+        if let Some(dispatcher) = &self.dispatcher {
+            return dispatcher.run(ctx, id, params);
+        }
         let command = self
             .commands
             .get(id)

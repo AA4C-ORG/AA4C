@@ -1,4 +1,5 @@
-use aa4c_types::{CommandDescriptor, CommandError, Tier};
+use aa4c_types::{CommandDescriptor, CommandError, Effect, Tier};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{describe, empty_object_schema};
@@ -62,6 +63,39 @@ impl Command for MeShow {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryExportParams {
+    #[serde(default)]
+    go_offline: bool,
+}
+
+struct MeRecoveryExport(CommandDescriptor);
+
+impl Command for MeRecoveryExport {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = RecoveryExportParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        let (recovery_code, root_offline) = live.export_recovery_code(parsed.go_offline)?;
+        Ok(json!({
+            "recovery_code": recovery_code,
+            "root_offline": root_offline,
+        }))
+    }
+}
+
 pub(super) fn register(engine: &mut Engine) {
     engine.register(Box::new(StatusShow(describe(
         "status.show",
@@ -87,4 +121,22 @@ pub(super) fn register(engine: &mut Engine) {
             }
         }),
     ))));
+
+    let mut recovery = describe(
+        "me.recovery.export",
+        "Export the offline recovery code for the identity root (human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "go_offline": {"type": "boolean"}
+            }
+        }),
+        json!({"type": "object", "required": ["recovery_code", "root_offline"]}),
+    );
+    recovery.effects = vec![Effect::Trust, Effect::LocalWrite];
+    recovery.human_step = true;
+    recovery.idempotent = false;
+    engine.register(Box::new(MeRecoveryExport(recovery)));
 }

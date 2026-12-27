@@ -7,6 +7,7 @@ mod canonical;
 mod error;
 mod keys;
 mod model;
+mod recovery;
 mod safety_code;
 
 pub use error::IdError;
@@ -18,4 +19,5 @@ pub use model::{
     MAX_PLATFORM_BYTES, MAX_PRIMARY_DEVICES, MAX_REASON_BYTES, MAX_SIGNATURES, PrimaryEpoch,
     PrimaryEpochDraft, Revocation, RevocationDraft, VerifiedDevice, verify_device,
 };
+pub use recovery::{decode_recovery_code, encode_recovery_code};
 pub use safety_code::{SafetyCode, derive_safety_code};

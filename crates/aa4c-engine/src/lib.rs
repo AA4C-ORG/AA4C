@@ -11,4 +11,6 @@ mod runtime;
 
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};
-pub use runtime::{EngineOptions, InboxItem, NearbyPeer, PendingInboxSummary, TransferRecord};
+pub use runtime::{
+    EngineOptions, InboxItem, MyDeviceSummary, NearbyPeer, PendingInboxSummary, TransferRecord,
+};

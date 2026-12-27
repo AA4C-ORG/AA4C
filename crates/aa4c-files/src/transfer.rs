@@ -578,6 +578,38 @@ pub async fn receive_transfer_async<D, Fut, F>(
     conn: &PeerConnection,
     save_root: &GrantedRoot,
     decide: D,
+    on_progress: F,
+) -> Result<ReceiveOutcome, FilesError>
+where
+    D: FnOnce(&SendOffer) -> Fut,
+    Fut: std::future::Future<Output = OfferDecision>,
+    F: FnMut(TransferProgress),
+{
+    let (ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
+    let offer = match read_frame(&mut ctrl_recv).await? {
+        WireMessage::SendOffer(offer) => offer,
+        _ => return Err(FilesError::Protocol("expected send.offer")),
+    };
+    receive_transfer_on_stream(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        offer,
+        save_root,
+        decide,
+        on_progress,
+    )
+    .await
+}
+
+/// 在已接受并读出 `send.offer` 的控制流上继续完成文件接收（供引擎在首帧分流 `send.offer` / `cmd.call` 后调用）。
+pub async fn receive_transfer_on_stream<D, Fut, F>(
+    conn: &PeerConnection,
+    mut ctrl_send: aa4c_net::SendStream,
+    mut ctrl_recv: aa4c_net::RecvStream,
+    offer: SendOffer,
+    save_root: &GrantedRoot,
+    decide: D,
     mut on_progress: F,
 ) -> Result<ReceiveOutcome, FilesError>
 where
@@ -585,12 +617,6 @@ where
     Fut: std::future::Future<Output = OfferDecision>,
     F: FnMut(TransferProgress),
 {
-    let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
-    let offer = match read_frame(&mut ctrl_recv).await? {
-        WireMessage::SendOffer(offer) => offer,
-        _ => return Err(FilesError::Protocol("expected send.offer")),
-    };
-
     match decide(&offer).await {
         OfferDecision::Reject(reason) => {
             write_frame(

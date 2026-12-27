@@ -13,5 +13,9 @@ workspace = true
 
 [dependencies]
 aa4c-engine.workspace = true
+aa4c-state.workspace = true
 aa4c-types.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
