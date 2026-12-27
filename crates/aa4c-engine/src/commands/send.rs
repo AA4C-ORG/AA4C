@@ -1,11 +1,15 @@
-//! `send.*`：完成目标、句柄级文件根与字节预算授权；真实发送在 S5/S6 接入。
+//! `send.*`：完成目标、句柄级文件根与字节预算授权；运行时启动后走真实 QUIC 传输。
 
-use aa4c_types::{CommandDescriptor, CommandError, Effect, PathAccess, Tier};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use aa4c_files::SendPlan;
+use aa4c_types::{CommandDescriptor, CommandError, Effect, ErrorCode, PathAccess, Tier};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::describe;
-use crate::context::CallerContext;
+use crate::context::{CallerContext, RootScope};
 use crate::engine::{Command, Engine, Session};
 use crate::policy::{self, PathSpec};
 
@@ -66,17 +70,61 @@ impl Command for SendFilesCommand {
         Ok(())
     }
 
-    fn run(&self, _: &Session, _: &CallerContext, _: &Value) -> Result<Value, CommandError> {
-        Err(CommandError::unsupported(
-            "send.files is not implemented yet",
-        ))
+    fn run(
+        &self,
+        session: &Session,
+        ctx: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported(
+                "send.files is not implemented yet",
+            ));
+        };
+        let parsed = Self::parse(params)?;
+        let (peer_key, peer_addr) = live.resolve_target(&parsed.to)?;
+        let transfer_id = live.next_transfer_id();
+
+        let plan = match &ctx.read_roots {
+            RootScope::Granted(roots) => {
+                let mut granted_files = Vec::with_capacity(parsed.paths.len());
+                for spec in &parsed.paths {
+                    let PathSpec::Rooted { root, path } = spec else {
+                        return Err(CommandError::permission_denied(
+                            "restricted caller must pass rooted paths",
+                        ));
+                    };
+                    let Some(handle) = roots.get(root) else {
+                        return Err(CommandError::permission_denied("unknown read root"));
+                    };
+                    granted_files.push((Arc::clone(handle), path.clone()));
+                }
+                SendPlan::from_granted_files(&transfer_id, granted_files)
+                    .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+            }
+            RootScope::Unrestricted => {
+                let mut host_paths = Vec::with_capacity(parsed.paths.len());
+                for spec in &parsed.paths {
+                    let PathSpec::Raw(raw) = spec else {
+                        return Err(CommandError::invalid_params(
+                            "unrestricted caller must pass host paths",
+                        ));
+                    };
+                    host_paths.push(PathBuf::from(raw));
+                }
+                SendPlan::from_host_paths(&transfer_id, &host_paths)
+                    .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+            }
+        };
+
+        let id = live.start_send(peer_key, peer_addr, plan)?;
+        Ok(json!({"transfer": id}))
     }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SendText {
-    #[allow(dead_code)]
     text: String,
     to: String,
 }
@@ -94,10 +142,54 @@ impl Command for SendTextCommand {
         policy::check_target(ctx, &parsed.to)
     }
 
-    fn run(&self, _: &Session, _: &CallerContext, _: &Value) -> Result<Value, CommandError> {
-        Err(CommandError::unsupported(
-            "send.text is not implemented yet",
-        ))
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported(
+                "send.text is not implemented yet",
+            ));
+        };
+        let parsed = SendText::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let (peer_key, peer_addr) = live.resolve_target(&parsed.to)?;
+        let transfer_id = live.next_transfer_id();
+        let plan = SendPlan::text(&transfer_id, parsed.text)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let id = live.start_send(peer_key, peer_addr, plan)?;
+        Ok(json!({"transfer": id}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SendCancelParams {
+    transfer: String,
+}
+
+struct SendCancelCommand(CommandDescriptor);
+
+impl Command for SendCancelCommand {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = SendCancelParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.cancel_transfer(&parsed.transfer)?;
+        Ok(json!({"cancelled": true, "transfer": parsed.transfer}))
     }
 }
 
@@ -157,4 +249,19 @@ pub(super) fn register(engine: &mut Engine) {
     text.long_running = true;
     text.idempotent = false;
     engine.register(Box::new(SendTextCommand(text)));
+
+    let mut cancel = describe(
+        "send.cancel",
+        "Cancel an active transfer and clean up unfinished partial files.",
+        Tier::Act,
+        json!({
+            "type": "object",
+            "required": ["transfer"],
+            "additionalProperties": false,
+            "properties": {"transfer": {"type": "string"}}
+        }),
+        json!({"type": "object", "required": ["cancelled"], "properties": {"cancelled": {"type": "boolean"}}}),
+    );
+    cancel.effects = vec![Effect::Network];
+    engine.register(Box::new(SendCancelCommand(cancel)));
 }

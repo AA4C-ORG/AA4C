@@ -1,13 +1,56 @@
-//! AA4C 无界面版：常驻、CLI、本地 IPC、MCP、中转站。
+//! AA4C 无界面版：常驻、CLI、本地 IPC、MCP、中转站（book/src/surfaces/cli.md）。
 
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
-use aa4c_engine::Engine;
+use aa4c_engine::{CallerContext, Engine, EngineOptions};
+use aa4c_types::{CommandError, ErrorCode};
+use serde_json::{Value, json};
 
-fn commands(json: bool) -> Result<(), String> {
+fn exit_code_for(code: ErrorCode) -> ExitCode {
+    match code {
+        ErrorCode::InvalidParams => ExitCode::from(2),
+        ErrorCode::NotFound => ExitCode::from(3),
+        ErrorCode::Unreachable => ExitCode::from(4),
+        ErrorCode::NeedsHuman | ErrorCode::PermissionDenied => ExitCode::from(5),
+        ErrorCode::Rejected
+        | ErrorCode::Busy
+        | ErrorCode::Unsupported
+        | ErrorCode::Io
+        | ErrorCode::Internal => ExitCode::from(1),
+    }
+}
+
+fn print_error(err: &CommandError, as_json: bool) -> ExitCode {
+    if as_json {
+        let body = json!({ "error": err });
+        if let Ok(text) = serde_json::to_string(&body) {
+            println!("{text}");
+        }
+    } else {
+        eprintln!("error ({:?}): {}", err.code, err.message);
+        if let Some(hint) = &err.hint {
+            eprintln!("hint: {hint}");
+        }
+    }
+    exit_code_for(err.code)
+}
+
+fn default_home() -> PathBuf {
+    if let Ok(home) = std::env::var("AA4C_HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home);
+    }
+    std::env::temp_dir().join("aa4c-home")
+}
+
+fn commands(json_out: bool) -> Result<(), String> {
     let engine = Engine::new();
     let descriptors = engine.descriptors();
-    if json {
+    if json_out {
         let text = serde_json::to_string_pretty(&descriptors).map_err(|e| e.to_string())?;
         println!("{text}");
     } else {
@@ -16,28 +59,325 @@ fn commands(json: bool) -> Result<(), String> {
                 .ok()
                 .and_then(|v| v.as_str().map(str::to_owned))
                 .unwrap_or_default();
-            println!("{:<24}{:<7}{}", d.id, tier, d.summary);
+            println!("{:<26}{:<7}{}", d.id, tier, d.summary);
         }
     }
     Ok(())
 }
 
+fn run_single_command(args: &[&str]) -> ExitCode {
+    let Some(&cmd_id) = args.first() else {
+        eprintln!("usage: aa4c run <command-id> [--params '<json>'] [--home <dir>] [--json]");
+        return ExitCode::from(2);
+    };
+
+    let mut params_str: Option<&str> = None;
+    let mut home: Option<PathBuf> = None;
+    let mut as_json = false;
+    let mut idx = 1;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--params") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--params requires a JSON argument");
+                    return ExitCode::from(2);
+                };
+                params_str = Some(val);
+                idx += 2;
+            }
+            Some("--home") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = Some(PathBuf::from(val));
+                idx += 2;
+            }
+            Some("--json") => {
+                as_json = true;
+                idx += 1;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+
+    let params: Value = match params_str {
+        Some(raw) => match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(e) => {
+                return print_error(
+                    &CommandError::invalid_params(format!("invalid --params JSON: {e}")),
+                    as_json,
+                );
+            }
+        },
+        None => json!({}),
+    };
+
+    let engine = match home {
+        Some(dir) => match Engine::start(EngineOptions::new(dir)) {
+            Ok(e) => e,
+            Err(err) => return print_error(&err, as_json),
+        },
+        None => Engine::new(),
+    };
+
+    match engine.run(&CallerContext::cli(), cmd_id, params) {
+        Ok(value) => {
+            if let Ok(text) = serde_json::to_string_pretty(&value) {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => print_error(&err, as_json),
+    }
+}
+
+fn run_send(args: &[&str]) -> ExitCode {
+    let mut to: Option<String> = None;
+    let mut files: Vec<String> = Vec::new();
+    let mut text: Option<String> = None;
+    let mut home = default_home();
+    let mut as_json = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--to") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--to requires <device_pubkey_hex>@<ip:port>");
+                    return ExitCode::from(2);
+                };
+                to = Some(v.to_string());
+                idx += 2;
+            }
+            Some("--file") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--file requires a path");
+                    return ExitCode::from(2);
+                };
+                files.push(v.to_string());
+                idx += 2;
+            }
+            Some("--text") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--text requires a string");
+                    return ExitCode::from(2);
+                };
+                text = Some(v.to_string());
+                idx += 2;
+            }
+            Some("--home") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(v);
+                idx += 2;
+            }
+            Some("--json") => {
+                as_json = true;
+                idx += 1;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+
+    let Some(target) = to else {
+        eprintln!(
+            "usage: aa4c send --to <pubkey_hex>@<ip:port> (--file <path>... | --text <str>) [--home <dir>] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+    if files.is_empty() == text.is_none() {
+        eprintln!("specify either --file or --text (not both)");
+        return ExitCode::from(2);
+    }
+
+    let engine = match Engine::start(EngineOptions::new(home)) {
+        Ok(e) => e,
+        Err(err) => return print_error(&err, as_json),
+    };
+    let events = engine.subscribe();
+
+    let started = if let Some(msg) = text {
+        engine.run(
+            &CallerContext::cli(),
+            "send.text",
+            json!({"text": msg, "to": target}),
+        )
+    } else {
+        engine.run(
+            &CallerContext::cli(),
+            "send.files",
+            json!({"paths": files, "to": target}),
+        )
+    };
+
+    let tx_id = match started {
+        Ok(val) => match val.get("transfer").and_then(Value::as_str) {
+            Some(id) => id.to_string(),
+            None => {
+                return print_error(
+                    &CommandError::internal("missing transfer id in response"),
+                    as_json,
+                );
+            }
+        },
+        Err(err) => return print_error(&err, as_json),
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < deadline {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let Ok(ev) = events.recv_timeout(left) else {
+            break;
+        };
+        if ev.data.get("transfer").and_then(Value::as_str) != Some(tx_id.as_str()) {
+            continue;
+        }
+        if ev.kind == "transfer.done" {
+            if let Ok(line) = serde_json::to_string(&ev.data) {
+                println!("{line}");
+            }
+            engine.shutdown();
+            return ExitCode::SUCCESS;
+        }
+        if ev.kind == "transfer.failed" {
+            let msg = ev
+                .data
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("transfer failed");
+            engine.shutdown();
+            return print_error(&CommandError::new(ErrorCode::Unreachable, msg), as_json);
+        }
+    }
+
+    engine.shutdown();
+    print_error(
+        &CommandError::new(ErrorCode::Unreachable, "timed out waiting for transfer"),
+        as_json,
+    )
+}
+
+fn run_up(args: &[&str]) -> ExitCode {
+    let mut home = default_home();
+    let mut bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+    let mut everyone = false;
+    let mut idx = 0;
+
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(v);
+                idx += 2;
+            }
+            Some("--bind") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--bind requires <ip:port>");
+                    return ExitCode::from(2);
+                };
+                match v.parse::<SocketAddr>() {
+                    Ok(addr) => bind = addr,
+                    Err(e) => {
+                        eprintln!("invalid --bind address: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
+            Some("--everyone") => {
+                everyone = true;
+                idx += 1;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+
+    let mut opts = EngineOptions::new(home).with_bind_addr(bind);
+    if let Ok(name) = std::env::var("AA4C_DEVICE_NAME")
+        && !name.is_empty()
+    {
+        opts = opts.with_device_name(name);
+    }
+
+    let engine = match Engine::start(opts) {
+        Ok(e) => e,
+        Err(err) => return print_error(&err, true),
+    };
+    if everyone {
+        let _ = engine.run(
+            &CallerContext::ui(true),
+            "nearby.receive_mode.set",
+            json!({"mode": "everyone", "duration_secs": 600}),
+        );
+    }
+
+    let events = engine.subscribe();
+    if let (Some(id), Some(addr)) = (engine.local_identity(), engine.local_addr()) {
+        let ready = json!({
+            "type": "engine.ready",
+            "person_fingerprint": id.person.fingerprint().short_hex(),
+            "device_fingerprint": id.device.fingerprint().short_hex(),
+            "device_pubkey": id.device.to_hex(),
+            "local_addr": addr.to_string(),
+        });
+        if let Ok(text) = serde_json::to_string(&ready) {
+            println!("{text}");
+        }
+    }
+
+    for ev in events {
+        if let Ok(text) = serde_json::to_string(&ev) {
+            println!("{text}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let result = match args.as_slice() {
-        ["commands"] => commands(false),
-        ["commands", "--json"] => commands(true),
+    match args.as_slice() {
+        ["commands"] => match commands(false) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(m) => {
+                eprintln!("{m}");
+                ExitCode::FAILURE
+            }
+        },
+        ["commands", "--json"] => match commands(true) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(m) => {
+                eprintln!("{m}");
+                ExitCode::FAILURE
+            }
+        },
+        ["run", rest @ ..] => run_single_command(rest),
+        ["send", rest @ ..] => run_send(rest),
+        ["up", rest @ ..] => run_up(rest),
         _ => {
-            eprintln!("usage: aa4c commands [--json]");
-            return ExitCode::from(2);
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(message) => {
-            eprintln!("{message}");
-            ExitCode::FAILURE
+            eprintln!(
+                "usage: aa4c <commands [--json] | run <id> [--params '<json>'] [--home <dir>] [--json] | send ... | up ...>"
+            );
+            ExitCode::from(2)
         }
     }
 }

@@ -140,7 +140,7 @@ pub async fn handshake_outbound(
     let peer_msg = read_frame(&mut recv).await?;
     finish_gracefully(&mut send, &mut recv).await;
 
-    complete_handshake(connection, peer_device, peer_msg, local)
+    complete_handshake(connection, peer_device, peer_msg, local, false)
 }
 
 /// 监听端执行 `Hello` 握手与关系判定（接受首条双向流）。
@@ -160,7 +160,7 @@ pub async fn handshake_inbound(
     write_frame(&mut send, &my_hello).await?;
     finish_gracefully(&mut send, &mut recv).await;
 
-    complete_handshake(connection, peer_device, peer_msg, local)
+    complete_handshake(connection, peer_device, peer_msg, local, true)
 }
 
 fn complete_handshake(
@@ -168,6 +168,7 @@ fn complete_handshake(
     peer_device: PublicKey,
     peer_msg: WireMessage,
     local: &LocalHandshakeContext,
+    is_inbound: bool,
 ) -> Result<PeerConnection, NetError> {
     let WireMessage::Hello(peer_hello) = peer_msg else {
         connection.close(1u32.into(), b"expected hello");
@@ -183,7 +184,7 @@ fn complete_handshake(
         }
     };
 
-    let relation = match verify_peer_relation(peer_device, &peer_hello, local) {
+    let relation = match verify_peer_relation(peer_device, &peer_hello, local, is_inbound) {
         Ok(rel) => rel,
         Err(err) => {
             connection.close(1u32.into(), b"auth rejected");
@@ -203,6 +204,7 @@ fn verify_peer_relation(
     peer_quic_device: PublicKey,
     hello: &Hello,
     local: &LocalHandshakeContext,
+    is_inbound: bool,
 ) -> Result<PeerRelation, NetError> {
     let cert: DeviceCert = serde_json::from_value(hello.device_cert.clone())
         .map_err(|_| NetError::UnexpectedHandshake("malformed device_cert"))?;
@@ -249,8 +251,8 @@ fn verify_peer_relation(
         });
     }
 
-    // 未知 Person：仅「所有人」模式允许作为 Stranger 接入。
-    if local.receive_mode != ReceiveMode::Everyone {
+    // 未知 Person：入站来电只在「所有人」模式允许作为 Stranger 接入；出站主动拨号按 Stranger 标记。
+    if is_inbound && local.receive_mode != ReceiveMode::Everyone {
         return Err(NetError::StrangerRejected);
     }
     let verified = verify_device(&cert.person, &chain, &cert, known_revs).ok();

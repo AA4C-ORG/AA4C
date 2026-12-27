@@ -553,15 +553,36 @@ where
     }
 }
 
-/// 接收端处理一次完整的 `Send` 传输，所有落盘全部经 `GrantedRoot` 沙箱目录句柄完成。
+/// 接收端处理一次完整的 `Send` 传输（同步决策回调版本）。
 pub async fn receive_transfer<D, F>(
+    conn: &PeerConnection,
+    save_root: &GrantedRoot,
+    decide: D,
+    on_progress: F,
+) -> Result<ReceiveOutcome, FilesError>
+where
+    D: FnOnce(&SendOffer) -> OfferDecision,
+    F: FnMut(TransferProgress),
+{
+    receive_transfer_async(
+        conn,
+        save_root,
+        |offer| std::future::ready(decide(offer)),
+        on_progress,
+    )
+    .await
+}
+
+/// 接收端处理一次完整的 `Send` 传输（异步决策版本，便于引擎挂起等待 `inbox.accept` / `inbox.reject`）。
+pub async fn receive_transfer_async<D, Fut, F>(
     conn: &PeerConnection,
     save_root: &GrantedRoot,
     decide: D,
     mut on_progress: F,
 ) -> Result<ReceiveOutcome, FilesError>
 where
-    D: FnOnce(&SendOffer) -> OfferDecision,
+    D: FnOnce(&SendOffer) -> Fut,
+    Fut: std::future::Future<Output = OfferDecision>,
     F: FnMut(TransferProgress),
 {
     let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await?;
@@ -570,7 +591,7 @@ where
         _ => return Err(FilesError::Protocol("expected send.offer")),
     };
 
-    match decide(&offer) {
+    match decide(&offer).await {
         OfferDecision::Reject(reason) => {
             write_frame(
                 &mut ctrl_send,

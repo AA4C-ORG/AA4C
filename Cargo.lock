@@ -7,6 +7,7 @@ name = "aa4c"
 version = "0.0.0"
 dependencies = [
  "aa4c-engine",
+ "aa4c-types",
  "serde_json",
 ]
 
@@ -31,6 +32,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
