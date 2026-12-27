@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aa4c_files::{
-    CancelHandle, GateDecision, InboxGate, OfferDecision, SendPlan, cancel_channel,
+    CancelHandle, GateDecision, InboxGate, OfferDecision, SendPlan, StagedWebUpload,
+    WEBDROP_SECURITY_WARNING_ZH, WebDropConfig, WebDropHandle, WebDropMode, WebDropSharedFile,
+    WebDropSnapshot, cancel_channel, commit_staged_upload, discard_staged_upload,
     receive_transfer_on_stream, send_transfer,
 };
 use aa4c_id::{
@@ -148,8 +150,9 @@ pub struct PendingInboxSummary {
 
 struct PendingInboxEntry {
     summary: PendingInboxSummary,
-    peer_device: PublicKey,
+    peer_device: Option<PublicKey>,
     decision_tx: Option<oneshot::Sender<OfferDecision>>,
+    webdrop_staged: Option<StagedWebUpload>,
 }
 
 impl fmt::Debug for PendingInboxEntry {
@@ -220,6 +223,7 @@ pub(crate) struct LiveState {
     outbound_tunnels: BTreeMap<String, ActiveOutboundTunnel>,
     service_audits: Vec<ServiceAuditRecord>,
     pub(crate) peer_tiers: BTreeMap<PublicKey, ConnectionTier>,
+    webdrop_sessions: BTreeMap<String, WebDropHandle>,
 }
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
@@ -1242,27 +1246,62 @@ impl LiveRuntime {
         transfer_id: &str,
         allow_stranger: bool,
     ) -> Result<(), CommandError> {
-        let tx = {
+        let (tx, staged) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(entry) = guard.pending_inbox.get(transfer_id) else {
                 return Err(CommandError::not_found(format!(
                     "no pending inbox request `{transfer_id}`"
                 )));
             };
-            if entry.summary.relation == "stranger" && !allow_stranger {
+            if matches!(entry.summary.relation.as_str(), "stranger" | "web_drop") && !allow_stranger
+            {
                 return Err(CommandError::permission_denied(
-                    "stranger transfers must be accepted via inbox.accept_stranger",
+                    "stranger and web drop transfers must be accepted via inbox.accept_stranger",
                 )
-                .with_hint("a person must confirm stranger requests via inbox.accept_stranger"));
+                .with_hint(
+                    "a person must confirm unauthenticated requests via inbox.accept_stranger",
+                ));
             }
             let Some(mut removed) = guard.pending_inbox.remove(transfer_id) else {
                 return Err(CommandError::not_found("pending inbox vanished"));
             };
-            guard.gate.mark_accepted(&removed.peer_device, transfer_id);
-            removed.decision_tx.take()
+            if let Some(peer_dev) = removed.peer_device {
+                guard.gate.mark_accepted(&peer_dev, transfer_id);
+            }
+            (removed.decision_tx.take(), removed.webdrop_staged.take())
         };
         if let Some(sender) = tx {
             let _ = sender.send(OfferDecision::Accept);
+        }
+        if let Some(staged) = staged {
+            let final_name = commit_staged_upload(
+                &self.save_root,
+                &staged.staged_rel_path,
+                &staged.suggested_filename,
+            )
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            {
+                let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.inbox_history.push(InboxItem {
+                    transfer_id: transfer_id.to_string(),
+                    from_device: staged.remote_addr.clone(),
+                    relation: "web_drop".to_string(),
+                    status: "done".to_string(),
+                    files: vec![final_name.clone()],
+                    text: None,
+                    received_at: now_secs(),
+                });
+            }
+            self.events.publish(
+                "transfer.done",
+                json!({
+                    "transfer": transfer_id,
+                    "direction": "receive",
+                    "via": "web_drop",
+                    "files": [final_name],
+                    "bytes_transferred": staged.size,
+                }),
+            );
         }
         Ok(())
     }
@@ -1272,22 +1311,221 @@ impl LiveRuntime {
         transfer_id: &str,
         reason: Option<String>,
     ) -> Result<(), CommandError> {
-        let tx = {
+        let (tx, staged) = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(mut removed) = guard.pending_inbox.remove(transfer_id) else {
                 return Err(CommandError::not_found(format!(
                     "no pending inbox request `{transfer_id}`"
                 )));
             };
-            guard
-                .gate
-                .mark_rejected(removed.peer_device, transfer_id, now_secs());
-            removed.decision_tx.take()
+            if let Some(peer_dev) = removed.peer_device {
+                guard.gate.mark_rejected(peer_dev, transfer_id, now_secs());
+            }
+            (removed.decision_tx.take(), removed.webdrop_staged.take())
         };
         if let Some(sender) = tx {
             let _ = sender.send(OfferDecision::Reject(reason));
         }
+        if let Some(staged) = staged {
+            discard_staged_upload(&self.save_root, &staged.staged_rel_path);
+        }
         Ok(())
+    }
+
+    /// 启动临时局域网扫码收发页（Web drop，纯 HTML 零 JS，最长 10 分钟）。
+    pub(crate) fn start_webdrop(
+        self: &Arc<Self>,
+        mode: WebDropMode,
+        files: Vec<WebDropSharedFile>,
+        ttl_secs: u64,
+        max_upload_bytes: u64,
+        bind_addr: Option<SocketAddr>,
+        auto_close_after_done: bool,
+    ) -> Result<Value, CommandError> {
+        let session_id = format!("wd-{}-{}", now_secs(), self.next_seq());
+        let bind = bind_addr.unwrap_or_else(|| {
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+        });
+        let advertise_ip = if bind.ip().is_unspecified() {
+            Some(self.local_addr.ip())
+        } else {
+            Some(bind.ip())
+        };
+        let cfg = WebDropConfig {
+            session_id: session_id.clone(),
+            device_name: self.config().me.device_name,
+            mode,
+            bind_addr: bind,
+            advertise_ip,
+            ttl_secs,
+            files,
+            max_upload_bytes,
+            auto_close_after_done,
+        };
+
+        let (upload_tx, upload_rx) = if mode == WebDropMode::Receive {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let save_root = if mode == WebDropMode::Receive {
+            Some(Arc::clone(&self.save_root))
+        } else {
+            None
+        };
+
+        let handle = self
+            .runtime
+            .block_on(async { WebDropHandle::start(cfg, save_root, upload_tx).await })
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+
+        let url = handle.url().to_string();
+        let listen_addr = handle.listen_addr().to_string();
+        let expires_at = handle.expires_at();
+
+        if let Some(mut rx) = upload_rx {
+            let this = Arc::clone(self);
+            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            self.runtime.spawn(async move {
+                loop {
+                    let staged = tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            continue;
+                        }
+                        item = rx.recv() => match item {
+                            Some(s) => s,
+                            None => break,
+                        }
+                    };
+                    let tx_id = this.next_transfer_id();
+                    let summary = PendingInboxSummary {
+                        transfer_id: tx_id.clone(),
+                        from_device: staged.remote_addr.clone(),
+                        relation: "web_drop".to_string(),
+                        files: vec![staged.suggested_filename.clone()],
+                        text: None,
+                    };
+                    {
+                        let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.pending_inbox.insert(
+                            tx_id.clone(),
+                            PendingInboxEntry {
+                                summary: summary.clone(),
+                                peer_device: None,
+                                decision_tx: None,
+                                webdrop_staged: Some(staged.clone()),
+                            },
+                        );
+                    }
+                    this.events.publish(
+                        "inbox.request",
+                        json!({
+                            "transfer": tx_id,
+                            "from_device": summary.from_device,
+                            "relation": "web_drop",
+                            "files": summary.files,
+                            "bytes": staged.size,
+                        }),
+                    );
+                }
+            });
+        }
+
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.webdrop_sessions.insert(session_id.clone(), handle);
+        }
+
+        Ok(json!({
+            "session_id": session_id,
+            "mode": mode.as_str(),
+            "url": url,
+            "listen_addr": listen_addr,
+            "expires_at": expires_at,
+            "security_warning": WEBDROP_SECURITY_WARNING_ZH,
+        }))
+    }
+
+    pub(crate) fn list_webdrops(&self) -> Vec<WebDropSnapshot> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .webdrop_sessions
+            .values()
+            .map(WebDropHandle::snapshot)
+            .collect()
+    }
+
+    pub(crate) fn stop_webdrop(&self, session_id: &str) -> Result<bool, CommandError> {
+        let (removed, staged_to_clean) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let removed = guard.webdrop_sessions.remove(session_id);
+            let mut to_clean = Vec::new();
+            let mut drop_ids = Vec::new();
+            for (tid, entry) in &guard.pending_inbox {
+                if let Some(ref st) = entry.webdrop_staged
+                    && st.session_id == session_id
+                {
+                    drop_ids.push(tid.clone());
+                }
+            }
+            for tid in drop_ids {
+                if let Some(mut e) = guard.pending_inbox.remove(&tid)
+                    && let Some(st) = e.webdrop_staged.take()
+                {
+                    to_clean.push(st);
+                }
+            }
+            (removed, to_clean)
+        };
+        for st in staged_to_clean {
+            discard_staged_upload(&self.save_root, &st.staged_rel_path);
+        }
+        if let Some(handle) = removed {
+            handle.stop();
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub(crate) fn proximity_routes_json(&self) -> Value {
+        json!({
+            "routes": [
+                {
+                    "id": "aa4c_direct",
+                    "label_zh": "用 AA4C 接收",
+                    "available": true,
+                    "recommended": true,
+                    "requires_install": true,
+                    "human_step": false,
+                    "security": "AA4C 设备认证 + 端到端加密（支持续传与大文件）",
+                    "command": "send.files",
+                },
+                {
+                    "id": "web_drop",
+                    "label_zh": "扫码直接收（免安装）",
+                    "available": true,
+                    "recommended": false,
+                    "requires_install": false,
+                    "human_step": true,
+                    "security": WEBDROP_SECURITY_WARNING_ZH,
+                    "command": "webdrop.start",
+                },
+                {
+                    "id": "system_handoff",
+                    "label_zh": "用系统直接发送",
+                    "available": false,
+                    "recommended": false,
+                    "requires_install": false,
+                    "human_step": true,
+                    "unavailable_reason": "当前无界面引擎未挂载平台原生分享面板适配器（将在移动端与系统扩展阶段提供）",
+                }
+            ]
+        })
     }
 
     pub(crate) fn next_transfer_id(&self) -> String {
@@ -1345,14 +1583,27 @@ impl LiveRuntime {
                 b.shutdown();
             }
         }
-        {
-            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let staged_leftovers = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             for active in state.inbound_tunnels.values() {
                 let _ = active.cancel_tx.send(true);
             }
             for active in state.outbound_tunnels.values() {
                 let _ = active.cancel_tx.send(true);
             }
+            for (_, wd) in std::mem::take(&mut state.webdrop_sessions) {
+                wd.stop();
+            }
+            let mut leftovers = Vec::new();
+            for (_, mut entry) in std::mem::take(&mut state.pending_inbox) {
+                if let Some(st) = entry.webdrop_staged.take() {
+                    leftovers.push(st);
+                }
+            }
+            leftovers
+        };
+        for st in staged_leftovers {
+            discard_staged_upload(&self.save_root, &st.staged_rel_path);
         }
         self.runtime.block_on(async {
             self.endpoint.shutdown().await;
@@ -1948,8 +2199,9 @@ async fn handle_inbound_send(
                                 offer.transfer_id.clone(),
                                 PendingInboxEntry {
                                     summary: summary.clone(),
-                                    peer_device,
+                                    peer_device: Some(peer_device),
                                     decision_tx: Some(tx),
+                                    webdrop_staged: None,
                                 },
                             );
                         }

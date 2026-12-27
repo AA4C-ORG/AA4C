@@ -781,6 +781,7 @@ pub fn relation_label_zh(rel: &str) -> &'static str {
         "my_device" => "我的设备",
         "contact" => "联系人",
         "stranger" => "附近的人",
+        "web_drop" => "扫码网页",
         "share_link" => "一次性链接",
         _ => "其他设备",
     }

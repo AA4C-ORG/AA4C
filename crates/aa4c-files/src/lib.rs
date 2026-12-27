@@ -4,6 +4,7 @@
 mod error;
 mod gate;
 mod transfer;
+mod webdrop;
 
 pub use error::FilesError;
 pub use gate::{
@@ -13,4 +14,9 @@ pub use transfer::{
     CancelHandle, CancelToken, FileSource, MAX_FILE_RETRIES, OfferDecision, PART_SUFFIX,
     PlannedEntry, ReceiveOutcome, SendOutcome, SendPlan, TransferProgress, cancel_channel,
     receive_transfer, receive_transfer_async, receive_transfer_on_stream, send_transfer,
+};
+pub use webdrop::{
+    DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_WEBDROP_TTL_SECS, MAX_WEBDROP_TTL_SECS, StagedWebUpload,
+    WEBDROP_SECURITY_WARNING_ZH, WebDropConfig, WebDropHandle, WebDropMode, WebDropSharedFile,
+    WebDropSnapshot, commit_staged_upload, discard_staged_upload, sanitize_upload_filename,
 };
