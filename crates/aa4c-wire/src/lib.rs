@@ -13,11 +13,13 @@ pub use frame::{
     decode_frame_header, encode_frame, try_decode_frame,
 };
 pub use message::{
-    ALPN, AddrKind, AddrUpdate, Cancel, CmdCall, CmdResult, ContactInvite, EntryKind, FileAck,
-    FileBegin, FileEnd, Hello, MAX_INLINE_TEXT_BYTES, MAX_SEND_ENTRIES, NegotiatedSession,
-    ObservedAddr, PROTO_VERSION, PeersSync, RESUME_BLOCK_BYTES, ResumeOffset, SendAnswer, SendDone,
-    SendEntry, SendOffer, ShareRedeem, TunnelOk, TunnelOpen, WireErrorMessage, WireMessage,
-    align_resume_offset, negotiate_hello,
+    ALPN, AddrKind, AddrUpdate, Cancel, CmdCall, CmdResult, ContactInvite, ContactInviteAck,
+    EntryKind, FileAck, FileBegin, FileEnd, Hello, MAX_INLINE_TEXT_BYTES, MAX_SEND_ENTRIES,
+    NegotiatedSession, ObservedAddr, PROTO_VERSION, PeersSync, RESUME_BLOCK_BYTES,
+    RelayCircuitReady, RelayLookup, RelayLookupResult, RelayOpenCircuit, RelayPunch, RelayPunchAck,
+    RelayRegister, RelayRegisterAck, RelayVoucherAck, RelayVoucherRegister, ResumeOffset,
+    SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem, ShareRedeemAck, TunnelOk, TunnelOpen,
+    WireErrorMessage, WireMessage, align_resume_offset, negotiate_hello,
 };
 pub use path::{
     MAX_PATH_COMPONENT_BYTES, MAX_PATH_DEPTH, MAX_REL_PATH_BYTES, validate_relative_path,

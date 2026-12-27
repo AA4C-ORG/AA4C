@@ -268,10 +268,133 @@ pub struct ContactInvite {
     pub display_name: Option<String>,
 }
 
+/// 邀请链接应答：`contact.invite.ack`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactInviteAck {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_secret_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remark: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// 一次性发送链接口令出示：`share.redeem`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareRedeem {
     pub token: String,
+}
+
+/// 一次性发送链接应答：`share.redeem.ack`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRedeemAck {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender_name: Option<String>,
+    #[serde(default)]
+    pub entries: Vec<SendEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_preview_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 中转站控制面：设备登记当前地址与数据面地址（`relay.register`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRegister {
+    #[serde(default)]
+    pub addrs: Vec<ObservedAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_udp_addr: Option<String>,
+    #[serde(default = "default_relay_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+fn default_relay_ttl_secs() -> u64 {
+    300
+}
+
+/// 中转站控制面：登记确认（`relay.register.ack`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRegisterAck {
+    pub observed_addr: String,
+    pub relay_data_addr: String,
+    pub expires_at: u64,
+}
+
+/// 中转站控制面：查询目标设备在线与候选地址（`relay.lookup`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayLookup {
+    pub target_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voucher_digest: Option<String>,
+}
+
+/// 中转站控制面：查询结果（`relay.lookup.result`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayLookupResult {
+    pub online: bool,
+    #[serde(default)]
+    pub addrs: Vec<ObservedAddr>,
+    #[serde(default)]
+    pub can_relay: bool,
+}
+
+/// 中转站控制面：请求打洞协调（`relay.punch`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPunch {
+    pub target_device: String,
+    pub punch_addr: String,
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voucher_digest: Option<String>,
+}
+
+/// 中转站控制面：打洞协调应答（`relay.punch.ack`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayPunchAck {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_punch_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 中转站控制面：申请短期不可靠 UDP circuit（`relay.open_circuit`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayOpenCircuit {
+    pub target_device: String,
+    pub client_data_addr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voucher_digest: Option<String>,
+}
+
+/// 中转站控制面：circuit 就绪通知（`relay.circuit.ready`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayCircuitReady {
+    pub circuit_id: String,
+    pub relay_data_addr: String,
+    pub peer_device: String,
+    pub expires_at: u64,
+    pub max_bytes: u64,
+    /// 0 = 发起端，1 = 响应端。
+    pub side: u8,
+}
+
+/// 中转站控制面：为邀请链接或一次性发送链接登记一次性担保许可（`relay.voucher.register`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayVoucherRegister {
+    pub voucher_digest: String,
+    pub expires_at: u64,
+    pub max_bytes: u64,
+}
+
+/// 中转站控制面：链接担保登记应答（`relay.voucher.ack`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayVoucherAck {
+    pub ok: bool,
+    pub relay_data_addr: String,
 }
 
 /// 线路控制消息枚举。
@@ -293,7 +416,19 @@ pub enum WireMessage {
     CmdCall(CmdCall),
     CmdResult(CmdResult),
     ContactInvite(ContactInvite),
+    ContactInviteAck(ContactInviteAck),
     ShareRedeem(ShareRedeem),
+    ShareRedeemAck(ShareRedeemAck),
+    RelayRegister(RelayRegister),
+    RelayRegisterAck(RelayRegisterAck),
+    RelayLookup(RelayLookup),
+    RelayLookupResult(RelayLookupResult),
+    RelayPunch(RelayPunch),
+    RelayPunchAck(RelayPunchAck),
+    RelayOpenCircuit(RelayOpenCircuit),
+    RelayCircuitReady(RelayCircuitReady),
+    RelayVoucherRegister(RelayVoucherRegister),
+    RelayVoucherAck(RelayVoucherAck),
     /// 向前兼容的未知消息类型；接收方应回复 `WireMessage::unsupported_for(&msg_type)`。
     Unknown {
         msg_type: String,
@@ -320,7 +455,19 @@ impl WireMessage {
             Self::CmdCall(_) => "cmd.call",
             Self::CmdResult(_) => "cmd.result",
             Self::ContactInvite(_) => "contact.invite",
+            Self::ContactInviteAck(_) => "contact.invite.ack",
             Self::ShareRedeem(_) => "share.redeem",
+            Self::ShareRedeemAck(_) => "share.redeem.ack",
+            Self::RelayRegister(_) => "relay.register",
+            Self::RelayRegisterAck(_) => "relay.register.ack",
+            Self::RelayLookup(_) => "relay.lookup",
+            Self::RelayLookupResult(_) => "relay.lookup.result",
+            Self::RelayPunch(_) => "relay.punch",
+            Self::RelayPunchAck(_) => "relay.punch.ack",
+            Self::RelayOpenCircuit(_) => "relay.open_circuit",
+            Self::RelayCircuitReady(_) => "relay.circuit.ready",
+            Self::RelayVoucherRegister(_) => "relay.voucher.register",
+            Self::RelayVoucherAck(_) => "relay.voucher.ack",
             Self::Unknown { msg_type, .. } => msg_type.as_str(),
         }
     }
@@ -367,7 +514,19 @@ impl WireMessage {
             "cmd.call" => Ok(Self::CmdCall(de(value)?)),
             "cmd.result" => Ok(Self::CmdResult(de(value)?)),
             "contact.invite" => Ok(Self::ContactInvite(de(value)?)),
+            "contact.invite.ack" => Ok(Self::ContactInviteAck(de(value)?)),
             "share.redeem" => Ok(Self::ShareRedeem(de(value)?)),
+            "share.redeem.ack" => Ok(Self::ShareRedeemAck(de(value)?)),
+            "relay.register" => Ok(Self::RelayRegister(de(value)?)),
+            "relay.register.ack" => Ok(Self::RelayRegisterAck(de(value)?)),
+            "relay.lookup" => Ok(Self::RelayLookup(de(value)?)),
+            "relay.lookup.result" => Ok(Self::RelayLookupResult(de(value)?)),
+            "relay.punch" => Ok(Self::RelayPunch(de(value)?)),
+            "relay.punch.ack" => Ok(Self::RelayPunchAck(de(value)?)),
+            "relay.open_circuit" => Ok(Self::RelayOpenCircuit(de(value)?)),
+            "relay.circuit.ready" => Ok(Self::RelayCircuitReady(de(value)?)),
+            "relay.voucher.register" => Ok(Self::RelayVoucherRegister(de(value)?)),
+            "relay.voucher.ack" => Ok(Self::RelayVoucherAck(de(value)?)),
             other => Ok(Self::Unknown {
                 msg_type: other.to_string(),
                 raw: value,
@@ -509,8 +668,141 @@ impl WireMessage {
                     validate_reason_text(name, MAX_REASON_LEN, "contact.invite.display_name")?;
                 }
             }
+            Self::ContactInviteAck(ack) => {
+                if let Some(secret) = &ack.discovery_secret_hex {
+                    validate_hex_digest_32(secret, "contact.invite.ack.discovery_secret_hex")?;
+                }
+                if let Some(remark) = &ack.remark {
+                    validate_reason_text(remark, MAX_REASON_LEN, "contact.invite.ack.remark")?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "contact.invite.ack.reason")?;
+                }
+            }
             Self::ShareRedeem(redeem) => {
                 validate_identifier(&redeem.token, MAX_TOKEN_LEN, "share.redeem.token")?;
+            }
+            Self::ShareRedeemAck(ack) => {
+                if ack.entries.len() > MAX_SEND_ENTRIES {
+                    return Err(WireError::InvalidField(
+                        "share.redeem.ack.entries exceeds limit",
+                    ));
+                }
+                for entry in &ack.entries {
+                    validate_relative_path(&entry.path)?;
+                }
+                if let Some(name) = &ack.sender_name {
+                    validate_reason_text(name, MAX_REASON_LEN, "share.redeem.ack.sender_name")?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "share.redeem.ack.reason")?;
+                }
+            }
+            Self::RelayRegister(reg) => {
+                if reg.addrs.len() > MAX_ADDR_ENTRIES {
+                    return Err(WireError::InvalidField(
+                        "relay.register.addrs exceeds limit",
+                    ));
+                }
+                for item in &reg.addrs {
+                    if item.addr.is_empty() || item.addr.len() > MAX_ADDR_LEN {
+                        return Err(WireError::InvalidField("relay.register.addr length"));
+                    }
+                    validate_reason_text(&item.addr, MAX_ADDR_LEN, "relay.register.addr")?;
+                }
+                if let Some(udp) = &reg.data_udp_addr {
+                    validate_reason_text(udp, MAX_ADDR_LEN, "relay.register.data_udp_addr")?;
+                }
+                if reg.ttl_secs == 0 || reg.ttl_secs > 3600 {
+                    return Err(WireError::InvalidField("relay.register.ttl_secs"));
+                }
+            }
+            Self::RelayRegisterAck(ack) => {
+                validate_reason_text(
+                    &ack.observed_addr,
+                    MAX_ADDR_LEN,
+                    "relay.register.ack.observed_addr",
+                )?;
+                validate_reason_text(
+                    &ack.relay_data_addr,
+                    MAX_ADDR_LEN,
+                    "relay.register.ack.relay_data_addr",
+                )?;
+            }
+            Self::RelayLookup(req) => {
+                validate_hex_digest_32(&req.target_device, "relay.lookup.target_device")?;
+                if let Some(v) = &req.voucher_digest {
+                    validate_hex_digest_32(v, "relay.lookup.voucher_digest")?;
+                }
+            }
+            Self::RelayLookupResult(res) => {
+                if res.addrs.len() > MAX_ADDR_ENTRIES {
+                    return Err(WireError::InvalidField(
+                        "relay.lookup.result.addrs exceeds limit",
+                    ));
+                }
+                for item in &res.addrs {
+                    validate_reason_text(&item.addr, MAX_ADDR_LEN, "relay.lookup.result.addr")?;
+                }
+            }
+            Self::RelayPunch(req) => {
+                validate_hex_digest_32(&req.target_device, "relay.punch.target_device")?;
+                validate_reason_text(&req.punch_addr, MAX_ADDR_LEN, "relay.punch.punch_addr")?;
+                validate_identifier(&req.nonce, MAX_ID_LEN, "relay.punch.nonce")?;
+                if let Some(v) = &req.voucher_digest {
+                    validate_hex_digest_32(v, "relay.punch.voucher_digest")?;
+                }
+            }
+            Self::RelayPunchAck(ack) => {
+                if let Some(addr) = &ack.peer_punch_addr {
+                    validate_reason_text(addr, MAX_ADDR_LEN, "relay.punch.ack.peer_punch_addr")?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "relay.punch.ack.reason")?;
+                }
+            }
+            Self::RelayOpenCircuit(req) => {
+                validate_hex_digest_32(&req.target_device, "relay.open_circuit.target_device")?;
+                validate_reason_text(
+                    &req.client_data_addr,
+                    MAX_ADDR_LEN,
+                    "relay.open_circuit.client_data_addr",
+                )?;
+                if let Some(v) = &req.voucher_digest {
+                    validate_hex_digest_32(v, "relay.open_circuit.voucher_digest")?;
+                }
+            }
+            Self::RelayCircuitReady(ready) => {
+                if ready.circuit_id.len() != 32
+                    || !ready.circuit_id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(WireError::InvalidField("relay.circuit.ready.circuit_id"));
+                }
+                validate_reason_text(
+                    &ready.relay_data_addr,
+                    MAX_ADDR_LEN,
+                    "relay.circuit.ready.relay_data_addr",
+                )?;
+                validate_hex_digest_32(&ready.peer_device, "relay.circuit.ready.peer_device")?;
+                if ready.side > 1 {
+                    return Err(WireError::InvalidField("relay.circuit.ready.side"));
+                }
+            }
+            Self::RelayVoucherRegister(reg) => {
+                validate_hex_digest_32(
+                    &reg.voucher_digest,
+                    "relay.voucher.register.voucher_digest",
+                )?;
+                if reg.max_bytes == 0 {
+                    return Err(WireError::InvalidField("relay.voucher.register.max_bytes"));
+                }
+            }
+            Self::RelayVoucherAck(ack) => {
+                validate_reason_text(
+                    &ack.relay_data_addr,
+                    MAX_ADDR_LEN,
+                    "relay.voucher.ack.relay_data_addr",
+                )?;
             }
             Self::Unknown { msg_type, raw } => {
                 if msg_type.is_empty() || msg_type.len() > MAX_ID_LEN {
@@ -544,7 +836,19 @@ impl Serialize for WireMessage {
             Self::CmdCall(v) => to_object(v)?,
             Self::CmdResult(v) => to_object(v)?,
             Self::ContactInvite(v) => to_object(v)?,
+            Self::ContactInviteAck(v) => to_object(v)?,
             Self::ShareRedeem(v) => to_object(v)?,
+            Self::ShareRedeemAck(v) => to_object(v)?,
+            Self::RelayRegister(v) => to_object(v)?,
+            Self::RelayRegisterAck(v) => to_object(v)?,
+            Self::RelayLookup(v) => to_object(v)?,
+            Self::RelayLookupResult(v) => to_object(v)?,
+            Self::RelayPunch(v) => to_object(v)?,
+            Self::RelayPunchAck(v) => to_object(v)?,
+            Self::RelayOpenCircuit(v) => to_object(v)?,
+            Self::RelayCircuitReady(v) => to_object(v)?,
+            Self::RelayVoucherRegister(v) => to_object(v)?,
+            Self::RelayVoucherAck(v) => to_object(v)?,
             Self::Unknown { raw, .. } => {
                 return raw.serialize(serializer);
             }

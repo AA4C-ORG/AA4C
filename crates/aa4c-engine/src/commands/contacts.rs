@@ -145,6 +145,129 @@ impl Command for ContactsRemove {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteCreateParams {
+    #[serde(default)]
+    ttl_secs: Option<u64>,
+    #[serde(default = "default_true")]
+    include_direct_addr: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+struct ContactsInviteCreate(CommandDescriptor);
+
+impl Command for ContactsInviteCreate {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = InviteCreateParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.create_invite_link(parsed.ttl_secs, parsed.include_direct_addr)
+    }
+}
+
+struct ContactsInviteList(CommandDescriptor);
+
+impl Command for ContactsInviteList {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(&self, session: &Session, _: &CallerContext, _: &Value) -> Result<Value, CommandError> {
+        let Some(live) = session.live() else {
+            return Ok(json!({"invites": []}));
+        };
+        let list = live.list_invites()?;
+        let items: Vec<Value> = list
+            .into_iter()
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "created_at": i.created_at,
+                    "expires_at": i.expires_at,
+                    "used": i.used,
+                    "revoked": i.revoked,
+                    "has_relay_voucher": i.relay_control_addr.is_some(),
+                })
+            })
+            .collect();
+        Ok(json!({"invites": items}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteRevokeParams {
+    id: String,
+}
+
+struct ContactsInviteRevoke(CommandDescriptor);
+
+impl Command for ContactsInviteRevoke {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = InviteRevokeParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        let revoked = live.revoke_invite(&parsed.id)?;
+        Ok(json!({"revoked": revoked}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteAcceptParams {
+    link: String,
+    #[serde(default)]
+    remark: Option<String>,
+}
+
+struct ContactsInviteAccept(CommandDescriptor);
+
+impl Command for ContactsInviteAccept {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = InviteAcceptParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.accept_invite_link(&parsed.link, parsed.remark)
+    }
+}
+
 pub(super) fn register(engine: &mut Engine) {
     engine.register(Box::new(ContactsList(describe(
         "contacts.list",
@@ -207,4 +330,67 @@ pub(super) fn register(engine: &mut Engine) {
     remove.effects = vec![Effect::Trust, Effect::LocalWrite];
     remove.human_step = true;
     engine.register(Box::new(ContactsRemove(remove)));
+
+    let mut inv_create = describe(
+        "contacts.invite.create",
+        "Create a one-time remote contact invite link (https://aa4c.com/i/#..., human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "ttl_secs": {"type": "integer", "minimum": 60},
+                "include_direct_addr": {"type": "boolean"}
+            }
+        }),
+        json!({"type": "object", "required": ["id", "link", "expires_at"]}),
+    );
+    inv_create.effects = vec![Effect::Trust, Effect::LocalWrite, Effect::Network];
+    inv_create.human_step = true;
+    inv_create.idempotent = false;
+    engine.register(Box::new(ContactsInviteCreate(inv_create)));
+
+    engine.register(Box::new(ContactsInviteList(describe(
+        "contacts.invite.list",
+        "List contact invite links without exposing secret tokens.",
+        Tier::Read,
+        empty_object_schema(),
+        json!({"type": "object", "required": ["invites"]}),
+    ))));
+
+    let mut inv_revoke = describe(
+        "contacts.invite.revoke",
+        "Revoke an unused contact invite link (human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "required": ["id"],
+            "additionalProperties": false,
+            "properties": {"id": {"type": "string"}}
+        }),
+        json!({"type": "object", "required": ["revoked"]}),
+    );
+    inv_revoke.effects = vec![Effect::Trust, Effect::LocalWrite];
+    inv_revoke.human_step = true;
+    engine.register(Box::new(ContactsInviteRevoke(inv_revoke)));
+
+    let mut inv_accept = describe(
+        "contacts.invite.accept",
+        "Accept a remote contact invite link over direct or relayed connection (human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "required": ["link"],
+            "additionalProperties": false,
+            "properties": {
+                "link": {"type": "string"},
+                "remark": {"type": "string"}
+            }
+        }),
+        json!({"type": "object", "required": ["added", "person_fingerprint", "safety_code"]}),
+    );
+    inv_accept.effects = vec![Effect::Trust, Effect::Network, Effect::LocalWrite];
+    inv_accept.human_step = true;
+    inv_accept.idempotent = false;
+    engine.register(Box::new(ContactsInviteAccept(inv_accept)));
 }

@@ -18,9 +18,9 @@ use aa4c_id::{
     Revocation, decode_recovery_code, encode_recovery_code,
 };
 use aa4c_net::{
-    ExpectPeer, LocalHandshakeContext, PeerConnection, PeerRelation, QuicEndpoint,
-    bridge_quic_and_io, bridge_quic_and_tcp, finish_gracefully, handshake_inbound,
-    handshake_outbound, read_frame, write_frame,
+    ConnectionTier, DirectCandidate, ExpectPeer, LocalHandshakeContext, PeerConnection,
+    PeerRelation, QuicEndpoint, RelayClientBridge, RelayServer, bridge_quic_and_io,
+    bridge_quic_and_tcp, finish_gracefully, handshake_inbound, read_frame, write_frame,
 };
 use aa4c_state::{
     AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
@@ -38,6 +38,10 @@ use zeroize::Zeroize;
 use crate::context::CallerContext;
 use crate::engine::CommandDispatcher;
 use crate::events::EventBus;
+use crate::relay_runtime::{
+    handle_inbound_contact_invite, handle_inbound_relay_message, handle_inbound_share_redeem,
+    limits_from_settings,
+};
 
 const SECRET_SLOT_DEVICE_KEY: &str = "device_key";
 const SECRET_SLOT_IDENTITY_ROOT: &str = "identity_root";
@@ -204,38 +208,41 @@ impl fmt::Debug for ActiveOutboundTunnel {
 }
 
 #[derive(Debug, Default)]
-struct LiveState {
-    nearby: BTreeMap<String, NearbyPeer>,
-    my_devices: BTreeMap<String, MyDeviceSummary>,
-    transfers: BTreeMap<String, TransferRecord>,
-    cancel_handles: BTreeMap<String, CancelHandle>,
+pub(crate) struct LiveState {
+    pub(crate) nearby: BTreeMap<String, NearbyPeer>,
+    pub(crate) my_devices: BTreeMap<String, MyDeviceSummary>,
+    pub(crate) transfers: BTreeMap<String, TransferRecord>,
+    pub(crate) cancel_handles: BTreeMap<String, CancelHandle>,
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
-    inbox_history: Vec<InboxItem>,
-    gate: InboxGate,
+    pub(crate) inbox_history: Vec<InboxItem>,
+    pub(crate) gate: InboxGate,
     inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
     outbound_tunnels: BTreeMap<String, ActiveOutboundTunnel>,
     service_audits: Vec<ServiceAuditRecord>,
+    pub(crate) peer_tiers: BTreeMap<PublicKey, ConnectionTier>,
 }
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
 
-/// 持有异步运行时、QUIC 端点与持久化状态的引擎内核。
+/// 持有异步运行时、QUIC 端点、自建中转站与持久化状态的引擎内核。
 pub(crate) struct LiveRuntime {
-    runtime: tokio::runtime::Runtime,
-    endpoint: QuicEndpoint,
-    local_addr: SocketAddr,
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) endpoint: QuicEndpoint,
+    pub(crate) relay_server: RelayServer,
+    pub(crate) relay_bridges: Mutex<Vec<RelayClientBridge>>,
+    pub(crate) local_addr: SocketAddr,
     data_dir: PathBuf,
     config_path: PathBuf,
     save_dir: PathBuf,
-    save_root: Arc<GrantedRoot>,
+    pub(crate) save_root: Arc<GrantedRoot>,
     secrets: FileSecretStore,
-    store: Mutex<StateStore>,
+    pub(crate) store: Mutex<StateStore>,
     config: Mutex<AppConfig>,
     identity: Mutex<LocalIdentityRecord>,
-    state: Mutex<LiveState>,
-    events: Arc<EventBus>,
+    pub(crate) state: Mutex<LiveState>,
+    pub(crate) events: Arc<EventBus>,
     dispatcher: OnceLock<Weak<CommandDispatcher>>,
-    shutdown_tx: watch::Sender<bool>,
+    pub(crate) shutdown_tx: watch::Sender<bool>,
     seq: AtomicU64,
 }
 
@@ -318,6 +325,19 @@ impl LiveRuntime {
             .local_addr()
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("local addr: {e}")))?;
 
+        let relay_settings = store.relay_settings().unwrap_or_default();
+        let relay_bind = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let relay_server = runtime
+            .block_on(async {
+                RelayServer::bind(
+                    identity.person,
+                    relay_bind,
+                    limits_from_settings(&relay_settings),
+                )
+                .await
+            })
+            .map_err(|e| CommandError::new(ErrorCode::Io, format!("bind relay server: {e}")))?;
+
         let mut initial_state = LiveState::default();
         initial_state.my_devices.insert(
             identity.device.to_hex(),
@@ -337,6 +357,8 @@ impl LiveRuntime {
         let live = Arc::new(Self {
             runtime,
             endpoint,
+            relay_server,
+            relay_bridges: Mutex::new(Vec::new()),
             local_addr,
             data_dir: options.data_dir,
             config_path,
@@ -563,13 +585,14 @@ impl LiveRuntime {
             if let Some(dev) = state.my_devices.get_mut(&target_device.to_hex()) {
                 dev.revoked = true;
             }
-            // 吊销立即断开该设备所有活跃的远程访问转发（ADR 0017 / remote-access.md）。
+            // 吊销立即断开该设备所有活跃的远程访问转发与中转 circuit（ADR 0017 / relay.md）。
             for active in state.inbound_tunnels.values() {
                 if active.peer_device == target_device {
                     let _ = active.cancel_tx.send(true);
                 }
             }
         }
+        self.relay_server.revoke_device(target_device);
         Ok(rev)
     }
 
@@ -627,7 +650,7 @@ impl LiveRuntime {
         self: &Arc<Self>,
         device_label: String,
         peer_key: PublicKey,
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         service: String,
         local_port: u16,
     ) -> Result<TunnelSummary, CommandError> {
@@ -733,27 +756,30 @@ impl LiveRuntime {
     pub(crate) fn connect_stdio(
         &self,
         peer_key: PublicKey,
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         service: String,
     ) -> Result<(), CommandError> {
-        let handshake_ctx = self.handshake_context()?;
         let cancel_rx = self.shutdown_tx.subscribe();
+        let candidates = peer_addr
+            .map(|addr| {
+                vec![DirectCandidate {
+                    addr,
+                    tier: ConnectionTier::Lan,
+                }]
+            })
+            .unwrap_or_default();
         self.runtime.block_on(async {
-            let raw = self
-                .endpoint
-                .dial(peer_addr, peer_key)
-                .await
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
-            let peer = handshake_outbound(raw, &handshake_ctx)
-                .await
-                .map_err(|e| CommandError::permission_denied(e.to_string()))?;
-            if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
-                peer.close(b"not my device");
+            let conn = self
+                .dial_peer_via_ladder(peer_key, candidates, None, None)
+                .await?;
+            if !matches!(conn.peer.relation(), PeerRelation::MyDevice(_)) {
+                conn.peer.close(b"not my device");
                 return Err(CommandError::permission_denied(
                     "remote access is only allowed across my own devices",
                 ));
             }
-            let (mut send, mut recv) = peer
+            let (mut send, mut recv) = conn
+                .peer
                 .open_bi()
                 .await
                 .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
@@ -766,11 +792,11 @@ impl LiveRuntime {
             {
                 WireMessage::TunnelOk(_) => {}
                 WireMessage::Error(err) => {
-                    peer.close(b"rejected");
+                    conn.peer.close(b"rejected");
                     return Err(CommandError::new(err.code, err.message));
                 }
                 _ => {
-                    peer.close(b"bad reply");
+                    conn.peer.close(b"bad reply");
                     return Err(CommandError::internal("unexpected reply to tunnel.open"));
                 }
             }
@@ -782,7 +808,8 @@ impl LiveRuntime {
                 cancel_rx,
             )
             .await;
-            peer.close(b"done");
+            conn.peer.close(b"done");
+            drop(conn.bridge);
             Ok(())
         })
     }
@@ -915,7 +942,7 @@ impl LiveRuntime {
     pub(crate) fn resolve_my_device(
         &self,
         query: &str,
-    ) -> Result<(PublicKey, SocketAddr), CommandError> {
+    ) -> Result<(PublicKey, Option<SocketAddr>), CommandError> {
         let needle = query.strip_prefix("my:").unwrap_or(query);
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let matches: Vec<&MyDeviceSummary> = guard
@@ -933,13 +960,7 @@ impl LiveRuntime {
             [only] => {
                 let key = PublicKey::from_hex(&only.device_hex)
                     .map_err(|_| CommandError::internal("corrupt my device public key"))?;
-                let addr = only.addr.ok_or_else(|| {
-                    CommandError::new(
-                        ErrorCode::Unreachable,
-                        format!("no known address for device `{}`", only.name),
-                    )
-                })?;
-                Ok((key, addr))
+                Ok((key, only.addr))
             }
             [] => Err(CommandError::not_found(format!(
                 "my device `{query}` not found"
@@ -950,14 +971,17 @@ impl LiveRuntime {
         }
     }
 
-    pub(crate) fn resolve_target(&self, to: &str) -> Result<(PublicKey, SocketAddr), CommandError> {
+    pub(crate) fn resolve_target(
+        &self,
+        to: &str,
+    ) -> Result<(PublicKey, Option<SocketAddr>), CommandError> {
         if let Some((hex, addr_str)) = to.split_once('@') {
             let key = PublicKey::from_hex(hex)
                 .map_err(|_| CommandError::invalid_params("invalid target device public key"))?;
             let addr: SocketAddr = addr_str
                 .parse()
                 .map_err(|_| CommandError::invalid_params("invalid target socket address"))?;
-            return Ok((key, addr));
+            return Ok((key, Some(addr)));
         }
 
         if to.starts_with("my:")
@@ -967,60 +991,77 @@ impl LiveRuntime {
         }
 
         let needle = to.strip_prefix("my:").unwrap_or(to);
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches: Vec<&NearbyPeer> = guard
-            .nearby
-            .values()
-            .filter(|p| {
-                p.device_hex == needle || p.device_fingerprint == needle || p.display_name == needle
-            })
-            .collect();
-        match matches.as_slice() {
-            [only] => {
-                let key = PublicKey::from_hex(&only.device_hex)
-                    .map_err(|_| CommandError::internal("corrupt nearby device key"))?;
-                Ok((key, only.addr))
+        {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let matches: Vec<&NearbyPeer> = guard
+                .nearby
+                .values()
+                .filter(|p| {
+                    p.device_hex == needle
+                        || p.device_fingerprint == needle
+                        || p.display_name == needle
+                })
+                .collect();
+            match matches.as_slice() {
+                [only] => {
+                    let key = PublicKey::from_hex(&only.device_hex)
+                        .map_err(|_| CommandError::internal("corrupt nearby device key"))?;
+                    return Ok((key, Some(only.addr)));
+                }
+                [] => {}
+                _ => {
+                    return Err(CommandError::invalid_params(format!(
+                        "target `{to}` is ambiguous"
+                    ))
+                    .with_hint("specify the device fingerprint instead of the display name"));
+                }
             }
-            [] => Err(
-                CommandError::not_found(format!("target `{to}` is not in nearby devices"))
-                    .with_hint("run nearby.list or pass <device_pubkey_hex>@<ip:port>"),
-            ),
-            _ => Err(
-                CommandError::invalid_params(format!("target `{to}` is ambiguous"))
-                    .with_hint("specify the device fingerprint instead of the display name"),
-            ),
         }
+
+        // 支持直接传 64 位设备公钥走地址缓存 / 中转站连接阶梯（跨网发送场景）。
+        if let Ok(key) = PublicKey::from_hex(needle) {
+            return Ok((key, None));
+        }
+
+        Err(
+            CommandError::not_found(format!("target `{to}` is not in nearby devices")).with_hint(
+                "run nearby.list or pass <device_pubkey_hex> or <device_pubkey_hex>@<ip:port>",
+            ),
+        )
     }
 
     /// 跨设备执行一个 `read` 或 `act` 命令（`devices.run` -> `cmd.call` / `cmd.result`，ADR 0018）。
     pub(crate) fn run_remote_command(
         &self,
         peer_key: PublicKey,
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         command_id: String,
         params: Value,
     ) -> Result<Value, CommandError> {
-        let handshake_ctx = self.handshake_context()?;
         let request_id = format!("req-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let candidates = peer_addr
+            .map(|addr| {
+                vec![DirectCandidate {
+                    addr,
+                    tier: ConnectionTier::Lan,
+                }]
+            })
+            .unwrap_or_default();
 
         self.runtime.block_on(async {
             let fut = async {
-                let raw = self
-                    .endpoint
-                    .dial(peer_addr, peer_key)
-                    .await
-                    .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
-                let peer = handshake_outbound(raw, &handshake_ctx)
-                    .await
-                    .map_err(|e| CommandError::permission_denied(e.to_string()))?;
-                if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
-                    peer.close(b"not my device");
+                let conn = self
+                    .dial_peer_via_ladder(peer_key, candidates, None, None)
+                    .await?;
+                if !matches!(conn.peer.relation(), PeerRelation::MyDevice(_)) {
+                    conn.peer.close(b"not my device");
                     return Err(CommandError::permission_denied(
                         "devices.run is only allowed across my own devices",
                     ));
                 }
 
-                let (mut send, mut recv) = peer
+                let (mut send, mut recv) = conn
+                    .peer
                     .open_bi()
                     .await
                     .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
@@ -1039,7 +1080,8 @@ impl LiveRuntime {
                     .await
                     .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
                 finish_gracefully(&mut send, &mut recv).await;
-                peer.close(b"done");
+                conn.peer.close(b"done");
+                drop(conn.bridge);
 
                 match reply {
                     WireMessage::CmdResult(res) if res.request_id == request_id => {
@@ -1075,7 +1117,7 @@ impl LiveRuntime {
     pub(crate) fn start_send(
         self: &Arc<Self>,
         peer_key: PublicKey,
-        peer_addr: SocketAddr,
+        peer_addr: Option<SocketAddr>,
         plan: SendPlan,
     ) -> Result<String, CommandError> {
         let transfer_id = plan.transfer_id.clone();
@@ -1109,31 +1151,28 @@ impl LiveRuntime {
 
         let this = Arc::clone(self);
         let tx_id = transfer_id.clone();
+        let candidates = peer_addr
+            .map(|addr| {
+                vec![DirectCandidate {
+                    addr,
+                    tier: ConnectionTier::Lan,
+                }]
+            })
+            .unwrap_or_default();
         self.runtime.spawn(async move {
-            let handshake_ctx = match this.handshake_context() {
+            let conn = match this
+                .dial_peer_via_ladder(peer_key, candidates, None, None)
+                .await
+            {
                 Ok(c) => c,
                 Err(err) => {
                     this.finish_transfer_err(&tx_id, "failed", &err.message);
                     return;
                 }
             };
-            let raw = match this.endpoint.dial(peer_addr, peer_key).await {
-                Ok(c) => c,
-                Err(err) => {
-                    this.finish_transfer_err(&tx_id, "failed", &err.to_string());
-                    return;
-                }
-            };
-            let peer = match handshake_outbound(raw, &handshake_ctx).await {
-                Ok(p) => p,
-                Err(err) => {
-                    this.finish_transfer_err(&tx_id, "failed", &err.to_string());
-                    return;
-                }
-            };
 
             let progress_this = Arc::clone(&this);
-            let res = send_transfer(&peer, &plan, &cancel_rx, |p| {
+            let res = send_transfer(&conn.peer, &plan, &cancel_rx, |p| {
                 progress_this.update_transfer_progress(&p.transfer_id, p.bytes_done, p.bytes_total);
             })
             .await;
@@ -1155,6 +1194,7 @@ impl LiveRuntime {
                             "files_sent": outcome.files_sent,
                             "bytes_transferred": outcome.bytes_transferred,
                             "resumed_bytes": outcome.resumed_bytes,
+                            "connection_tier": conn.tier.as_str(),
                         }),
                     );
                 }
@@ -1176,7 +1216,8 @@ impl LiveRuntime {
                     this.finish_transfer_err(&tx_id, "failed", &err.to_string());
                 }
             }
-            peer.close(b"done");
+            conn.peer.close(b"done");
+            drop(conn.bridge);
         });
 
         Ok(transfer_id)
@@ -1254,8 +1295,56 @@ impl LiveRuntime {
         format!("tx-{}-{n}", now_secs())
     }
 
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn push_relay_bridge(&self, bridge: RelayClientBridge) {
+        let mut bridges = self
+            .relay_bridges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        bridges.push(bridge);
+    }
+
+    pub(crate) fn record_connected_tier(
+        &self,
+        peer: PublicKey,
+        tier: ConnectionTier,
+        direct_addr: Option<SocketAddr>,
+    ) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.peer_tiers.insert(peer, tier);
+        }
+        if let Some(addr) = direct_addr {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = store.record_address_success(
+                &peer.to_hex(),
+                &addr.to_string(),
+                tier.as_str(),
+                now_secs(),
+            );
+        }
+    }
+
+    pub(crate) fn peer_connection_tier(&self, peer: &PublicKey) -> Option<ConnectionTier> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.peer_tiers.get(peer).copied()
+    }
+
     pub(crate) fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        self.relay_server.shutdown();
+        {
+            let mut bridges = self
+                .relay_bridges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for b in bridges.drain(..) {
+                b.shutdown();
+            }
+        }
         {
             let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             for active in state.inbound_tunnels.values() {
@@ -1285,7 +1374,7 @@ impl LiveRuntime {
         Ok(key)
     }
 
-    fn handshake_context(&self) -> Result<LocalHandshakeContext, CommandError> {
+    pub(crate) fn handshake_context(&self) -> Result<LocalHandshakeContext, CommandError> {
         let identity = self.local_identity();
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let policy = store
@@ -1325,6 +1414,22 @@ impl LiveRuntime {
                 revocations.insert(*person, revs);
             }
         }
+        let now = now_secs();
+        let has_active_token = store.relay_settings().map(|r| r.enabled).unwrap_or(false)
+            || store
+                .list_invites()
+                .map(|l| {
+                    l.iter()
+                        .any(|i| !i.used && !i.revoked && i.expires_at > now)
+                })
+                .unwrap_or(false)
+            || store
+                .list_shares()
+                .map(|l| {
+                    l.iter()
+                        .any(|s| !s.used && !s.revoked && s.expires_at > now)
+                })
+                .unwrap_or(false);
         Ok(LocalHandshakeContext {
             person: identity.person,
             epoch_chain: identity.epoch_chain,
@@ -1332,7 +1437,8 @@ impl LiveRuntime {
             revocations,
             contacts,
             receive_mode: effective_mode,
-            features: vec!["resume".to_string()],
+            allow_stranger_with_token: has_active_token,
+            features: vec!["resume".to_string(), "relay".to_string()],
         })
     }
 
@@ -1417,34 +1523,81 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
         raw_conn.close(1u32.into(), b"internal");
         return;
     };
+    let receive_mode = handshake_ctx.receive_mode;
     let Ok(peer) = handshake_inbound(raw_conn, &handshake_ctx).await else {
         return;
     };
+    let is_restricted_stranger = matches!(peer.relation(), PeerRelation::Stranger { .. })
+        && receive_mode != ReceiveMode::Everyone;
 
-    let Ok((mut send, mut recv)) = peer.accept_bi().await else {
-        peer.close(b"no stream");
-        return;
-    };
-    let Ok(first_msg) = read_frame(&mut recv).await else {
-        peer.close(b"bad frame");
-        return;
-    };
+    while let Ok((mut send, mut recv)) = peer.accept_bi().await {
+        let Ok(first_msg) = read_frame(&mut recv).await else {
+            break;
+        };
 
-    match first_msg {
-        WireMessage::SendOffer(offer) => {
-            handle_inbound_send(live, &peer, send, recv, offer).await;
-        }
-        WireMessage::CmdCall(call) => {
-            handle_inbound_cmd_call(live, &peer, &mut send, &mut recv, call).await;
-        }
-        WireMessage::TunnelOpen(open) => {
-            handle_inbound_tunnel_open(live, &peer, send, recv, open).await;
-        }
-        WireMessage::Unknown { msg_type, .. } => {
-            let _ = write_frame(&mut send, &WireMessage::unsupported_for(&msg_type)).await;
+        // 严密安全门控：非 Everyone 模式下的陌生人仅可提交一次性口令或中转担保查询/建连请求。
+        if is_restricted_stranger
+            && !matches!(
+                first_msg,
+                WireMessage::ContactInvite(_)
+                    | WireMessage::ShareRedeem(_)
+                    | WireMessage::RelayLookup(_)
+                    | WireMessage::RelayPunch(_)
+                    | WireMessage::RelayOpenCircuit(_)
+            )
+        {
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::Error(WireErrorMessage {
+                    code: ErrorCode::PermissionDenied,
+                    message: "stranger connection rejected by receive mode".to_string(),
+                    hint: None,
+                    retryable: false,
+                }),
+            )
+            .await;
             finish_gracefully(&mut send, &mut recv).await;
+            break;
         }
-        _ => {}
+
+        match first_msg {
+            WireMessage::SendOffer(offer) => {
+                handle_inbound_send(Arc::clone(&live), &peer, send, recv, offer).await;
+                break;
+            }
+            WireMessage::CmdCall(call) => {
+                handle_inbound_cmd_call(Arc::clone(&live), &peer, &mut send, &mut recv, call).await;
+                break;
+            }
+            WireMessage::TunnelOpen(open) => {
+                handle_inbound_tunnel_open(Arc::clone(&live), &peer, send, recv, open).await;
+                break;
+            }
+            WireMessage::ContactInvite(invite) => {
+                handle_inbound_contact_invite(Arc::clone(&live), &peer, send, recv, invite).await;
+                break;
+            }
+            WireMessage::ShareRedeem(redeem) => {
+                handle_inbound_share_redeem(Arc::clone(&live), &peer, send, recv, redeem).await;
+                break;
+            }
+            msg @ WireMessage::RelayRegister(_) => {
+                handle_inbound_relay_message(Arc::clone(&live), &peer, send, recv, msg).await;
+                break;
+            }
+            msg @ (WireMessage::RelayLookup(_)
+            | WireMessage::RelayPunch(_)
+            | WireMessage::RelayOpenCircuit(_)
+            | WireMessage::RelayVoucherRegister(_)) => {
+                handle_inbound_relay_message(Arc::clone(&live), &peer, send, recv, msg).await;
+            }
+            WireMessage::Unknown { msg_type, .. } => {
+                let _ = write_frame(&mut send, &WireMessage::unsupported_for(&msg_type)).await;
+                finish_gracefully(&mut send, &mut recv).await;
+                break;
+            }
+            _ => break,
+        }
     }
     peer.close(b"done");
 }
@@ -1507,28 +1660,31 @@ fn cmd_err_reply(request_id: &str, err: CommandError) -> WireMessage {
 async fn forward_single_tcp_to_peer(
     live: Arc<LiveRuntime>,
     peer_key: PublicKey,
-    peer_addr: SocketAddr,
+    peer_addr: Option<SocketAddr>,
     service: String,
     tcp: tokio::net::TcpStream,
     cancel_rx: watch::Receiver<bool>,
 ) -> Result<(), CommandError> {
-    let handshake_ctx = live.handshake_context()?;
-    let raw = live
-        .endpoint
-        .dial(peer_addr, peer_key)
-        .await
-        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
-    let peer = handshake_outbound(raw, &handshake_ctx)
-        .await
-        .map_err(|e| CommandError::permission_denied(e.to_string()))?;
-    if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
-        peer.close(b"not my device");
+    let candidates = peer_addr
+        .map(|addr| {
+            vec![DirectCandidate {
+                addr,
+                tier: ConnectionTier::Lan,
+            }]
+        })
+        .unwrap_or_default();
+    let conn = live
+        .dial_peer_via_ladder(peer_key, candidates, None, None)
+        .await?;
+    if !matches!(conn.peer.relation(), PeerRelation::MyDevice(_)) {
+        conn.peer.close(b"not my device");
         return Err(CommandError::permission_denied(
             "tunnel target is not one of my devices",
         ));
     }
 
-    let (mut send, mut recv) = peer
+    let (mut send, mut recv) = conn
+        .peer
         .open_bi()
         .await
         .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
@@ -1541,17 +1697,18 @@ async fn forward_single_tcp_to_peer(
     {
         WireMessage::TunnelOk(_) => {}
         WireMessage::Error(err) => {
-            peer.close(b"rejected");
+            conn.peer.close(b"rejected");
             return Err(CommandError::new(err.code, err.message));
         }
         _ => {
-            peer.close(b"bad reply");
+            conn.peer.close(b"bad reply");
             return Err(CommandError::internal("unexpected reply to tunnel.open"));
         }
     }
 
     let _ = bridge_quic_and_tcp(send, recv, tcp, cancel_rx).await;
-    peer.close(b"done");
+    conn.peer.close(b"done");
+    drop(conn.bridge);
     Ok(())
 }
 

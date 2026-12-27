@@ -35,6 +35,15 @@ const TABLE_SERVICES: TableDefinition<&str, &[u8]> = TableDefinition::new("servi
 const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const ME_KEY_LOCAL_IDENTITY: &str = "local_identity";
 const POLICY_KEY_RECEIVE_MODE: &str = "receive_mode";
+const POLICY_KEY_RELAY_SETTINGS: &str = "relay_settings";
+const POLICY_KEY_KNOWN_RELAYS: &str = "known_relays";
+const POLICY_KEY_INVITES: &str = "invites";
+const POLICY_KEY_SHARES: &str = "shares";
+
+/// 地址缓存默认保留时间：7 天（S8 定案）。
+pub const DEFAULT_ADDRESS_TTL_SECS: u64 = 7 * 24 * 3600;
+/// 同一地址连续直连失败达到该次数即标为失效（S8 定案）。
+pub const MAX_ADDRESS_FAILURES: u32 = 3;
 
 /// 版本化记录外壳：确保每条落盘记录带显式版本号。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,13 +107,109 @@ pub struct PublishedService {
     pub max_bandwidth_mbps: u32,
 }
 
-/// 地址缓存（可重建，允许弱持久化）。
+/// 地址缓存（可重建，允许弱持久化；保留 7 天，连续失败 3 次标为失效）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddressCacheEntry {
     pub device_hex: String,
     pub addr: String,
     pub kind: String,
     pub observed_at: u64,
+    #[serde(default)]
+    pub failed_attempts: u32,
+    #[serde(default = "default_address_ttl_secs")]
+    pub ttl_secs: u64,
+}
+
+fn default_address_ttl_secs() -> u64 {
+    DEFAULT_ADDRESS_TTL_SECS
+}
+
+impl AddressCacheEntry {
+    /// 判断地址在给定时刻是否仍有效（未超过 TTL 且未达到最大连续失败次数）。
+    pub fn is_valid_at(&self, now_secs: u64) -> bool {
+        let ttl = if self.ttl_secs == 0 {
+            DEFAULT_ADDRESS_TTL_SECS
+        } else {
+            self.ttl_secs
+        };
+        self.failed_attempts < MAX_ADDRESS_FAILURES
+            && now_secs.saturating_sub(self.observed_at) <= ttl
+    }
+}
+
+/// 本机中转站信任策略（强持久化，属于 `trust` 级设置，见 relay.md / S8 定案）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelaySettings {
+    pub enabled: bool,
+    pub public_addr: Option<String>,
+    pub max_bandwidth_mbps: u32,
+    pub max_circuits_total: u32,
+    pub social_max_circuits: u32,
+    pub social_max_bandwidth_mbps: u32,
+    /// 显式允许使用社交中转的联系人个人公钥列表（默认空）。
+    pub social_allowed_persons: Vec<PublicKey>,
+}
+
+impl Default for RelaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            public_addr: None,
+            max_bandwidth_mbps: 20,
+            max_circuits_total: 32,
+            social_max_circuits: 4,
+            social_max_bandwidth_mbps: 20,
+            social_allowed_persons: Vec::new(),
+        }
+    }
+}
+
+/// 本机已知可用的自建或社交中转站记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnownRelayRecord {
+    pub device: PublicKey,
+    pub person: PublicKey,
+    pub control_addr: String,
+    pub data_addr: String,
+    pub is_social: bool,
+    pub updated_at: u64,
+}
+
+/// 一次性联系人邀请链接记录（只保存口令哈希，不存明文口令）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRecord {
+    pub id: String,
+    pub token_hash_hex: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub used: bool,
+    pub revoked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_control_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_device_hex: Option<String>,
+}
+
+/// 一次性发送链接记录（只保存口令哈希，不存明文口令）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    pub id: String,
+    pub token_hash_hex: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub used: bool,
+    pub revoked: bool,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_control_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_device_hex: Option<String>,
 }
 
 /// AA4C 本地状态库句柄（单写者 ACID）。
@@ -478,6 +583,152 @@ impl StateStore {
             out.push(decode_versioned(v.value())?);
         }
         Ok(out)
+    }
+
+    /// 按设备查询当前仍未过期且未达失败上限的地址缓存（按观测时间倒序）。
+    pub fn list_valid_addresses_for(
+        &self,
+        device_hex: &str,
+        now_secs: u64,
+    ) -> Result<Vec<AddressCacheEntry>, StateError> {
+        let mut out: Vec<AddressCacheEntry> = self
+            .list_address_cache()?
+            .into_iter()
+            .filter(|e| e.device_hex == device_hex && e.is_valid_at(now_secs))
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.observed_at));
+        Ok(out)
+    }
+
+    /// 记录指定设备地址直连失败一次（连续 3 次自动标为失效）。
+    pub fn record_address_failure(&self, device_hex: &str, addr: &str) -> Result<u32, StateError> {
+        let key = format!("{device_hex}|{addr}");
+        let mut wtx = self
+            .db
+            .begin_write()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        wtx.set_durability(Durability::Eventual);
+        let next_failures = {
+            let mut table = wtx
+                .open_table(TABLE_ADDRESSES)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            let existing = table
+                .get(key.as_str())
+                .map_err(|e| StateError::Database(e.to_string()))?
+                .map(|v| decode_versioned::<AddressCacheEntry>(v.value()))
+                .transpose()?;
+            if let Some(mut entry) = existing {
+                entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+                let encoded = encode_versioned(&entry)?;
+                table
+                    .insert(key.as_str(), encoded.as_slice())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+                entry.failed_attempts
+            } else {
+                0
+            }
+        };
+        commit_tx(wtx)?;
+        Ok(next_failures)
+    }
+
+    /// 记录指定设备地址连接成功，重置失败计数并刷新观测时间。
+    pub fn record_address_success(
+        &self,
+        device_hex: &str,
+        addr: &str,
+        kind: &str,
+        observed_at: u64,
+    ) -> Result<(), StateError> {
+        self.put_address_cache(&AddressCacheEntry {
+            device_hex: device_hex.to_string(),
+            addr: addr.to_string(),
+            kind: kind.to_string(),
+            observed_at,
+            failed_attempts: 0,
+            ttl_secs: DEFAULT_ADDRESS_TTL_SECS,
+        })
+    }
+
+    /// 读取本机中转站信任策略。
+    pub fn relay_settings(&self) -> Result<RelaySettings, StateError> {
+        self.load_policy_json(POLICY_KEY_RELAY_SETTINGS)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存本机中转站信任策略（强持久化）。
+    pub fn set_relay_settings(&self, settings: &RelaySettings) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_RELAY_SETTINGS, settings)
+    }
+
+    /// 读取已知中转站列表。
+    pub fn list_known_relays(&self) -> Result<Vec<KnownRelayRecord>, StateError> {
+        self.load_policy_json(POLICY_KEY_KNOWN_RELAYS)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 写入或更新一台已知中转站（按设备公钥去重）。
+    pub fn upsert_known_relay(&self, relay: &KnownRelayRecord) -> Result<(), StateError> {
+        let mut all = self.list_known_relays()?;
+        all.retain(|r| r.device != relay.device);
+        all.push(relay.clone());
+        self.save_policy_json(POLICY_KEY_KNOWN_RELAYS, &all)
+    }
+
+    /// 读取全部邀请记录。
+    pub fn list_invites(&self) -> Result<Vec<InviteRecord>, StateError> {
+        self.load_policy_json(POLICY_KEY_INVITES)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存全部邀请记录（强持久化）。
+    pub fn save_invites(&self, invites: &[InviteRecord]) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_INVITES, &invites)
+    }
+
+    /// 读取全部一次性发送链接记录。
+    pub fn list_shares(&self) -> Result<Vec<ShareRecord>, StateError> {
+        self.load_policy_json(POLICY_KEY_SHARES)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存全部一次性发送链接记录（强持久化）。
+    pub fn save_shares(&self, shares: &[ShareRecord]) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_SHARES, &shares)
+    }
+
+    fn load_policy_json<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, StateError> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_POLICY)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let Some(val) = table
+            .get(key)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        decode_versioned(val.value()).map(Some)
+    }
+
+    fn save_policy_json<T: Serialize>(&self, key: &str, value: &T) -> Result<(), StateError> {
+        let encoded = encode_versioned(value)?;
+        let wtx = self.begin_immediate_write()?;
+        {
+            let mut table = wtx
+                .open_table(TABLE_POLICY)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            table
+                .insert(key, encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+        }
+        commit_tx(wtx)
     }
 
     /// 用于验证升级路径：写入一个旧 schema 版本号（测试及未来迁移用）。

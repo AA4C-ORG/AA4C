@@ -452,6 +452,96 @@ fn run_ssh_config(args: &[&str]) -> ExitCode {
     }
 }
 
+fn run_relay(args: &[&str]) -> ExitCode {
+    let Some(&action) = args.first() else {
+        eprintln!(
+            "usage: aa4c relay <status|enable|disable> [--home <dir>] [--public-addr <addr>] [--max-bandwidth-mbps <n>] [--json]"
+        );
+        return ExitCode::from(2);
+    };
+    let cmd_id = match action {
+        "status" => "relay.status",
+        "enable" => "relay.enable",
+        "disable" => "relay.disable",
+        other => {
+            eprintln!("unknown relay action: {other}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut home = default_home();
+    let mut public_addr: Option<String> = None;
+    let mut max_bw: Option<u32> = None;
+    let mut as_json = false;
+    let mut idx = 1;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(val);
+                idx += 2;
+            }
+            Some("--public-addr") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--public-addr requires an address");
+                    return ExitCode::from(2);
+                };
+                public_addr = Some(val.to_string());
+                idx += 2;
+            }
+            Some("--max-bandwidth-mbps") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--max-bandwidth-mbps requires an integer");
+                    return ExitCode::from(2);
+                };
+                let Ok(parsed) = val.parse::<u32>() else {
+                    eprintln!("invalid --max-bandwidth-mbps: {val}");
+                    return ExitCode::from(2);
+                };
+                max_bw = Some(parsed);
+                idx += 2;
+            }
+            Some("--json") => {
+                as_json = true;
+                idx += 1;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+
+    let engine = match Engine::start(EngineOptions::new(home)) {
+        Ok(e) => e,
+        Err(err) => return print_error(&err, as_json),
+    };
+    let mut params = serde_json::Map::new();
+    if cmd_id == "relay.enable" {
+        if let Some(addr) = public_addr {
+            params.insert("public_addr".to_string(), Value::String(addr));
+        }
+        if let Some(bw) = max_bw {
+            params.insert("max_bandwidth_mbps".to_string(), Value::from(bw));
+        }
+    }
+    let res = engine.run(&CallerContext::cli(), cmd_id, Value::Object(params));
+    engine.shutdown();
+    match res {
+        Ok(val) => {
+            if let Ok(text) = serde_json::to_string_pretty(&val) {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => print_error(&err, as_json),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -475,10 +565,11 @@ fn main() -> ExitCode {
         ["up", rest @ ..] => run_up(rest),
         ["connect", rest @ ..] => run_connect(rest),
         ["ssh-config", rest @ ..] => run_ssh_config(rest),
+        ["relay", rest @ ..] => run_relay(rest),
         ["mcp", rest @ ..] => mcp::run_mcp(rest),
         _ => {
             eprintln!(
-                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | connect ... | ssh-config | mcp ...>"
+                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | connect ... | ssh-config | relay ... | mcp ...>"
             );
             ExitCode::from(2)
         }

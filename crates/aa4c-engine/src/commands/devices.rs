@@ -20,7 +20,28 @@ impl Command for DevicesList {
         let Some(live) = session.live() else {
             return Ok(json!({"devices": []}));
         };
-        Ok(json!({"devices": live.list_my_devices()}))
+        let devices: Vec<Value> = live
+            .list_my_devices()
+            .into_iter()
+            .map(|d| {
+                let tier = PublicKey::from_hex(&d.device_hex)
+                    .ok()
+                    .and_then(|k| live.peer_connection_tier(&k));
+                json!({
+                    "device_hex": d.device_hex,
+                    "device_fingerprint": d.device_fingerprint,
+                    "name": d.name,
+                    "platform": d.platform,
+                    "role": d.role,
+                    "addr": d.addr,
+                    "is_self": d.is_self,
+                    "revoked": d.revoked,
+                    "connection_tier": tier.map(|t| t.as_str()),
+                    "connection_tier_label": tier.map(|t| t.label_zh()),
+                })
+            })
+            .collect();
+        Ok(json!({"devices": devices}))
     }
 }
 
