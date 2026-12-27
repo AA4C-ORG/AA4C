@@ -218,6 +218,9 @@ fn handle_jsonrpc_line(engine: &Engine, ctx: &CallerContext, line: &str) -> Opti
             let tools: Vec<Value> = engine
                 .visible_descriptors(ctx)
                 .into_iter()
+                .filter(|d| {
+                    ctx.allow_tunnel || !matches!(d.id.as_str(), "tunnel.open" | "tunnel.close")
+                })
                 .map(|d| {
                     json!({
                         "name": d.id,

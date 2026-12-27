@@ -19,14 +19,17 @@ use aa4c_id::{
 };
 use aa4c_net::{
     ExpectPeer, LocalHandshakeContext, PeerConnection, PeerRelation, QuicEndpoint,
-    finish_gracefully, handshake_inbound, handshake_outbound, read_frame, write_frame,
+    bridge_quic_and_io, bridge_quic_and_tcp, finish_gracefully, handshake_inbound,
+    handshake_outbound, read_frame, write_frame,
 };
 use aa4c_state::{
     AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
-    ReceiveMode, ReceivePolicy, SecretStore, StateStore,
+    PublishedService, ReceiveMode, ReceivePolicy, SecretStore, StateStore,
 };
 use aa4c_types::{CommandError, ErrorCode};
-use aa4c_wire::{CmdCall, CmdResult, SendOffer, WireErrorMessage, WireMessage};
+use aa4c_wire::{
+    CmdCall, CmdResult, SendOffer, TunnelOk, TunnelOpen, WireErrorMessage, WireMessage,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
@@ -153,6 +156,53 @@ impl fmt::Debug for PendingInboxEntry {
     }
 }
 
+/// 端口转发（Tunnel）摘要，发起端只监听 `127.0.0.1`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TunnelSummary {
+    pub id: String,
+    pub device: String,
+    pub service: String,
+    pub local_addr: SocketAddr,
+}
+
+/// 目标设备上记录的远程访问审计条目（book/src/network/remote-access.md）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceAuditRecord {
+    pub at: u64,
+    pub peer_device: String,
+    pub service: String,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+}
+
+struct ActiveInboundTunnel {
+    peer_device: PublicKey,
+    service: String,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl fmt::Debug for ActiveInboundTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveInboundTunnel")
+            .field("peer_device", &self.peer_device)
+            .field("service", &self.service)
+            .finish_non_exhaustive()
+    }
+}
+
+struct ActiveOutboundTunnel {
+    summary: TunnelSummary,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl fmt::Debug for ActiveOutboundTunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActiveOutboundTunnel")
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct LiveState {
     nearby: BTreeMap<String, NearbyPeer>,
@@ -162,6 +212,9 @@ struct LiveState {
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
     inbox_history: Vec<InboxItem>,
     gate: InboxGate,
+    inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
+    outbound_tunnels: BTreeMap<String, ActiveOutboundTunnel>,
+    service_audits: Vec<ServiceAuditRecord>,
 }
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
@@ -510,8 +563,228 @@ impl LiveRuntime {
             if let Some(dev) = state.my_devices.get_mut(&target_device.to_hex()) {
                 dev.revoked = true;
             }
+            // 吊销立即断开该设备所有活跃的远程访问转发（ADR 0017 / remote-access.md）。
+            for active in state.inbound_tunnels.values() {
+                if active.peer_device == target_device {
+                    let _ = active.cancel_tx.send(true);
+                }
+            }
         }
         Ok(rev)
+    }
+
+    pub(crate) fn list_services(
+        &self,
+    ) -> Result<(Vec<PublishedService>, Vec<ServiceAuditRecord>), CommandError> {
+        let services = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .list_services()
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+        };
+        let audits = {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.service_audits.clone()
+        };
+        Ok((services, audits))
+    }
+
+    pub(crate) fn publish_service(&self, service: &PublishedService) -> Result<(), CommandError> {
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .publish_service(service)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
+    pub(crate) fn unpublish_service(&self, name: &str) -> Result<bool, CommandError> {
+        let removed = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .unpublish_service(name)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+        };
+        // 下线服务后立即断开该服务的全部活跃转发。
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for active in state.inbound_tunnels.values() {
+            if active.service == name {
+                let _ = active.cancel_tx.send(true);
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn list_tunnels(&self) -> Vec<TunnelSummary> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .outbound_tunnels
+            .values()
+            .map(|t| t.summary.clone())
+            .collect()
+    }
+
+    /// 在发起设备上开启一个只监听 `127.0.0.1` 的端口转发，将本机 TCP 连接送到我另一台设备开放的服务。
+    pub(crate) fn open_tunnel(
+        self: &Arc<Self>,
+        device_label: String,
+        peer_key: PublicKey,
+        peer_addr: SocketAddr,
+        service: String,
+        local_port: u16,
+    ) -> Result<TunnelSummary, CommandError> {
+        // 严格只监听回环地址 127.0.0.1，绝不监听 0.0.0.0（remote-access.md）。
+        let bind_addr = SocketAddr::from(([127, 0, 0, 1], local_port));
+        let listener = self
+            .runtime
+            .block_on(async { tokio::net::TcpListener::bind(bind_addr).await })
+            .map_err(|e| {
+                CommandError::new(ErrorCode::Io, format!("bind 127.0.0.1:{local_port}: {e}"))
+            })?;
+        let local_addr = listener
+            .local_addr()
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+
+        let tunnel_id = format!("tun-{}", self.seq.fetch_add(1, Ordering::Relaxed));
+        let summary = TunnelSummary {
+            id: tunnel_id.clone(),
+            device: device_label,
+            service: service.clone(),
+            local_addr,
+        };
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.outbound_tunnels.insert(
+                tunnel_id.clone(),
+                ActiveOutboundTunnel {
+                    summary: summary.clone(),
+                    cancel_tx,
+                },
+            );
+        }
+
+        let this = Arc::clone(self);
+        let svc_name = service;
+        self.runtime.spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_rx.changed() => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        let Ok((tcp, _)) = accepted else {
+                            break;
+                        };
+                        let conn_this = Arc::clone(&this);
+                        let conn_svc = svc_name.clone();
+                        let conn_cancel = cancel_rx.clone();
+                        tokio::spawn(async move {
+                            let _ = forward_single_tcp_to_peer(
+                                conn_this,
+                                peer_key,
+                                peer_addr,
+                                conn_svc,
+                                tcp,
+                                conn_cancel,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+
+        self.events.publish(
+            "tunnel.changed",
+            json!({
+                "action": "opened",
+                "tunnel": summary.id,
+                "device": summary.device,
+                "service": summary.service,
+                "local_addr": summary.local_addr.to_string(),
+            }),
+        );
+        Ok(summary)
+    }
+
+    pub(crate) fn close_tunnel(&self, tunnel_id: &str) -> Result<(), CommandError> {
+        let removed = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.outbound_tunnels.remove(tunnel_id)
+        };
+        let Some(active) = removed else {
+            return Err(CommandError::not_found(format!(
+                "tunnel `{tunnel_id}` not found"
+            )));
+        };
+        let _ = active.cancel_tx.send(true);
+        self.events.publish(
+            "tunnel.changed",
+            json!({
+                "action": "closed",
+                "tunnel": tunnel_id,
+            }),
+        );
+        Ok(())
+    }
+
+    /// 标准输入输出直连目标我的设备的指定服务（供 `aa4c connect` 作 SSH `ProxyCommand`）。
+    pub(crate) fn connect_stdio(
+        &self,
+        peer_key: PublicKey,
+        peer_addr: SocketAddr,
+        service: String,
+    ) -> Result<(), CommandError> {
+        let handshake_ctx = self.handshake_context()?;
+        let cancel_rx = self.shutdown_tx.subscribe();
+        self.runtime.block_on(async {
+            let raw = self
+                .endpoint
+                .dial(peer_addr, peer_key)
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+            let peer = handshake_outbound(raw, &handshake_ctx)
+                .await
+                .map_err(|e| CommandError::permission_denied(e.to_string()))?;
+            if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
+                peer.close(b"not my device");
+                return Err(CommandError::permission_denied(
+                    "remote access is only allowed across my own devices",
+                ));
+            }
+            let (mut send, mut recv) = peer
+                .open_bi()
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+            write_frame(&mut send, &WireMessage::TunnelOpen(TunnelOpen { service }))
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+            match read_frame(&mut recv)
+                .await
+                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?
+            {
+                WireMessage::TunnelOk(_) => {}
+                WireMessage::Error(err) => {
+                    peer.close(b"rejected");
+                    return Err(CommandError::new(err.code, err.message));
+                }
+                _ => {
+                    peer.close(b"bad reply");
+                    return Err(CommandError::internal("unexpected reply to tunnel.open"));
+                }
+            }
+            let _ = bridge_quic_and_io(
+                send,
+                recv,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                cancel_rx,
+            )
+            .await;
+            peer.close(b"done");
+            Ok(())
+        })
     }
 
     pub(crate) fn list_my_devices(&self) -> Vec<MyDeviceSummary> {
@@ -983,6 +1256,15 @@ impl LiveRuntime {
 
     pub(crate) fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+        {
+            let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            for active in state.inbound_tunnels.values() {
+                let _ = active.cancel_tx.send(true);
+            }
+            for active in state.outbound_tunnels.values() {
+                let _ = active.cancel_tx.send(true);
+            }
+        }
         self.runtime.block_on(async {
             self.endpoint.shutdown().await;
         });
@@ -1155,6 +1437,9 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
         WireMessage::CmdCall(call) => {
             handle_inbound_cmd_call(live, &peer, &mut send, &mut recv, call).await;
         }
+        WireMessage::TunnelOpen(open) => {
+            handle_inbound_tunnel_open(live, &peer, send, recv, open).await;
+        }
         WireMessage::Unknown { msg_type, .. } => {
             let _ = write_frame(&mut send, &WireMessage::unsupported_for(&msg_type)).await;
             finish_gracefully(&mut send, &mut recv).await;
@@ -1217,6 +1502,201 @@ fn cmd_err_reply(request_id: &str, err: CommandError) -> WireMessage {
             retryable: err.retryable,
         }),
     })
+}
+
+async fn forward_single_tcp_to_peer(
+    live: Arc<LiveRuntime>,
+    peer_key: PublicKey,
+    peer_addr: SocketAddr,
+    service: String,
+    tcp: tokio::net::TcpStream,
+    cancel_rx: watch::Receiver<bool>,
+) -> Result<(), CommandError> {
+    let handshake_ctx = live.handshake_context()?;
+    let raw = live
+        .endpoint
+        .dial(peer_addr, peer_key)
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+    let peer = handshake_outbound(raw, &handshake_ctx)
+        .await
+        .map_err(|e| CommandError::permission_denied(e.to_string()))?;
+    if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
+        peer.close(b"not my device");
+        return Err(CommandError::permission_denied(
+            "tunnel target is not one of my devices",
+        ));
+    }
+
+    let (mut send, mut recv) = peer
+        .open_bi()
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+    write_frame(&mut send, &WireMessage::TunnelOpen(TunnelOpen { service }))
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
+    match read_frame(&mut recv)
+        .await
+        .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?
+    {
+        WireMessage::TunnelOk(_) => {}
+        WireMessage::Error(err) => {
+            peer.close(b"rejected");
+            return Err(CommandError::new(err.code, err.message));
+        }
+        _ => {
+            peer.close(b"bad reply");
+            return Err(CommandError::internal("unexpected reply to tunnel.open"));
+        }
+    }
+
+    let _ = bridge_quic_and_tcp(send, recv, tcp, cancel_rx).await;
+    peer.close(b"done");
+    Ok(())
+}
+
+async fn handle_inbound_tunnel_open(
+    live: Arc<LiveRuntime>,
+    peer: &PeerConnection,
+    mut send: aa4c_net::SendStream,
+    mut recv: aa4c_net::RecvStream,
+    open: TunnelOpen,
+) {
+    // 1. 仅允许「我的设备」访问本机开放的服务（ADR 0017）。
+    if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::Error(WireErrorMessage {
+                code: ErrorCode::PermissionDenied,
+                message: "remote access is only allowed for my own devices".to_string(),
+                hint: None,
+                retryable: false,
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    // 2. 查找本机已开放服务（只连自己登记的目标地址，绝不接受发起方自定义地址）。
+    let service = {
+        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .list_services()
+            .ok()
+            .and_then(|list| list.into_iter().find(|s| s.name == open.service))
+    };
+    let Some(service) = service else {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::Error(WireErrorMessage {
+                code: ErrorCode::NotFound,
+                message: format!("service `{}` is not published", open.service),
+                hint: Some("publish the service on the target device first".to_string()),
+                retryable: false,
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    };
+
+    // 3. 检查并发上限并登记活跃入站转发（供吊销/下线立即强断）。
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    let slot_id = live.seq.fetch_add(1, Ordering::Relaxed);
+    let peer_device = peer.peer_device();
+    let busy = {
+        let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let active_for_service = state
+            .inbound_tunnels
+            .values()
+            .filter(|t| t.service == service.name)
+            .count();
+        if active_for_service >= usize::try_from(service.max_connections).unwrap_or(usize::MAX) {
+            true
+        } else {
+            state.inbound_tunnels.insert(
+                slot_id,
+                ActiveInboundTunnel {
+                    peer_device,
+                    service: service.name.clone(),
+                    cancel_tx,
+                },
+            );
+            false
+        }
+    };
+    if busy {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::Error(WireErrorMessage {
+                code: ErrorCode::Busy,
+                message: format!("service `{}` reached max_connections", service.name),
+                hint: None,
+                retryable: true,
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    // 4. 连接本机服务目标地址。
+    let tcp = match tokio::net::TcpStream::connect(&service.target_addr).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            live.state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .inbound_tunnels
+                .remove(&slot_id);
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::Error(WireErrorMessage {
+                    code: ErrorCode::Unreachable,
+                    message: format!("cannot connect local service `{}`: {err}", service.name),
+                    hint: None,
+                    retryable: true,
+                }),
+            )
+            .await;
+            finish_gracefully(&mut send, &mut recv).await;
+            return;
+        }
+    };
+
+    if write_frame(
+        &mut send,
+        &WireMessage::TunnelOk(TunnelOk {
+            service: service.name.clone(),
+        }),
+    )
+    .await
+    .is_err()
+    {
+        live.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .inbound_tunnels
+            .remove(&slot_id);
+        return;
+    }
+
+    // 5. 全双工裸字节转发，结束后清理活跃记录并写入审计日志。
+    let started_at = now_secs();
+    let stats = bridge_quic_and_tcp(send, recv, tcp, cancel_rx)
+        .await
+        .unwrap_or_default();
+
+    let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+    state.inbound_tunnels.remove(&slot_id);
+    state.service_audits.push(ServiceAuditRecord {
+        at: started_at,
+        peer_device: peer_device.fingerprint().short_hex(),
+        service: service.name,
+        bytes_in: stats.quic_to_local_bytes,
+        bytes_out: stats.local_to_quic_bytes,
+    });
 }
 
 async fn handle_inbound_send(

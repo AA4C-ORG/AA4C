@@ -281,6 +281,19 @@ impl Engine {
         live.add_contact(contact, secret)
     }
 
+    /// 标准输入输出直连目标我的设备的指定服务（供 `aa4c connect` 作 SSH `ProxyCommand`）。
+    pub fn connect_stdio(&self, device: &str, service: &str) -> Result<(), CommandError> {
+        let Some(live) = self.session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        let (peer_key, peer_addr) = if device.contains('@') {
+            live.resolve_target(device)?
+        } else {
+            live.resolve_my_device(device)?
+        };
+        live.connect_stdio(peer_key, peer_addr, service.to_string())
+    }
+
     /// 优雅关停底层 QUIC 端点与后台任务，释放端口与线程。
     pub fn shutdown(&self) {
         if let Some(live) = &self.session.live {

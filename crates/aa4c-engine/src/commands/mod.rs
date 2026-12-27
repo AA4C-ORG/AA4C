@@ -6,8 +6,10 @@ mod devices;
 mod inbox;
 mod nearby;
 mod send;
+mod services;
 mod status;
 mod transfers;
+mod tunnel;
 
 use aa4c_types::{CommandDescriptor, Effect, PathAccess, Tier};
 use serde_json::{Value, json};
@@ -21,8 +23,10 @@ pub(crate) fn register_all(engine: &mut Engine) {
     inbox::register(engine);
     nearby::register(engine);
     send::register(engine);
+    services::register(engine);
     status::register(engine);
     transfers::register(engine);
+    tunnel::register(engine);
 }
 
 /// 描述的公共起点：无副作用、无路径、短任务。

@@ -354,6 +354,104 @@ fn run_up(args: &[&str]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn run_connect(args: &[&str]) -> ExitCode {
+    let mut positional: Vec<&str> = Vec::new();
+    let mut home = default_home();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(v);
+                idx += 2;
+            }
+            Some(other) if other.starts_with("--") => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            Some(v) => {
+                positional.push(v);
+                idx += 1;
+            }
+            None => break,
+        }
+    }
+    let [device, service] = positional.as_slice() else {
+        eprintln!("usage: aa4c connect <device> <service> [--home <dir>]");
+        return ExitCode::from(2);
+    };
+    let engine = match Engine::start(EngineOptions::new(home)) {
+        Ok(e) => e,
+        Err(err) => return print_error(&err, false),
+    };
+    let res = engine.connect_stdio(device, service);
+    engine.shutdown();
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => print_error(&err, false),
+    }
+}
+
+fn run_ssh_config(args: &[&str]) -> ExitCode {
+    let mut home = default_home();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(v);
+                idx += 2;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+    let engine = match Engine::start(EngineOptions::new(home)) {
+        Ok(e) => e,
+        Err(err) => return print_error(&err, false),
+    };
+    let res = engine.run(&CallerContext::cli(), "devices.list", json!({}));
+    engine.shutdown();
+    match res {
+        Ok(val) => {
+            if let Some(devices) = val.get("devices").and_then(Value::as_array) {
+                for dev in devices {
+                    if dev.get("is_self").and_then(Value::as_bool) == Some(true)
+                        || dev.get("revoked").and_then(Value::as_bool) == Some(true)
+                    {
+                        continue;
+                    }
+                    let name = dev.get("name").and_then(Value::as_str).unwrap_or("device");
+                    let host: String = name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c.to_ascii_lowercase()
+                            } else {
+                                '-'
+                            }
+                        })
+                        .collect();
+                    println!("Host {host}");
+                    println!("  ProxyCommand aa4c connect {name} ssh");
+                    println!();
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => print_error(&err, false),
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -375,10 +473,12 @@ fn main() -> ExitCode {
         ["run", rest @ ..] => run_single_command(rest),
         ["send", rest @ ..] => run_send(rest),
         ["up", rest @ ..] => run_up(rest),
+        ["connect", rest @ ..] => run_connect(rest),
+        ["ssh-config", rest @ ..] => run_ssh_config(rest),
         ["mcp", rest @ ..] => mcp::run_mcp(rest),
         _ => {
             eprintln!(
-                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | mcp ...>"
+                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | connect ... | ssh-config | mcp ...>"
             );
             ExitCode::from(2)
         }

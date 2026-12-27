@@ -5,6 +5,7 @@ mod beacon;
 mod error;
 mod quic;
 mod session;
+mod tunnel;
 
 pub use beacon::{
     BEACON_VERSION, BeaconReceiver, ConnectionCard, DATAGRAM_LEN, MAX_ENTRIES, OsRandom,
@@ -21,3 +22,4 @@ pub use session::{
     LocalHandshakeContext, PeerConnection, PeerRelation, finish_gracefully, handshake_inbound,
     handshake_outbound, read_frame, write_frame,
 };
+pub use tunnel::{TunnelStats, bridge_quic_and_io, bridge_quic_and_tcp};
