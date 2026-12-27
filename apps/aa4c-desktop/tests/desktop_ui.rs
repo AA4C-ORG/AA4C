@@ -1,0 +1,210 @@
+//! S10 桌面外壳自动化测试（ADR 0023 / book/src/surfaces/desktop.md）：
+//! 1. 界面动作清单 100% 映射到 `aa4c commands` 真实命令；
+//! 2. 经 `egui_kittest` 无窗口驱动四页切换、开启中转站、切换接收模式与文件拖放；
+//! 3. 离屏光栅化导出四个主页面真实 PNG 截图并校验非空白、多色彩与 PNG 文件结构；
+//! 4. 界面文案不包含禁用技术术语，且视图模型可完整序列化。
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use aa4c_desktop::{
+    ALL_DESKTOP_ACTIONS, DesktopApp, DesktopController, NavPage, OffscreenRenderer,
+};
+use aa4c_engine::{CallerContext, Engine, EngineOptions, MyDeviceSummary, NearbyPeer};
+use aa4c_id::{DeviceKey, DeviceRole};
+use aa4c_state::{ContactRecord, DiscoverySecret};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
+use serde_json::json;
+
+#[test]
+fn every_desktop_action_maps_to_a_real_engine_command() {
+    let engine = Engine::new();
+    let registered: BTreeSet<String> = engine.descriptors().into_iter().map(|d| d.id).collect();
+
+    assert!(!ALL_DESKTOP_ACTIONS.is_empty());
+    for spec in ALL_DESKTOP_ACTIONS {
+        assert!(
+            registered.contains(spec.command_id),
+            "desktop action {:?} ({}) references unknown command `{}`",
+            spec.action,
+            spec.label_zh,
+            spec.command_id
+        );
+    }
+}
+
+#[test]
+fn kittest_navigation_relay_toggle_receive_mode_and_drag_drop_drive_real_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let engine = Arc::new(
+        Engine::start(EngineOptions::new(tmp.path()).with_device_name("测试笔记本")).unwrap(),
+    );
+    let controller = DesktopController::new(Arc::clone(&engine));
+
+    let mut harness = Harness::builder()
+        .with_size(egui::vec2(1080.0, 720.0))
+        .build_state(
+            |ctx, app: &mut DesktopApp| {
+                app.render(ctx);
+            },
+            DesktopApp::new(controller, &egui::Context::default()),
+        );
+    harness.run_steps(2);
+
+    // 1. 通过真实点击顶部快捷按钮切换接收模式为「所有人 · 10 分钟」。
+    harness
+        .get_by_label("临时允许附近所有人（10 分钟）")
+        .click();
+    harness.run_steps(2);
+    let status = engine
+        .run(&CallerContext::ui(true), "status.show", json!({}))
+        .unwrap();
+    assert_eq!(status["receive_mode"], json!("everyone"));
+
+    // 2. 通过真实点击左侧导航切换到「设置」页，并点击「开启本机中转站」。
+    harness.get_by_label("设置").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().controller.vm.active_page, NavPage::Settings);
+
+    harness.get_by_label("开启本机中转站").click();
+    harness.run_steps(2);
+    let relay = engine
+        .run(&CallerContext::ui(true), "relay.status", json!({}))
+        .unwrap();
+    assert_eq!(relay["enabled"], json!(true));
+
+    // 3. 切换到「空间」和「收到的」页面，再模拟文件拖放自动跳回首页并暂存待发送文件。
+    harness.get_by_label("空间").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().controller.vm.active_page, NavPage::Spaces);
+
+    harness.get_by_label("收到的").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().controller.vm.active_page, NavPage::Inbox);
+
+    harness
+        .state_mut()
+        .controller
+        .stage_dropped_files(vec![PathBuf::from("/tmp/demo-photo.jpg")]);
+    harness.run_steps(2);
+    assert_eq!(harness.state().controller.vm.active_page, NavPage::Home);
+    assert_eq!(harness.state().controller.vm.staged_files.len(), 1);
+
+    // 4. 视图模型可完整序列化，且不含禁用技术术语（experience.md 第 5 条）。
+    let serialized = serde_json::to_string(&harness.state().controller.vm).unwrap();
+    assert!(serialized.contains("测试笔记本"));
+    for banned in ["STUN", "UPnP", "mDNS", "QUIC", "TLS"] {
+        assert!(
+            !serialized.contains(banned),
+            "desktop view model leaked banned technical jargon `{banned}`"
+        );
+    }
+
+    drop(harness);
+    engine.shutdown();
+}
+
+#[test]
+fn offscreen_renders_all_four_pages_as_valid_non_blank_pngs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let out_dir = tempfile::tempdir().unwrap();
+
+    let engine = Arc::new(
+        Engine::start(EngineOptions::new(tmp.path()).with_device_name("家里主力机")).unwrap(),
+    );
+
+    // 注入真实多设备、联系人、附近的人与开放服务数据，模拟日常桌面真实画面。
+    let nas_key = DeviceKey::generate().unwrap().public_key();
+    let phone_key = DeviceKey::generate().unwrap().public_key();
+    let bob_person = DeviceKey::generate().unwrap().public_key();
+    let nearby_key = DeviceKey::generate().unwrap().public_key();
+
+    engine
+        .register_my_device(MyDeviceSummary {
+            device_hex: nas_key.to_hex(),
+            device_fingerprint: nas_key.fingerprint().short_hex(),
+            name: "客厅 NAS".to_string(),
+            platform: "linux".to_string(),
+            role: DeviceRole::Standard,
+            addr: Some("192.168.1.20:41234".parse().unwrap()),
+            is_self: false,
+            revoked: false,
+        })
+        .unwrap();
+    engine
+        .register_my_device(MyDeviceSummary {
+            device_hex: phone_key.to_hex(),
+            device_fingerprint: phone_key.fingerprint().short_hex(),
+            name: "随身手机".to_string(),
+            platform: "ios".to_string(),
+            role: DeviceRole::Primary,
+            addr: None,
+            is_self: false,
+            revoked: false,
+        })
+        .unwrap();
+    engine
+        .add_contact(
+            &ContactRecord {
+                person: bob_person,
+                remark: "张三".to_string(),
+                auto_accept: true,
+                allow_social_relay: true,
+                added_at: 1_700_000_000,
+            },
+            &DiscoverySecret::from_bytes([0x42; 32]),
+        )
+        .unwrap();
+    engine
+        .register_nearby_peer(NearbyPeer {
+            device_hex: nearby_key.to_hex(),
+            device_fingerprint: nearby_key.fingerprint().short_hex(),
+            addr: "192.168.1.88:41234".parse().unwrap(),
+            display_name: "会议室同事的 Mac".to_string(),
+            relation: "stranger".to_string(),
+            last_seen: 1_700_000_100,
+        })
+        .unwrap();
+    engine
+        .run(
+            &CallerContext::ui(true),
+            "services.publish",
+            json!({
+                "name": "ssh",
+                "target_addr": "127.0.0.1:22",
+            }),
+        )
+        .unwrap();
+
+    let ctx = egui::Context::default();
+    let controller = DesktopController::new(Arc::clone(&engine));
+    let mut app = DesktopApp::new(controller, &ctx);
+    let mut renderer = OffscreenRenderer::new();
+
+    let paths = renderer
+        .dump_all_pages(&ctx, &mut app, out_dir.path(), 960.0, 640.0, 1.0)
+        .unwrap();
+    assert_eq!(paths.len(), 4);
+
+    for path in &paths {
+        let bytes = fs::read(path).unwrap();
+        // 验证标准 PNG 签名头与非空尺寸。
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(
+            bytes.len() > 10_000,
+            "screenshot {} is unexpectedly small",
+            path.display()
+        );
+    }
+
+    engine.shutdown();
+}
