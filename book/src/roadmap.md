@@ -12,7 +12,7 @@
 - 命令注册表骨架：`aa4c-types`、`aa4c-engine`（`CallerContext`、事件流、4 个骨架命令）、`aa4c commands --json`、`registry` / `panic_hunt` / `policy_hunt`。
 - 基础决定：Apache-2.0 许可证（[ADR 0019](../../docs/adr/0019-apache-2-license.md)）、redb（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md)）、cap-std（[ADR 0020](../../docs/adr/0020-cap-std-for-granted-roots.md)）、主设备分层与二次验证（[ADR 0021](../../docs/adr/0021-primary-devices-and-two-step-trust.md)）、中转站极窄 TLS/TCP 回退预留（[ADR 0022](../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）。
 
-## 阶段一：纯 Rust 内核与 CLI / MCP 闭环（S1–S7）
+## 阶段一：纯 Rust 内核与 CLI / MCP 闭环（S1–S7，已完成 · `v0.0.1`）
 
 每一步都是纯 Rust、可独立运行自动化测试的模块，不依赖手机 SDK、GUI 框架或真实路由器。
 
@@ -26,7 +26,9 @@
 | **S6 引擎异步编排与局域网互传** | `aa4c-engine` + `apps/aa4c`：异步运行时与统一关停、打通纵向切片 `nearby.list` → `send.files` → `inbox.accept` → `transfer.done`；补齐 `xtask commands/docs/skills` | 两台真机经 `aa4c` 局域网互传文件、文件夹与文字；多设备测试台全绿 |
 | **S7 我的设备、联系人与 MCP** | `aa4c-engine` + `apps/aa4c`：加入我的设备（普通设备 / 主设备）、当面加联系人、多主设备二次验证命令、`aa4c mcp`、跨设备 `devices.run`（[ADR 0018](../../docs/adr/0018-agents-act-directly-across-my-devices.md)）| AI agent 经 MCP 把文件发到我的另一台设备并在对端触发处理；越权目标、越界路径、超字节预算与 trust 越权全被拒 |
 
-## 阶段二：跨网连接、远程访问与桌面版（S8–S10）
+## 阶段二：跨网连接、远程访问与桌面版（S8–S10，已完成 · `v0.0.1`）
+
+> 桌面版 UI 框架已由 [ADR 0023](../../docs/adr/0023-egui-for-desktop-shell.md) 定案为 `egui` / `eframe`。阶段一与阶段二成果共同构成首个早期预览版 **`v0.0.1`**（72 项自动化测试、43 条命令、`aa4c` 84/130 外部 crate 预算，详见 [CHANGELOG.md](../../CHANGELOG.md)）。
 
 | 步骤 | 模块与内容 | 可见结果与完成标准 |
 |---|---|---|
