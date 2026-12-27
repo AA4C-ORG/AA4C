@@ -80,7 +80,10 @@ impl Command for RelayDisable {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SocialSetParams {
-    contact: String,
+    #[serde(default)]
+    contact: Option<String>,
+    #[serde(default)]
+    space_id: Option<String>,
     allow: bool,
     #[serde(default)]
     social_max_circuits: Option<u32>,
@@ -106,12 +109,23 @@ impl Command for RelaySocialSet {
         let Some(live) = session.live() else {
             return Err(CommandError::unsupported("engine runtime is not started"));
         };
-        live.set_social_relay(
-            &parsed.contact,
-            parsed.allow,
-            parsed.social_max_circuits,
-            parsed.social_max_bandwidth_mbps,
-        )
+        match (parsed.contact.as_deref(), parsed.space_id.as_deref()) {
+            (Some(c), None) => live.set_social_relay(
+                c,
+                parsed.allow,
+                parsed.social_max_circuits,
+                parsed.social_max_bandwidth_mbps,
+            ),
+            (None, Some(sp)) => live.set_social_relay_for_space(
+                sp,
+                parsed.allow,
+                parsed.social_max_circuits,
+                parsed.social_max_bandwidth_mbps,
+            ),
+            _ => Err(CommandError::invalid_params(
+                "provide exactly one of contact or space_id",
+            )),
+        }
     }
 }
 
@@ -197,20 +211,21 @@ pub(super) fn register(engine: &mut Engine) {
 
     let mut social = describe(
         "relay.social.set",
-        "Allow or revoke social relay access for a specific contact with separate quota (human only).",
+        "Allow or revoke social relay access for a specific contact or space with separate quota (human only).",
         Tier::Trust,
         json!({
             "type": "object",
-            "required": ["contact", "allow"],
+            "required": ["allow"],
             "additionalProperties": false,
             "properties": {
                 "contact": {"type": "string"},
+                "space_id": {"type": "string"},
                 "allow": {"type": "boolean"},
                 "social_max_circuits": {"type": "integer", "minimum": 0},
                 "social_max_bandwidth_mbps": {"type": "integer", "minimum": 1}
             }
         }),
-        json!({"type": "object", "required": ["contact", "allow_social_relay", "disclosure"]}),
+        json!({"type": "object", "required": ["allow_social_relay", "disclosure"]}),
     );
     social.effects = vec![Effect::Trust, Effect::LocalWrite];
     social.human_step = true;

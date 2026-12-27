@@ -88,9 +88,16 @@ pub(crate) fn hash_token_hex(raw_token: &str) -> String {
     hex_encode(hasher.finalize().as_bytes())
 }
 
-/// 将 `RelaySettings` 转换为 `aa4c_net::RelayPolicyLimits`。
+/// 将 `RelaySettings`（含按空间展开后的成员列表）转换为 `aa4c_net::RelayPolicyLimits`。
 pub(crate) fn limits_from_settings(settings: &RelaySettings) -> RelayPolicyLimits {
     let allowed: BTreeSet<PublicKey> = settings.social_allowed_persons.iter().copied().collect();
+    limits_from_settings_with_allowed(settings, allowed)
+}
+
+pub(crate) fn limits_from_settings_with_allowed(
+    settings: &RelaySettings,
+    allowed: BTreeSet<PublicKey>,
+) -> RelayPolicyLimits {
     RelayPolicyLimits {
         enabled: settings.enabled,
         max_circuits_total: settings.max_circuits_total.max(1) as usize,
@@ -359,8 +366,7 @@ impl LiveRuntime {
                 .set_relay_settings(&settings)
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         }
-        self.relay_server
-            .update_limits(limits_from_settings(&settings));
+        self.refresh_relay_limits();
         Ok(json!({
             "contact": updated_contact.remark,
             "person_fingerprint": updated_contact.person.fingerprint().short_hex(),
@@ -369,6 +375,74 @@ impl LiveRuntime {
             "social_max_bandwidth_mbps": settings.social_max_bandwidth_mbps,
             "disclosure": "中转站能看到两端设备身份、来源地址、连接时间与总字节数，看不到文件内容、文件名与控制消息；开启社交中转会占用本机带宽并由本机网络发出密文包。",
         }))
+    }
+
+    /// 按空间开放或关闭社交中转（`trust` 级）。
+    pub(crate) fn set_social_relay_for_space(
+        &self,
+        space_id: &str,
+        allow: bool,
+        social_max_circuits: Option<u32>,
+        social_max_bandwidth_mbps: Option<u32>,
+    ) -> Result<Value, CommandError> {
+        let mut settings = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if store
+                .get_space(space_id)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+                .is_none()
+            {
+                return Err(CommandError::not_found(format!(
+                    "space not found: {space_id}"
+                )));
+            }
+            store
+                .relay_settings()
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+        };
+        if allow {
+            if !settings.social_allowed_spaces.iter().any(|s| s == space_id) {
+                settings.social_allowed_spaces.push(space_id.to_string());
+            }
+        } else {
+            settings.social_allowed_spaces.retain(|s| s != space_id);
+        }
+        if let Some(c) = social_max_circuits {
+            settings.social_max_circuits = c.min(256);
+        }
+        if let Some(bw) = social_max_bandwidth_mbps {
+            if bw == 0 || bw > 100_000 {
+                return Err(CommandError::invalid_params(
+                    "social_max_bandwidth_mbps must be in 1..=100000",
+                ));
+            }
+            settings.social_max_bandwidth_mbps = bw;
+        }
+        {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .set_relay_settings(&settings)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        }
+        self.refresh_relay_limits();
+        Ok(json!({
+            "space_id": space_id,
+            "allow_social_relay": allow,
+            "social_max_circuits": settings.social_max_circuits,
+            "social_max_bandwidth_mbps": settings.social_max_bandwidth_mbps,
+            "disclosure": "中转站能看到两端设备身份、来源地址、连接时间与总字节数，看不到文件内容、文件名与控制消息；开启社交中转会占用本机带宽并由本机网络发出密文包。",
+        }))
+    }
+
+    /// 刷新中转站授权上限（合并按联系人授权与按空间展开后的活跃成员）。
+    pub(crate) fn refresh_relay_limits(&self) {
+        let settings = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store.relay_settings().unwrap_or_default()
+        };
+        let allowed = self.effective_social_allowed_persons(&settings);
+        self.relay_server
+            .update_limits(limits_from_settings_with_allowed(&settings, allowed));
     }
 
     /// 配置一台已知中转站并向其建立持久登记流：优先 UDP QUIC 控制面，UDP 不可达时自动回退至 TLS 1.3 over TCP（ADR 0022）。
@@ -1407,7 +1481,9 @@ pub(crate) async fn handle_inbound_relay_message(
     let caller_device = peer.peer_device();
     let caller_person = match peer.relation() {
         PeerRelation::MyDevice(v) => v.person,
-        PeerRelation::Contact { verified, .. } => verified.person,
+        PeerRelation::Contact { verified, .. } | PeerRelation::SpaceMember { verified, .. } => {
+            verified.person
+        }
         PeerRelation::Stranger { verified, .. } => {
             verified.as_ref().map_or(caller_device, |v| v.person)
         }
@@ -1561,7 +1637,9 @@ pub(crate) async fn handle_inbound_contact_invite(
         PeerRelation::Stranger {
             verified: Some(v), ..
         } => v.person,
-        PeerRelation::Contact { verified, .. } => verified.person,
+        PeerRelation::Contact { verified, .. } | PeerRelation::SpaceMember { verified, .. } => {
+            verified.person
+        }
         _ => {
             let _ = write_frame(
                 &mut send,

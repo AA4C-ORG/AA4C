@@ -397,6 +397,62 @@ pub struct RelayVoucherAck {
     pub relay_data_addr: String,
 }
 
+/// 空间邀请：`space.invite`（所有者向联系人推送签名成员链与共享文件夹定义）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceInvite {
+    pub space_id: String,
+    pub inviter_name: String,
+    #[serde(default)]
+    pub chain: Vec<Value>,
+    #[serde(default)]
+    pub folders: Vec<Value>,
+}
+
+/// 空间邀请应答：`space.invite.ack`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceInviteAck {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 共享空间元数据索引交换：`space.index`（同空间成员/我的设备间同步成员链、文件夹与索引条目）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpaceIndex {
+    pub space_id: String,
+    #[serde(default)]
+    pub chain: Vec<Value>,
+    #[serde(default)]
+    pub folders: Vec<Value>,
+    #[serde(default)]
+    pub entries: Vec<Value>,
+    /// 若为响应方回传则置 true，避免双方无限递归互推。
+    #[serde(default)]
+    pub is_reply: bool,
+}
+
+/// 共享文件夹按需/完整拉取请求：`space.fetch`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceFetch {
+    pub space_id: String,
+    pub folder_id: String,
+    pub rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_blake3: Option<String>,
+}
+
+/// 共享文件夹拉取应答：`space.fetch.ack`（`ok == true` 时紧随其后为 `size` 字节裸文件内容）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceFetchAck {
+    pub ok: bool,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// 线路控制消息枚举。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireMessage {
@@ -429,6 +485,11 @@ pub enum WireMessage {
     RelayCircuitReady(RelayCircuitReady),
     RelayVoucherRegister(RelayVoucherRegister),
     RelayVoucherAck(RelayVoucherAck),
+    SpaceInvite(SpaceInvite),
+    SpaceInviteAck(SpaceInviteAck),
+    SpaceIndex(SpaceIndex),
+    SpaceFetch(SpaceFetch),
+    SpaceFetchAck(SpaceFetchAck),
     /// 向前兼容的未知消息类型；接收方应回复 `WireMessage::unsupported_for(&msg_type)`。
     Unknown {
         msg_type: String,
@@ -468,6 +529,11 @@ impl WireMessage {
             Self::RelayCircuitReady(_) => "relay.circuit.ready",
             Self::RelayVoucherRegister(_) => "relay.voucher.register",
             Self::RelayVoucherAck(_) => "relay.voucher.ack",
+            Self::SpaceInvite(_) => "space.invite",
+            Self::SpaceInviteAck(_) => "space.invite.ack",
+            Self::SpaceIndex(_) => "space.index",
+            Self::SpaceFetch(_) => "space.fetch",
+            Self::SpaceFetchAck(_) => "space.fetch.ack",
             Self::Unknown { msg_type, .. } => msg_type.as_str(),
         }
     }
@@ -527,6 +593,11 @@ impl WireMessage {
             "relay.circuit.ready" => Ok(Self::RelayCircuitReady(de(value)?)),
             "relay.voucher.register" => Ok(Self::RelayVoucherRegister(de(value)?)),
             "relay.voucher.ack" => Ok(Self::RelayVoucherAck(de(value)?)),
+            "space.invite" => Ok(Self::SpaceInvite(de(value)?)),
+            "space.invite.ack" => Ok(Self::SpaceInviteAck(de(value)?)),
+            "space.index" => Ok(Self::SpaceIndex(de(value)?)),
+            "space.fetch" => Ok(Self::SpaceFetch(de(value)?)),
+            "space.fetch.ack" => Ok(Self::SpaceFetchAck(de(value)?)),
             other => Ok(Self::Unknown {
                 msg_type: other.to_string(),
                 raw: value,
@@ -804,6 +875,53 @@ impl WireMessage {
                     "relay.voucher.ack.relay_data_addr",
                 )?;
             }
+            Self::SpaceInvite(inv) => {
+                validate_identifier(&inv.space_id, MAX_ID_LEN, "space.invite.space_id")?;
+                validate_reason_text(
+                    &inv.inviter_name,
+                    MAX_REASON_LEN,
+                    "space.invite.inviter_name",
+                )?;
+                if inv.chain.is_empty() || inv.chain.len() > 256 {
+                    return Err(WireError::InvalidField("space.invite.chain length"));
+                }
+                if inv.folders.len() > 256 {
+                    return Err(WireError::InvalidField("space.invite.folders length"));
+                }
+            }
+            Self::SpaceInviteAck(ack) => {
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "space.invite.ack.reason")?;
+                }
+            }
+            Self::SpaceIndex(idx) => {
+                validate_identifier(&idx.space_id, MAX_ID_LEN, "space.index.space_id")?;
+                if idx.chain.len() > 256 {
+                    return Err(WireError::InvalidField("space.index.chain length"));
+                }
+                if idx.folders.len() > 256 {
+                    return Err(WireError::InvalidField("space.index.folders length"));
+                }
+                if idx.entries.len() > MAX_SEND_ENTRIES {
+                    return Err(WireError::InvalidField("space.index.entries length"));
+                }
+            }
+            Self::SpaceFetch(req) => {
+                validate_identifier(&req.space_id, MAX_ID_LEN, "space.fetch.space_id")?;
+                validate_identifier(&req.folder_id, MAX_ID_LEN, "space.fetch.folder_id")?;
+                validate_relative_path(&req.rel_path)?;
+                if let Some(b3) = &req.expected_blake3 {
+                    validate_hex_digest_32(b3, "space.fetch.expected_blake3")?;
+                }
+            }
+            Self::SpaceFetchAck(ack) => {
+                if let Some(b3) = &ack.blake3 {
+                    validate_hex_digest_32(b3, "space.fetch.ack.blake3")?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "space.fetch.ack.reason")?;
+                }
+            }
             Self::Unknown { msg_type, raw } => {
                 if msg_type.is_empty() || msg_type.len() > MAX_ID_LEN {
                     return Err(WireError::InvalidField("unknown message type length"));
@@ -849,6 +967,11 @@ impl Serialize for WireMessage {
             Self::RelayCircuitReady(v) => to_object(v)?,
             Self::RelayVoucherRegister(v) => to_object(v)?,
             Self::RelayVoucherAck(v) => to_object(v)?,
+            Self::SpaceInvite(v) => to_object(v)?,
+            Self::SpaceInviteAck(v) => to_object(v)?,
+            Self::SpaceIndex(v) => to_object(v)?,
+            Self::SpaceFetch(v) => to_object(v)?,
+            Self::SpaceFetchAck(v) => to_object(v)?,
             Self::Unknown { raw, .. } => {
                 return raw.serialize(serializer);
             }

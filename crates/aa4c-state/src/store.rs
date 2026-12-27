@@ -11,16 +11,16 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aa4c_id::{DeviceCert, PrimaryEpoch, PublicKey, Revocation};
-use redb::{Database, Durability, ReadableTable, TableDefinition};
+use aa4c_id::{DeviceCert, PrimaryEpoch, PublicKey, Revocation, SpaceMemberEpoch};
+use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::error::StateError;
 use crate::secret::DiscoverySecret;
 
-/// 当前状态库 schema 版本。
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// 当前状态库 schema 版本（v2 起包含 `spaces` 与 `folder_index` 表）。
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const TABLE_META: TableDefinition<&str, &str> = TableDefinition::new("meta");
 const TABLE_ME: TableDefinition<&str, &[u8]> = TableDefinition::new("me");
@@ -31,6 +31,8 @@ const TABLE_REVOCATIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("re
 const TABLE_POLICY: TableDefinition<&str, &[u8]> = TableDefinition::new("policy");
 const TABLE_ADDRESSES: TableDefinition<&str, &[u8]> = TableDefinition::new("addresses");
 const TABLE_SERVICES: TableDefinition<&str, &[u8]> = TableDefinition::new("services");
+const TABLE_SPACES: TableDefinition<&str, &[u8]> = TableDefinition::new("spaces");
+const TABLE_FOLDER_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("folder_index");
 
 const META_KEY_SCHEMA_VERSION: &str = "schema_version";
 const ME_KEY_LOCAL_IDENTITY: &str = "local_identity";
@@ -149,6 +151,9 @@ pub struct RelaySettings {
     pub social_max_bandwidth_mbps: u32,
     /// 显式允许使用社交中转的联系人个人公钥列表（默认空）。
     pub social_allowed_persons: Vec<PublicKey>,
+    /// 显式允许使用社交中转的空间 ID 列表（默认空，S14）。
+    #[serde(default)]
+    pub social_allowed_spaces: Vec<String>,
 }
 
 impl Default for RelaySettings {
@@ -161,8 +166,85 @@ impl Default for RelaySettings {
             social_max_circuits: 4,
             social_max_bandwidth_mbps: 20,
             social_allowed_persons: Vec::new(),
+            social_allowed_spaces: Vec::new(),
         }
     }
+}
+
+/// 本机对共享文件夹的副本模式（S14 结项 #12）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderSyncMode {
+    /// 完整副本：自动同步并保留全部文件内容（适合常开 NAS / 桌面电脑）。
+    Full,
+    /// 按需取回：仅同步元数据索引，用户浏览并按需拉取所需文件（适合手机 / 轻薄本）。
+    OnDemand,
+}
+
+impl FolderSyncMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::OnDemand => "on_demand",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "full" => Some(Self::Full),
+            "on_demand" => Some(Self::OnDemand),
+            _ => None,
+        }
+    }
+}
+
+/// 属于某个空间的共享文件夹定义与本机同步配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolderRecord {
+    pub folder_id: String,
+    pub space_id: String,
+    pub name: String,
+    /// 本机同步目录路径（`OnDemand` 或未自定义时可落默认路径）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_path: Option<String>,
+    pub sync_mode: FolderSyncMode,
+    /// 相册自动上传源目录（仅由本机单向增量上传至该共享文件夹）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_upload_dir: Option<String>,
+    pub created_at: u64,
+}
+
+/// 空间持久化记录（强持久化）：保存完整成员签名链与所属共享文件夹列表。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceRecord {
+    pub space_id: String,
+    pub chain: Vec<SpaceMemberEpoch>,
+    #[serde(default)]
+    pub folders: Vec<SharedFolderRecord>,
+    /// 本机所属 Person 是否已主动退出该空间。
+    #[serde(default)]
+    pub left: bool,
+    pub updated_at: u64,
+}
+
+/// 共享文件夹元数据索引条目（`folder_index` 表，支持百万级规模与可重建）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderIndexEntry {
+    pub space_id: String,
+    pub folder_id: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub modified_at: u64,
+    pub blake3_hex: String,
+    pub version: u64,
+    pub author_person_hex: String,
+    pub author_name: String,
+    /// 删除同步墓碑：对端收到后将本机文件移入「AA4C 回收站」保留 30 天。
+    #[serde(default)]
+    pub deleted: bool,
+    /// 持有该版本完整内容的设备公钥 hex 列表（按需拉取时定位常开设备）。
+    #[serde(default)]
+    pub holders: Vec<String>,
 }
 
 /// 本机已知可用的自建或社交中转站记录。
@@ -286,6 +368,11 @@ impl StateStore {
         self.db
             .compact()
             .map_err(|e| StateError::Database(e.to_string()))
+    }
+
+    /// 返回当前 `state.redb` 文件磁盘体积（字节），用于观测存储膨胀与 `compact()` 效果。
+    pub fn db_file_size(&self) -> Result<u64, StateError> {
+        Ok(fs::metadata(&self.db_path)?.len())
     }
 
     /// 保存本机公开身份信息（强持久化）。
@@ -699,6 +786,238 @@ impl StateStore {
         self.save_policy_json(POLICY_KEY_SHARES, &shares)
     }
 
+    /// 保存或更新一个空间记录（强持久化 `Durability::Immediate`，ADR 0006）。
+    pub fn save_space(&self, space: &SpaceRecord) -> Result<(), StateError> {
+        let encoded = encode_versioned(space)?;
+        let wtx = self.begin_immediate_write()?;
+        {
+            let mut table = wtx
+                .open_table(TABLE_SPACES)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            table
+                .insert(space.space_id.as_str(), encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+        }
+        commit_tx(wtx)
+    }
+
+    /// 读取指定空间。
+    pub fn get_space(&self, space_id: &str) -> Result<Option<SpaceRecord>, StateError> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_SPACES)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let Some(val) = table
+            .get(space_id)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        decode_versioned(val.value()).map(Some)
+    }
+
+    /// 列出全部空间记录（按 `space_id` 排序）。
+    pub fn list_spaces(&self) -> Result<Vec<SpaceRecord>, StateError> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_SPACES)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in table
+            .iter()
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            let (_, val) = item.map_err(|e| StateError::Database(e.to_string()))?;
+            out.push(decode_versioned(val.value())?);
+        }
+        Ok(out)
+    }
+
+    /// 删除指定空间及其全部 `folder_index` 条目（强持久化）。
+    pub fn delete_space(&self, space_id: &str) -> Result<bool, StateError> {
+        let prefix = format!("{space_id}\0");
+        let end = format!("{space_id}\x01");
+        let wtx = self.begin_immediate_write()?;
+        let existed = {
+            let mut spaces = wtx
+                .open_table(TABLE_SPACES)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            let removed = spaces
+                .remove(space_id)
+                .map_err(|e| StateError::Database(e.to_string()))?
+                .is_some();
+
+            let mut idx = wtx
+                .open_table(TABLE_FOLDER_INDEX)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            let keys: Vec<String> = {
+                let range = idx
+                    .range(prefix.as_str()..end.as_str())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+                let mut collected = Vec::new();
+                for item in range {
+                    let (k, _) = item.map_err(|e| StateError::Database(e.to_string()))?;
+                    collected.push(k.value().to_string());
+                }
+                collected
+            };
+            for k in keys {
+                idx.remove(k.as_str())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+            }
+            removed
+        };
+        commit_tx(wtx)?;
+        Ok(existed)
+    }
+
+    /// 写入或更新单条共享文件夹索引条目（可重建索引，使用弱持久化以降低磁盘放大）。
+    pub fn upsert_folder_index_entry(&self, entry: &FolderIndexEntry) -> Result<(), StateError> {
+        self.upsert_folder_index_batch(std::slice::from_ref(entry))
+    }
+
+    /// 批量写入或更新共享文件夹索引条目（单事务提交，满足百万级 `folder_index` 吞吐要求）。
+    pub fn upsert_folder_index_batch(
+        &self,
+        entries: &[FolderIndexEntry],
+    ) -> Result<(), StateError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut wtx = self
+            .db
+            .begin_write()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        wtx.set_durability(Durability::Eventual);
+        {
+            let mut table = wtx
+                .open_table(TABLE_FOLDER_INDEX)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            for entry in entries {
+                let key = folder_index_key(&entry.space_id, &entry.folder_id, &entry.rel_path);
+                let encoded = encode_versioned(entry)?;
+                table
+                    .insert(key.as_str(), encoded.as_slice())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+            }
+        }
+        commit_tx(wtx)
+    }
+
+    /// 读取单条共享文件夹索引条目。
+    pub fn get_folder_index_entry(
+        &self,
+        space_id: &str,
+        folder_id: &str,
+        rel_path: &str,
+    ) -> Result<Option<FolderIndexEntry>, StateError> {
+        let key = folder_index_key(space_id, folder_id, rel_path);
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_FOLDER_INDEX)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let Some(val) = table
+            .get(key.as_str())
+            .map_err(|e| StateError::Database(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        decode_versioned(val.value()).map(Some)
+    }
+
+    /// 按空间和文件夹范围扫描条目（可选路径前缀与数量上限，O(log N + K)）。
+    pub fn list_folder_index(
+        &self,
+        space_id: &str,
+        folder_id: &str,
+        rel_prefix: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<FolderIndexEntry>, StateError> {
+        let start = match rel_prefix {
+            Some(p) if !p.is_empty() => format!("{space_id}\0{folder_id}\0{p}"),
+            _ => format!("{space_id}\0{folder_id}\0"),
+        };
+        let end = match rel_prefix {
+            Some(p) if !p.is_empty() => format!("{space_id}\0{folder_id}\0{p}\u{10FFFF}"),
+            _ => format!("{space_id}\0{folder_id}\x01"),
+        };
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_FOLDER_INDEX)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in table
+            .range(start.as_str()..end.as_str())
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            let (_, val) = item.map_err(|e| StateError::Database(e.to_string()))?;
+            out.push(decode_versioned(val.value())?);
+            if let Some(max) = limit
+                && out.len() >= max
+            {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// 批量物理删除指定索引键（用于回收站超期清理与百万级压测验证）。
+    pub fn delete_folder_index_batch(
+        &self,
+        keys: &[(&str, &str, &str)],
+    ) -> Result<usize, StateError> {
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let mut wtx = self
+            .db
+            .begin_write()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        wtx.set_durability(Durability::Eventual);
+        let mut removed = 0usize;
+        {
+            let mut table = wtx
+                .open_table(TABLE_FOLDER_INDEX)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            for (space_id, folder_id, rel_path) in keys {
+                let key = folder_index_key(space_id, folder_id, rel_path);
+                if table
+                    .remove(key.as_str())
+                    .map_err(|e| StateError::Database(e.to_string()))?
+                    .is_some()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        commit_tx(wtx)?;
+        Ok(removed)
+    }
+
+    /// 返回当前 `folder_index` 表总条目数。
+    pub fn count_folder_index(&self) -> Result<u64, StateError> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let table = rtx
+            .open_table(TABLE_FOLDER_INDEX)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        table.len().map_err(|e| StateError::Database(e.to_string()))
+    }
+
     fn load_policy_json<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
@@ -807,9 +1126,19 @@ impl StateStore {
             let _ = init_tx
                 .open_table(TABLE_SERVICES)
                 .map_err(|e| StateError::Database(e.to_string()))?;
+            let _ = init_tx
+                .open_table(TABLE_SPACES)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            let _ = init_tx
+                .open_table(TABLE_FOLDER_INDEX)
+                .map_err(|e| StateError::Database(e.to_string()))?;
         }
         commit_tx(init_tx)
     }
+}
+
+fn folder_index_key(space_id: &str, folder_id: &str, rel_path: &str) -> String {
+    format!("{space_id}\0{folder_id}\0{rel_path}")
 }
 
 /// 只读探测已有数据库文件的 schema 版本，函数返回时关闭句柄释放文件锁。

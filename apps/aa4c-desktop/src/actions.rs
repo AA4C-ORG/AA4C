@@ -48,6 +48,14 @@ pub enum DesktopAction {
     ExportRecoveryCode,
     RemoveContact,
     UpdateContactSettings,
+    ListSpaces,
+    CreateSpace,
+    AcceptSpaceInvite,
+    ListFolders,
+    CreateFolder,
+    BrowseFolder,
+    SyncFolder,
+    FetchFolderFile,
 }
 
 /// 单条动作与引擎命令 ID 的对应规格。
@@ -249,6 +257,46 @@ pub const ALL_DESKTOP_ACTIONS: &[DesktopActionSpec] = &[
         action: DesktopAction::UpdateContactSettings,
         command_id: "contacts.settings.set",
         label_zh: "修改联系人免确认设置",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::ListSpaces,
+        command_id: "spaces.list",
+        label_zh: "刷新共享空间",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::CreateSpace,
+        command_id: "spaces.create",
+        label_zh: "创建共享空间",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::AcceptSpaceInvite,
+        command_id: "spaces.invite.accept",
+        label_zh: "接受空间邀请",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::ListFolders,
+        command_id: "folders.list",
+        label_zh: "刷新共享文件夹",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::CreateFolder,
+        command_id: "folders.create",
+        label_zh: "创建或调整共享文件夹",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::BrowseFolder,
+        command_id: "folders.browse",
+        label_zh: "浏览共享文件夹",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::SyncFolder,
+        command_id: "folders.sync",
+        label_zh: "立即同步空间",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::FetchFolderFile,
+        command_id: "folders.fetch",
+        label_zh: "按需取回文件",
     },
 ];
 

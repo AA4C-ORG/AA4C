@@ -24,6 +24,8 @@ pub struct LocalHandshakeContext {
     pub revocations: BTreeMap<PublicKey, Vec<Revocation>>,
     /// 已添加的联系人：`person -> remark`。
     pub contacts: BTreeMap<PublicKey, String>,
+    /// 同空间成员（即使不是直接联系人）：`person -> 共同空间 ID 列表`。
+    pub space_members: BTreeMap<PublicKey, Vec<String>>,
     /// 本机当前接收模式（决定是否允许陌生人连接）。
     pub receive_mode: ReceiveMode,
     /// 本机是否存在未过期邀请链接、一次性发送链接或开启了中转站链接担保：
@@ -65,6 +67,11 @@ pub enum PeerRelation {
         verified: VerifiedDevice,
         remark: String,
     },
+    /// 同空间成员的有效设备（即使彼此未直接加为联系人）。
+    SpaceMember {
+        verified: VerifiedDevice,
+        space_ids: Vec<String>,
+    },
     /// 附近的人（陌生人），只在「所有人」模式允许接入。
     Stranger {
         device: PublicKey,
@@ -73,6 +80,7 @@ pub enum PeerRelation {
 }
 
 /// 已完成 QUIC 原始公钥认证 + `Hello` 证书链验签 + 关系判定的对端连接。
+#[derive(Clone)]
 pub struct PeerConnection {
     connection: Connection,
     peer_device: PublicKey,
@@ -251,6 +259,22 @@ fn verify_peer_relation(
         return Ok(PeerRelation::Contact {
             verified,
             remark: remark.clone(),
+        });
+    }
+
+    if let Some(space_ids) = local.space_members.get(&cert.person)
+        && !space_ids.is_empty()
+    {
+        let verified = verify_device(&cert.person, &chain, &cert, known_revs).map_err(|e| {
+            if e == aa4c_id::IdError::DeviceRevoked {
+                NetError::PeerRevoked
+            } else {
+                NetError::Identity(e)
+            }
+        })?;
+        return Ok(PeerRelation::SpaceMember {
+            verified,
+            space_ids: space_ids.clone(),
         });
     }
 

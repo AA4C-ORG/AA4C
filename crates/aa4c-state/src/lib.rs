@@ -15,6 +15,7 @@ pub use granted_root::{GrantedRoot, RootEntry};
 pub use secret::{DiscoverySecret, FileSecretStore, SecretBytes, SecretStore};
 pub use store::{
     AddressCacheEntry, CURRENT_SCHEMA_VERSION, ContactRecord, DEFAULT_ADDRESS_TTL_SECS,
-    InviteRecord, KnownRelayRecord, LocalIdentityRecord, MAX_ADDRESS_FAILURES, PublishedService,
-    ReceiveMode, ReceivePolicy, RelaySettings, ShareRecord, StateStore,
+    FolderIndexEntry, FolderSyncMode, InviteRecord, KnownRelayRecord, LocalIdentityRecord,
+    MAX_ADDRESS_FAILURES, PublishedService, ReceiveMode, ReceivePolicy, RelaySettings, ShareRecord,
+    SharedFolderRecord, SpaceRecord, StateStore,
 };

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,6 +44,10 @@ use crate::events::EventBus;
 use crate::relay_runtime::{
     handle_inbound_contact_invite, handle_inbound_relay_message, handle_inbound_share_redeem,
     limits_from_settings,
+};
+use crate::space_runtime::{
+    PendingSpaceInvite, handle_inbound_space_fetch, handle_inbound_space_index,
+    handle_inbound_space_invite,
 };
 
 const SECRET_SLOT_DEVICE_KEY: &str = "device_key";
@@ -225,6 +229,8 @@ pub(crate) struct LiveState {
     service_audits: Vec<ServiceAuditRecord>,
     pub(crate) peer_tiers: BTreeMap<PublicKey, ConnectionTier>,
     webdrop_sessions: BTreeMap<String, WebDropHandle>,
+    pub(crate) pending_space_invites: BTreeMap<String, PendingSpaceInvite>,
+    pub(crate) known_member_devices: BTreeMap<PublicKey, Vec<(PublicKey, SocketAddr)>>,
 }
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
@@ -1670,6 +1676,31 @@ impl LiveRuntime {
         });
     }
 
+    pub(crate) fn data_dir_path(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub(crate) fn save_dir_path(&self) -> &Path {
+        &self.save_dir
+    }
+
+    pub(crate) fn load_root_key_optional(&self) -> Result<Option<IdentityRootKey>, CommandError> {
+        let Some(secret) = self
+            .secrets
+            .get_secret(SECRET_SLOT_IDENTITY_ROOT)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let mut seed: [u8; 32] = secret
+            .expose()
+            .try_into()
+            .map_err(|_| CommandError::internal("corrupt identity root key seed"))?;
+        let key = IdentityRootKey::from_seed(seed);
+        seed.zeroize();
+        Ok(Some(key))
+    }
+
     pub(crate) fn load_device_key(&self) -> Result<DeviceKey, CommandError> {
         let secret = self
             .secrets
@@ -1741,15 +1772,45 @@ impl LiveRuntime {
                         .any(|s| !s.used && !s.revoked && s.expires_at > now)
                 })
                 .unwrap_or(false);
+        let mut space_members: BTreeMap<PublicKey, Vec<String>> = BTreeMap::new();
+        if let Ok(spaces) = store.list_spaces() {
+            for sp in spaces {
+                if sp.left {
+                    continue;
+                }
+                if let Ok(verified) = aa4c_id::verify_space_chain(&sp.chain, &revocations)
+                    && verified.is_member(&identity.person)
+                {
+                    for m in &verified.members {
+                        if m.person != identity.person {
+                            space_members
+                                .entry(m.person)
+                                .or_default()
+                                .push(verified.space_id.clone());
+                            if let Ok(revs) = store.list_revocations_for(&m.person)
+                                && !revs.is_empty()
+                            {
+                                revocations.insert(m.person, revs);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(LocalHandshakeContext {
             person: identity.person,
             epoch_chain: identity.epoch_chain,
             device_cert: identity.device_cert,
             revocations,
             contacts,
+            space_members,
             receive_mode: effective_mode,
             allow_stranger_with_token: has_active_token,
-            features: vec!["resume".to_string(), "relay".to_string()],
+            features: vec![
+                "resume".to_string(),
+                "relay".to_string(),
+                "space-sync".to_string(),
+            ],
         })
     }
 
@@ -1891,6 +1952,16 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
             WireMessage::ShareRedeem(redeem) => {
                 handle_inbound_share_redeem(Arc::clone(&live), &peer, send, recv, redeem).await;
                 break;
+            }
+            WireMessage::SpaceInvite(invite) => {
+                handle_inbound_space_invite(Arc::clone(&live), &peer, send, recv, invite).await;
+                break;
+            }
+            WireMessage::SpaceIndex(idx) => {
+                handle_inbound_space_index(Arc::clone(&live), &peer, send, recv, idx).await;
+            }
+            WireMessage::SpaceFetch(req) => {
+                handle_inbound_space_fetch(Arc::clone(&live), &peer, send, recv, req).await;
             }
             msg @ WireMessage::RelayRegister(_) => {
                 handle_inbound_relay_message(Arc::clone(&live), &peer, send, recv, msg).await;
@@ -2179,6 +2250,7 @@ async fn handle_inbound_send(
     let relation_label = match &relation {
         PeerRelation::MyDevice(_) => "my_device",
         PeerRelation::Contact { .. } => "contact",
+        PeerRelation::SpaceMember { .. } => "space_member",
         PeerRelation::Stranger { .. } => "stranger",
     };
     let contact_auto = match &relation {
