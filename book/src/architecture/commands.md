@@ -64,10 +64,10 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 | `inbox` | `inbox.list` | `inbox.accept`（已有关系）、`inbox.reject`、`inbox.open` | `inbox.accept_stranger` |
 | `transfers` | `transfers.list`、`transfers.show` | — | — |
 | `share` | `share.list` | `share.create`、`share.revoke` | `share.accept` |
-| `webdrop` | — | `webdrop.start`、`webdrop.stop` | — |
+| `webdrop` | `webdrop.list` | `webdrop.stop` | `webdrop.start` |
 | `spaces` | `spaces.list` | `spaces.create` | `spaces.invite.accept`、`spaces.member.add`、`spaces.member.remove`、`spaces.member.role`、`spaces.leave` |
 | `folders` | `folders.list`、`folders.browse` | `folders.create`、`folders.fetch`、`folders.camera_upload.set` | — |
-| `relay` | `relay.status` | `relay.enable`、`relay.disable` | `relay.social.set` |
+| `relay` | `relay.status` | `relay.enable`、`relay.disable`、`relay.use` | `relay.social.set` |
 | `services` | `services.list` | — | `services.publish`、`services.unpublish` |
 | `tunnel` | `tunnel.list` | `tunnel.open`、`tunnel.close` | — |
 | `status` | `status.show`（本机 + 每台设备的可达性与档位）| — | — |

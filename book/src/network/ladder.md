@@ -2,7 +2,7 @@
 
 > 决定见 [ADR 0004](../../../docs/adr/0004-quic-only.md)（直连只用 QUIC）、
 > [ADR 0010](../../../docs/adr/0010-self-hosted-relays-only.md)（只用自建中转站）与
-> [ADR 0022](../../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)（中转站保留极窄 TLS/TCP 回退，S12 实现）。
+> [ADR 0022](../../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)（中转站极窄 TLS/TCP 回退，已于 S12 实现）。
 
 ## 远程连接要解决两件事
 
@@ -36,7 +36,8 @@
 | **PublicV4** | 公网直连 | 被连方有公网 IPv4 |
 | **PortMapped** | 公网直连（路由器转发）| 被连方路由器支持 UPnP 端口映射且已打开 |
 | **Punched** | 打洞 | 双方都在 NAT 后，借中转站交换地址并同时发包；对称 NAT 时通常失败 |
-| **Relayed** | 经中转站（较慢）| 以上都失败；有一台双方都能用的中转站 |
+| **Relayed** | 经中转站（较慢）| 以上都失败；有一台双方都能用的中转站（UDP）|
+| **RelayedTcp** | 经中转站（TCP 回退，较慢）| 封 UDP 网络下连中转站 UDP 也失败；经自建中转站 TLS 1.3 over TCP 承载内层端到端 QUIC（有界 64 帧丢包队列）|
 
 - 每次连接成功后记录档位，[设备页](../surfaces/desktop.md)显示「已连接 · 本地直连」「已连接 · 经中转站（较慢）」。
 - 已连接时，若后台发现更高档位可用（例如回到家进入同一本地 IP 链路），引擎另建直连并在应用层把后续文件/续传切过去。

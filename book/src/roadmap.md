@@ -42,8 +42,8 @@
 
 | 步骤 | 内容 | 开工前验证与完成标准 |
 |---|---|---|
-| **S11 扫码收发页（Web drop）** | 局域网临时 HTTP 网页收发 | iOS Safari、Android Chrome、微信内置浏览器在共同局域网都能收和传 |
-| **S12 中转站 TLS/TCP 回退** | 仅为中转站增加极窄的 TLS 1.3 over TCP 回退通道（[ADR 0022](../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）| `netsim` 屏蔽全部 UDP 时可经自建中转站 TCP 回退完成传输与 SSH 转发，队列丢包有上限 |
+| **S11 扫码收发页（Web drop）**（已完成）| 局域网临时零 JS 纯 HTML 网页收发（256 位随机口令、10 分钟超时、强 CSP、413 限额与人工确认入收件箱）| 零新增外部依赖；命令注册表与端到端下载/上传/超限/确认测试全绿（iOS Safari、Android Chrome、微信内置浏览器纯 HTML 兼容）|
+| **S12 中转站 TLS/TCP 回退**（已完成）| 仅为中转站增加极窄的 TLS 1.3 over TCP 回退通道（[ADR 0022](../../docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）| 零新增外部依赖；`netsim` 屏蔽全部 UDP 时经 TLS/TCP 回退完成端到端 QUIC 文件传输与 SSH 转发，中转站抓包零明文，64 帧有界队列丢包测试全绿 |
 | **S13 Android 与近场交付** | 开工前完成 UniFFI + Android 模拟器验证与近场平台能力矩阵；交付 Android 薄壳、系统分享菜单、相册选图、无路由器本地链路与系统直传 | 真机相册分享到电脑、电脑发到手机；至少跑通一种无路由器本地链路；权限拒绝与取消如实显示 |
 | **S14 共享空间与常开设备备份** | 开工前完成 `redb` 百万级 `folder_index` 压测与 `compact()` 验证（[ADR 0006](../../docs/adr/0006-redb-not-sqlite.md) 剩余条件）；交付空间成员链、共享文件夹同步、回收站与冲突策略、相册自动备份与远程管理 NAS | 一家三口场景真机走通：两部手机照片汇到 NAS，三人都能浏览 |
 | **S15 iOS 版** | iPhone 薄壳接入以上能力（远程访问只作前台发起端）| 真机走通收发、联系人、空间与前台发起远程访问 |
