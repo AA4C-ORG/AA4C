@@ -59,6 +59,7 @@ dependencies = [
  "aa4c-types",
  "aa4c-wire",
  "blake3",
+ "getrandom 0.3.4",
  "tempfile",
  "tokio",
 ]

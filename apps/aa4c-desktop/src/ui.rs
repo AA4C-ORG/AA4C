@@ -841,11 +841,12 @@ impl DesktopApp {
                             {
                                 self.controller.refresh_all();
                             }
-                            let accept_action = if item.relation == "stranger" {
-                                DesktopAction::AcceptStrangerInbox
-                            } else {
-                                DesktopAction::AcceptInbox
-                            };
+                            let accept_action =
+                                if matches!(item.relation.as_str(), "stranger" | "web_drop") {
+                                    DesktopAction::AcceptStrangerInbox
+                                } else {
+                                    DesktopAction::AcceptInbox
+                                };
                             let accept_btn = Button::new(
                                 RichText::new("确认接收").strong().color(Color32::WHITE),
                             )

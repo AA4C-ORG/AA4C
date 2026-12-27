@@ -278,17 +278,45 @@ fn transport_config() -> Result<Arc<quinn::TransportConfig>, NetError> {
     Ok(Arc::new(transport))
 }
 
-fn build_server_config(
+pub(crate) fn build_raw_tls_server_config(
     identity: &QuicIdentity,
     expect: ExpectPeer,
-) -> Result<quinn::ServerConfig, NetError> {
+    alpn: &[u8],
+) -> Result<rustls::ServerConfig, NetError> {
     let provider = Arc::new(default_provider());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| NetError::Crypto(e.to_string()))?
         .with_client_cert_verifier(Arc::new(PeerVerifier::new(expect, &provider)))
         .with_cert_resolver(Arc::new(RawKeyResolver(identity.certified.clone())));
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
+}
+
+pub(crate) fn build_raw_tls_client_config(
+    identity: &QuicIdentity,
+    expected_server: PublicKey,
+    alpn: &[u8],
+) -> Result<rustls::ClientConfig, NetError> {
+    let provider = Arc::new(default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| NetError::Crypto(e.to_string()))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(PeerVerifier::new(
+            ExpectPeer::Exactly(expected_server),
+            &provider,
+        )))
+        .with_client_cert_resolver(Arc::new(RawKeyResolver(identity.certified.clone())));
+    tls.alpn_protocols = vec![alpn.to_vec()];
+    Ok(tls)
+}
+
+fn build_server_config(
+    identity: &QuicIdentity,
+    expect: ExpectPeer,
+) -> Result<quinn::ServerConfig, NetError> {
+    let tls = build_raw_tls_server_config(identity, expect, ALPN)?;
     let quic_crypto = QuicServerConfig::try_from(tls)
         .map_err(|e| NetError::Crypto(format!("quic server crypto: {e}")))?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
@@ -300,17 +328,7 @@ fn build_client_config(
     identity: &QuicIdentity,
     expected_server: PublicKey,
 ) -> Result<quinn::ClientConfig, NetError> {
-    let provider = Arc::new(default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(|e| NetError::Crypto(e.to_string()))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PeerVerifier::new(
-            ExpectPeer::Exactly(expected_server),
-            &provider,
-        )))
-        .with_client_cert_resolver(Arc::new(RawKeyResolver(identity.certified.clone())));
-    tls.alpn_protocols = vec![ALPN.to_vec()];
+    let tls = build_raw_tls_client_config(identity, expected_server, ALPN)?;
     let quic_crypto = QuicClientConfig::try_from(tls)
         .map_err(|e| NetError::Crypto(format!("quic client crypto: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));

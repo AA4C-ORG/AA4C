@@ -18,6 +18,7 @@ aa4c-id.workspace = true
 aa4c-state.workspace = true
 aa4c-net.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

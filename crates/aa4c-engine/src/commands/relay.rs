@@ -121,6 +121,8 @@ struct RelayUseParams {
     device: String,
     control_addr: String,
     #[serde(default)]
+    tcp_fallback_addr: Option<String>,
+    #[serde(default)]
     person: Option<String>,
     #[serde(default)]
     is_social: bool,
@@ -148,6 +150,7 @@ impl Command for RelayUse {
             &parsed.device,
             parsed.person.as_deref(),
             &parsed.control_addr,
+            parsed.tcp_fallback_addr.as_deref(),
             parsed.is_social,
         )
     }
@@ -224,6 +227,7 @@ pub(super) fn register(engine: &mut Engine) {
             "properties": {
                 "device": {"type": "string"},
                 "control_addr": {"type": "string"},
+                "tcp_fallback_addr": {"type": "string"},
                 "person": {"type": "string"},
                 "is_social": {"type": "boolean"}
             }

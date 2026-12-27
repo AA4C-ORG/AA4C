@@ -12,6 +12,7 @@ mod share;
 mod status;
 mod transfers;
 mod tunnel;
+mod webdrop;
 
 use aa4c_types::{CommandDescriptor, Effect, PathAccess, Tier};
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ pub(crate) fn register_all(engine: &mut Engine) {
     status::register(engine);
     transfers::register(engine);
     tunnel::register(engine);
+    webdrop::register(engine);
 }
 
 /// 描述的公共起点：无副作用、无路径、短任务。
