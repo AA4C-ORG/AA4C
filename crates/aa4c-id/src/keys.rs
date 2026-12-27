@@ -194,6 +194,12 @@ impl IdentityRootKey {
         self.public_key().fingerprint()
     }
 
+    /// 导出 32 字节身份根种子，仅用于安全存储持久化或离线恢复码导出。
+    /// 调用方使用完毕后必须立即清零缓冲区。
+    pub fn to_seed_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
     pub(crate) fn sign_detached(&self, message: &[u8]) -> IssuerSignature {
         let sig = self.0.sign(message);
         IssuerSignature {
@@ -229,6 +235,17 @@ impl DeviceKey {
 
     pub fn fingerprint(&self) -> Fingerprint {
         self.public_key().fingerprint()
+    }
+
+    /// 导出 32 字节私钥种子，仅用于安全存储持久化或 L2 构造 QUIC TLS 原始公钥凭证。
+    /// 调用方使用完毕后必须立即清零缓冲区。
+    pub fn to_seed_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
+    /// 用设备私钥对带域分隔的协议消息做 Ed25519 签名（例如临时「所有人」模式公开信标卡片）。
+    pub fn sign_message(&self, message: &[u8]) -> SignatureBytes {
+        SignatureBytes(self.0.sign(message).to_bytes())
     }
 
     pub(crate) fn sign_detached(&self, message: &[u8]) -> IssuerSignature {

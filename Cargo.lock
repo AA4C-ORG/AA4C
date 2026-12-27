@@ -71,6 +71,16 @@ dependencies = [
  "aa4c-state",
  "aa4c-types",
  "aa4c-wire",
+ "blake3",
+ "chacha20poly1305",
+ "getrandom 0.3.4",
+ "quinn",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -136,15 +146,6 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-
-[[package]]
-name = "beacon-exp"
-version = "0.0.0"
-dependencies = [
- "blake3",
- "chacha20poly1305",
- "getrandom 0.3.4",
-]
 
 [[package]]
 name = "bitflags"
@@ -757,16 +758,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
 dependencies = [
  "rand_core",
-]
-
-[[package]]
-name = "raw-quic"
-version = "0.0.0"
-dependencies = [
- "quinn",
- "ring",
- "rustls",
- "tokio",
 ]
 
 [[package]]
