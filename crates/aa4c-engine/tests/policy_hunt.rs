@@ -256,10 +256,20 @@ fn renamed_root_directory_still_reads_original_handle_not_impostor() {
     let f = fixture();
     let ctx = mcp(&f);
     let moved = f._dir.path().join("docs_moved");
-    fs::rename(&f.root, &moved).unwrap();
-    // 原路径放一个超大冒名文件（超出 1000 字节预算），验证句柄读的仍是原 100 字节文件。
-    fs::create_dir_all(&f.root).unwrap();
-    fs::write(f.root.join("report.txt"), vec![0u8; 5000]).unwrap();
+    // Unix 上允许改名，预打开句柄仍指向原 100B 文件而非 5000B 冒名文件；
+    // Windows 上内核锁定目录句柄直接阻止改名替换，同样确保句柄安全。
+    match fs::rename(&f.root, &moved) {
+        Ok(()) => {
+            fs::create_dir_all(&f.root).unwrap();
+            fs::write(f.root.join("report.txt"), vec![0u8; 5000]).unwrap();
+        }
+        Err(err) => {
+            #[cfg(not(windows))]
+            panic!("renaming a held directory failed on non-Windows: {err}");
+            #[cfg(windows)]
+            let _ = err;
+        }
+    }
 
     assert_eq!(
         code(send_raw(

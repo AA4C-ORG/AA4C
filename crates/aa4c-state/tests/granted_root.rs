@@ -179,20 +179,38 @@ fn renamed_granted_root_stays_bound_to_its_preopened_directory_handle() {
 
     let root = GrantedRoot::open_ambient(&original).unwrap();
 
-    // 启动后宿主机把授权目录重命名，并在旧路径放置无关目录：
-    // 预打开句柄仍应继续指向原目录，而不是误读新冒名目录！
-    fs::rename(&original, &renamed).unwrap();
-    fs::create_dir_all(&original).unwrap();
-    fs::write(original.join("note.txt"), b"impostor").unwrap();
+    // 启动后宿主机尝试把授权目录重命名并在旧路径放置冒名目录：
+    // - Unix 允许改名，预打开句柄仍应继续指向原目录而非冒名目录；
+    // - Windows 内核直接拒绝改名正被句柄持有的目录（ERROR_SHARING_VIOLATION），防替换同样成立。
+    match fs::rename(&original, &renamed) {
+        Ok(()) => {
+            fs::create_dir_all(&original).unwrap();
+            fs::write(original.join("note.txt"), b"impostor").unwrap();
 
-    let mut content = String::new();
-    root.open_read("note.txt")
-        .unwrap()
-        .read_to_string(&mut content)
-        .unwrap();
-    assert_eq!(content, "bound-by-handle");
+            let mut content = String::new();
+            root.open_read("note.txt")
+                .unwrap()
+                .read_to_string(&mut content)
+                .unwrap();
+            assert_eq!(content, "bound-by-handle");
 
-    root.atomic_write("added.txt", b"ok").unwrap();
-    assert_eq!(fs::read(renamed.join("added.txt")).unwrap(), b"ok");
-    assert!(!original.join("added.txt").exists());
+            root.atomic_write("added.txt", b"ok").unwrap();
+            assert_eq!(fs::read(renamed.join("added.txt")).unwrap(), b"ok");
+            assert!(!original.join("added.txt").exists());
+        }
+        Err(err) => {
+            #[cfg(not(windows))]
+            panic!("renaming a held directory failed on non-Windows: {err}");
+            #[cfg(windows)]
+            {
+                let _ = err;
+                let mut content = String::new();
+                root.open_read("note.txt")
+                    .unwrap()
+                    .read_to_string(&mut content)
+                    .unwrap();
+                assert_eq!(content, "bound-by-handle");
+            }
+        }
+    }
 }
