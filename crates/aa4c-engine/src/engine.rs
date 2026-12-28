@@ -282,13 +282,27 @@ impl Engine {
         Ok(())
     }
 
-    /// 登记我的一台已知设备的地址与摘要（供 `devices.list` 与跨设备 `devices.run` 使用）。
+    /// 登记我的一台已知设备的地址与摘要（供 `devices.list`、跨设备 `devices.run` 与上线自动重投使用）。
     pub fn register_my_device(&self, device: MyDeviceSummary) -> Result<(), CommandError> {
         let Some(live) = self.session.live() else {
             return Err(CommandError::unsupported("engine runtime is not started"));
         };
-        live.register_my_device(device);
+        live.register_my_device_live(device);
         Ok(())
+    }
+
+    /// 移动端切入后台时调用：主动关闭前台本地转发隧道并发出 `lifecycle.background` 事件。
+    pub fn enter_background(&self) -> usize {
+        self.session
+            .live()
+            .map_or(0, |live| live.enter_background())
+    }
+
+    /// 移动端回到前台时调用：发出 `lifecycle.foreground` 事件并自动尝试重投本机发送队列。
+    pub fn enter_foreground(&self) -> usize {
+        self.session
+            .live()
+            .map_or(0, |live| live.enter_foreground())
     }
 
     /// 写入一条已建立信任的联系人记录及其发现密钥。

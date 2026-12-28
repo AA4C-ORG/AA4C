@@ -23,6 +23,11 @@ impl Command for StatusShow {
         let identity = live.local_identity();
         let policy = live.receive_policy()?;
         let (pending, history) = live.inbox_snapshot();
+        let queued_waiting = live
+            .list_send_queue()
+            .into_iter()
+            .filter(|q| q.status == "waiting_peer" || q.status == "delivering")
+            .count();
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "running": true,
@@ -31,9 +36,12 @@ impl Command for StatusShow {
             "device_name": identity.device_cert.name,
             "local_addr": live.local_addr().to_string(),
             "receive_mode": policy.mode,
+            "remote_target_enabled": live.remote_target_enabled(),
+            "in_background": live.in_background(),
             "nearby_count": live.list_nearby().len(),
             "pending_inbox_count": pending.len(),
             "received_count": history.len(),
+            "queued_send_count": queued_waiting,
         }))
     }
 }

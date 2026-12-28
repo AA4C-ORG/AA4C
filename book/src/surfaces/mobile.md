@@ -30,15 +30,27 @@ Android（先）与 iOS。照片在手机上，手机是核心场景的一端。
 这些能力由 Kotlin / Swift 薄壳接系统 API，但路线选择、文件授权、大小预算和状态机仍在 Rust。蓝牙、Wi-Fi Direct 等
 不能按平台名称硬编码为「必定可用」，必须向引擎报告运行时能力与不支持原因。
 
-⚠ **iOS 后台限制**：App 不在前台时，iOS 不允许长期保持监听，「手机在口袋里也能收到电脑发来的文件」在 iOS 上做不到完全可靠。
-方案与取舍列在[待细化的问题](../open-questions.md)。
+## iOS 后台接收与生命周期定案（结项 #15）
+
+iOS 不允许普通应用在后台长期驻留监听端口；AA4C 恪守「无账号、无官方服务器」原则，**不引入 APNs 推送服务器**。正式策略分为三层配合：
+
+1. **发送方排队 + 上线自动重投（Rust 引擎内核）**：
+   - 桌面版、Android、CLI 等发送方可通过 `send.queue`（及 `send.queue.list` / `send.queue.flush` / `send.queue.cancel`）将面向「我的设备」或「联系人」的待发文件/文字排入本地队列；陌生人不允许静默排队。
+   - 当 iPhone 从口袋拿出并打开 AA4C（发出本地信标或恢复经中转站可达）时，发送方引擎在检测到对端在线后自动触发重投（或由用户点一次立即重试），文件完整落地并校验 BLAKE3。
+2. **iOS 前台完整接收 + 退后台短时收尾**：
+   - App 在前台时完整运行 QUIC 监听、近场发现、扫码收发页、空间同步与远程访问发起端。
+   - App 切入后台时，iOS 薄壳通过 `UIApplication.beginBackgroundTask` 尽量收尾已在途的传输，同时通知引擎 `enter_background()` 释放前台临时本地转发端口；界面与状态提示始终如实告知「**打开 AA4C 即可接收新文件**」，绝不伪造后台常驻。
+   - 相册自动上传通过 `BGProcessingTask` + 「回到前台时立即补传」双轨执行。
+3. **iOS 远程访问边界**：
+   - iOS 引擎启动时显式关闭远程服务发布（`remote_target_enabled = false`），`services.publish` 明确返回 `unsupported`，只在前台作为发起端打开 `127.0.0.1:<port>` 转发供 SSH / SubnetDesk 客户端使用。
 
 ## 第一代可以复用的经验
 
 第一代 Android 已踩过：`MulticastLock` 获取与释放、`compileSdk` 与 build-tools 版本、代理环境下 SDK 下载截断等，
 见[从第一代学到的](../lessons.md)。
 
-## 交付顺序
+## 交付状态
 
-Android 在 M2（紧随桌面版附近互传之后），iOS 在 M7。M0 先做一个实验：Rust 引擎经 UniFFI 在 Android 模拟器上跑起来，
-Kotlin 薄壳调用一个命令并收到事件。
+- **统一 FFI（`ffi/aa4c-mobile`）**：基于 `uniffi 0.29` 暴露极窄的 `MobileEngine` / `MobileEventListener` / `MobilePlatformBridge`，Android 与 iOS 共用同一份 Rust 引擎契约。
+- **Android 薄壳（`apps/aa4c-android`，S13）**：Kotlin + Jetpack Compose 四页主界面、`Aa4cEngineService`（持有 `MulticastLock` 与通知栏确认）、`AndroidProximityBridge`、`CameraUploadWorker`，已实测 NDK 27 ARM64 `.so` 与自动生成 Kotlin 绑定。
+- **iOS 薄壳（`apps/aa4c-ios`，S15）**：Swift + SwiftUI 四页主界面、`ShareExtension` 共享扩展、`IosProximityBridge`（`Network.framework` 实时探测 + `UIActivityViewController` / AirDrop 交付）、`CameraUploadScheduler`（`BGProcessingTask` + 前台补传）与前台远程访问发起端，已实测自动生成 Swift 绑定与本机 Swift 编译联调。

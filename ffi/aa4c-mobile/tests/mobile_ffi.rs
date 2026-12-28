@@ -160,3 +160,127 @@ fn mobile_ffi_runs_commands_streams_events_and_bridges_android_proximity() {
 
     engine.shutdown();
 }
+
+struct MockIosBridge {
+    handed_off: Arc<Mutex<Vec<String>>>,
+}
+
+impl MobilePlatformBridge for MockIosBridge {
+    fn prepare_local_ip_link(&self, _kind: MobileLocalLinkKind) -> MobilePreparedLocalLink {
+        MobilePreparedLocalLink {
+            ok: false,
+            bind_addr: None,
+            network_name: None,
+            passphrase: None,
+            instructions_zh: String::new(),
+            error_reason: Some(
+                "iOS 不公开通用 Wi-Fi 建热点接口，请使用同一 Wi-Fi 或系统 AirDrop".to_string(),
+            ),
+        }
+    }
+
+    fn handoff_files(&self, paths: Vec<String>) -> MobileHandoffOutcome {
+        self.handed_off.lock().unwrap().extend(paths);
+        MobileHandoffOutcome::Submitted {
+            detail: "UIActivityViewController (AirDrop) presented".to_string(),
+        }
+    }
+
+    fn cancel_proximity(&self) {}
+}
+
+#[test]
+fn mobile_ffi_ios_shell_disables_remote_target_and_handles_lifecycle_and_airdrop() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let save_dir = tempfile::tempdir().unwrap();
+    let photo_dir = tempfile::tempdir().unwrap();
+    let photo = photo_dir.path().join("IMG_IOS.heic");
+    fs::write(&photo, b"ios-photo-bytes").unwrap();
+
+    let handed_off = Arc::new(Mutex::new(Vec::new()));
+    let bridge = Box::new(MockIosBridge {
+        handed_off: Arc::clone(&handed_off),
+    });
+
+    let engine = MobileEngine::start_ios(
+        data_dir.path().to_string_lossy().into_owned(),
+        "iPhone 16 Pro".to_string(),
+        Some(save_dir.path().to_string_lossy().into_owned()),
+        Some(bridge),
+    )
+    .unwrap();
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    engine.subscribe_events(Box::new(RecordingListener {
+        events: Arc::clone(&events),
+    }));
+
+    engine.report_proximity_capabilities(MobileProximityCapabilities {
+        lan_available: true,
+        wifi_direct_available: false,
+        wifi_direct_reason: Some("iOS 仅支持同一局域网或系统 AirDrop".to_string()),
+        local_hotspot_available: false,
+        local_hotspot_reason: Some("iOS 不公开创建临时热点 API".to_string()),
+        system_handoff_available: true,
+        system_handoff_label: Some("用系统直接发送（AirDrop / 系统分享）".to_string()),
+        system_handoff_reason: None,
+    });
+
+    // 1. status.show 如实报告 remote_target_enabled == false。
+    let status: Value = serde_json::from_str(
+        &engine
+            .run_command("status.show".into(), "{}".into(), true)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["remote_target_enabled"], json!(false));
+
+    // 2. iOS 尝试 services.publish 返回 unsupported 错误码。
+    let err = engine
+        .run_command(
+            "services.publish".into(),
+            json!({"name": "ssh", "target_addr": "127.0.0.1:22"}).to_string(),
+            true,
+        )
+        .unwrap_err();
+    match err {
+        aa4c_mobile::MobileError::CommandFailed { code, .. } => assert_eq!(code, "unsupported"),
+        other => panic!("expected unsupported CommandFailed, got {other:?}"),
+    }
+
+    // 3. 通过 iOS 系统分享面板（AirDrop）交付文件，只报告 submitted + delivered_verified=false。
+    let handoff: Value = serde_json::from_str(
+        &engine
+            .run_command(
+                "proximity.handoff".into(),
+                json!({"paths": [photo.to_string_lossy()]}).to_string(),
+                true,
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(handoff["status"], json!("submitted"));
+    assert_eq!(handoff["delivered_verified"], json!(false));
+    assert_eq!(handed_off.lock().unwrap().len(), 1);
+
+    // 4. 模拟退后台与回前台生命周期。
+    assert_eq!(engine.enter_background(), 0);
+    assert_eq!(engine.enter_foreground(), 0);
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        let evs = events.lock().unwrap();
+        if evs.iter().any(|e| e.kind == "lifecycle.background")
+            && evs.iter().any(|e| e.kind == "lifecycle.foreground")
+        {
+            break;
+        }
+        drop(evs);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let evs = events.lock().unwrap();
+    assert!(evs.iter().any(|e| e.kind == "lifecycle.background"));
+    assert!(evs.iter().any(|e| e.kind == "lifecycle.foreground"));
+    drop(evs);
+
+    engine.shutdown();
+}

@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -64,6 +64,8 @@ pub struct EngineOptions {
     pub device_name: Option<String>,
     pub bind_addr: SocketAddr,
     pub save_dir: Option<PathBuf>,
+    /// 是否允许本设备作为远程访问目标发布本机服务（iOS 仅作前台发起端，须置为 `false`）。
+    pub remote_target_enabled: bool,
 }
 
 impl EngineOptions {
@@ -73,6 +75,7 @@ impl EngineOptions {
             device_name: None,
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             save_dir: None,
+            remote_target_enabled: true,
         }
     }
 
@@ -88,6 +91,11 @@ impl EngineOptions {
 
     pub fn with_save_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.save_dir = Some(dir.into());
+        self
+    }
+
+    pub fn with_remote_target_enabled(mut self, enabled: bool) -> Self {
+        self.remote_target_enabled = enabled;
         self
     }
 }
@@ -219,12 +227,48 @@ impl fmt::Debug for ActiveOutboundTunnel {
     }
 }
 
+/// 等待接收方上线（如 iPhone 打开 AA4C）的发送排队条目摘要（S15 / 结项 #15）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedSendSummary {
+    pub id: String,
+    pub to: String,
+    pub peer_device: String,
+    pub relation: String,
+    pub status: String,
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<u64>,
+}
+
+struct QueuedSendEntry {
+    summary: QueuedSendSummary,
+    peer_key: PublicKey,
+    plan: SendPlan,
+}
+
+impl fmt::Debug for QueuedSendEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueuedSendEntry")
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct LiveState {
     pub(crate) nearby: BTreeMap<String, NearbyPeer>,
     pub(crate) my_devices: BTreeMap<String, MyDeviceSummary>,
     pub(crate) transfers: BTreeMap<String, TransferRecord>,
     pub(crate) cancel_handles: BTreeMap<String, CancelHandle>,
+    send_queue: BTreeMap<String, QueuedSendEntry>,
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
     pub(crate) inbox_history: Vec<InboxItem>,
     pub(crate) gate: InboxGate,
@@ -262,6 +306,8 @@ pub(crate) struct LiveRuntime {
     proximity_adapter: Mutex<Arc<dyn ProximityPlatformAdapter>>,
     dispatcher: OnceLock<Weak<CommandDispatcher>>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
+    remote_target_enabled: bool,
+    in_background: AtomicBool,
     seq: AtomicU64,
 }
 
@@ -394,6 +440,8 @@ impl LiveRuntime {
             proximity_adapter: Mutex::new(Arc::new(DefaultHeadlessProximityAdapter)),
             dispatcher: OnceLock::new(),
             shutdown_tx,
+            remote_target_enabled: options.remote_target_enabled,
+            in_background: AtomicBool::new(false),
             seq: AtomicU64::new(1),
         });
 
@@ -663,7 +711,73 @@ impl LiveRuntime {
         Ok((services, audits))
     }
 
+    pub(crate) fn remote_target_enabled(&self) -> bool {
+        self.remote_target_enabled
+    }
+
+    pub(crate) fn in_background(&self) -> bool {
+        self.in_background.load(Ordering::Relaxed)
+    }
+
+    /// 移动端（尤其 iOS）切入后台时调用：主动关闭前台临时本地端口转发并发出诚实生命周期事件。
+    pub(crate) fn enter_background(&self) -> usize {
+        self.in_background.store(true, Ordering::Relaxed);
+        let closed_ids: Vec<String> = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let drained: Vec<(String, ActiveOutboundTunnel)> =
+                std::mem::take(&mut state.outbound_tunnels)
+                    .into_iter()
+                    .collect();
+            let mut ids = Vec::with_capacity(drained.len());
+            for (id, active) in drained {
+                let _ = active.cancel_tx.send(true);
+                ids.push(id);
+            }
+            ids
+        };
+        let closed_count = closed_ids.len();
+        for tunnel_id in closed_ids {
+            self.events.publish(
+                "tunnel.changed",
+                json!({
+                    "action": "closed",
+                    "tunnel": tunnel_id,
+                    "reason": "app_backgrounded",
+                }),
+            );
+        }
+        self.events.publish(
+            "lifecycle.background",
+            json!({
+                "in_background": true,
+                "closed_tunnels": closed_count,
+                "notice_zh": "已切到后台：临时本地转发已停止；打开 AA4C 即可接收新文件。",
+            }),
+        );
+        closed_count
+    }
+
+    /// 移动端回到前台时调用：恢复前台标记、发出事件并尝试重投本机积压的发送排队项。
+    pub(crate) fn enter_foreground(self: &Arc<Self>) -> usize {
+        self.in_background.store(false, Ordering::Relaxed);
+        self.events.publish(
+            "lifecycle.foreground",
+            json!({
+                "in_background": false,
+                "notice_zh": "AA4C 已回到前台，可以正常收发文件与打开远程转发。",
+            }),
+        );
+        let (started, _) = self.flush_send_queue(None, None);
+        started.len()
+    }
+
     pub(crate) fn publish_service(&self, service: &PublishedService) -> Result<(), CommandError> {
+        if !self.remote_target_enabled {
+            return Err(CommandError::unsupported(
+                "publishing remote services is disabled on this platform (iOS foreground-only initiator)",
+            )
+            .with_hint("open tunnel.open from iOS foreground to connect to your desktop or NAS"));
+        }
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         store
             .publish_service(service)
@@ -875,6 +989,16 @@ impl LiveRuntime {
         guard.my_devices.insert(dev.device_hex.clone(), dev);
     }
 
+    pub(crate) fn register_my_device_live(self: &Arc<Self>, dev: MyDeviceSummary) {
+        let peer_hex = dev.device_hex.clone();
+        let addr = dev.addr;
+        let revoked = dev.revoked;
+        self.register_my_device(dev);
+        if !revoked && let Some(peer_addr) = addr {
+            self.trigger_queued_sends_for_peer(&peer_hex, peer_addr);
+        }
+    }
+
     pub(crate) fn add_contact(
         &self,
         contact: &ContactRecord,
@@ -949,7 +1073,9 @@ impl LiveRuntime {
             .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
     }
 
-    pub(crate) fn register_nearby(&self, peer: NearbyPeer) {
+    pub(crate) fn register_nearby(self: &Arc<Self>, peer: NearbyPeer) {
+        let peer_hex = peer.device_hex.clone();
+        let peer_addr = peer.addr;
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         guard.nearby.insert(peer.device_hex.clone(), peer.clone());
         drop(guard);
@@ -962,6 +1088,468 @@ impl LiveRuntime {
                 "addr": peer.addr.to_string(),
             }),
         );
+        self.trigger_queued_sends_for_peer(&peer_hex, peer_addr);
+    }
+
+    /// 解析 `send.queue` 的目标：仅允许「我的设备」与「已知联系人」，严禁对陌生人静默排队。
+    pub(crate) fn resolve_queue_target(
+        &self,
+        to: &str,
+    ) -> Result<(PublicKey, Option<SocketAddr>, String), CommandError> {
+        let (needle, explicit_addr) = if let Some((hex, addr_str)) = to.split_once('@') {
+            let addr: SocketAddr = addr_str
+                .parse()
+                .map_err(|_| CommandError::invalid_params("invalid target socket address"))?;
+            (hex, Some(addr))
+        } else {
+            (to, None)
+        };
+
+        // 1. 先匹配「我的设备」（即便此刻 addr 为 None 也允许入队等待对方打开 AA4C）。
+        if let Ok((key, known_addr)) = self.resolve_my_device(needle) {
+            let nearby_addr = {
+                let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.nearby.get(&key.to_hex()).map(|p| p.addr)
+            };
+            return Ok((
+                key,
+                explicit_addr.or(nearby_addr).or(known_addr),
+                "my_device".to_string(),
+            ));
+        }
+
+        // 2. 匹配附近表里已知关系的「我的设备」或「联系人」。
+        let stripped = needle.strip_prefix("my:").unwrap_or(needle);
+        {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(peer) = guard.nearby.values().find(|p| {
+                (p.device_hex == stripped
+                    || p.device_fingerprint == stripped
+                    || p.display_name == stripped)
+                    && matches!(p.relation.as_str(), "my_device" | "contact")
+            }) {
+                let key = PublicKey::from_hex(&peer.device_hex)
+                    .map_err(|_| CommandError::internal("corrupt nearby device key"))?;
+                return Ok((
+                    key,
+                    explicit_addr.or(Some(peer.addr)),
+                    peer.relation.clone(),
+                ));
+            }
+        }
+
+        // 3. 匹配联系人表（通过联系人公钥/指纹/备注，或通过已知成员设备反查）。
+        let contacts = self.list_contacts()?;
+        let matched_contact = contacts.iter().find(|c| {
+            c.person.to_hex() == stripped
+                || c.person.fingerprint().short_hex() == stripped
+                || c.remark == stripped
+        });
+        if let Some(contact) = matched_contact {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(devices) = guard.known_member_devices.get(&contact.person)
+                && let Some((dev_key, addr)) = devices.first()
+            {
+                return Ok((
+                    *dev_key,
+                    explicit_addr.or(Some(*addr)),
+                    "contact".to_string(),
+                ));
+            }
+            return Err(CommandError::not_found(format!(
+                "contact `{to}` has no known device address yet"
+            ))
+            .with_hint("pass the contact's device public key once discovered"));
+        }
+
+        // 4. 若直接传 64 位设备公钥，确认其属于「我的设备」或已知联系人设备，绝不放行陌生人。
+        if let Ok(key) = PublicKey::from_hex(stripped) {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(dev) = guard.my_devices.get(&key.to_hex())
+                && !dev.is_self
+                && !dev.revoked
+            {
+                let nearby_addr = guard.nearby.get(&key.to_hex()).map(|p| p.addr);
+                return Ok((
+                    key,
+                    explicit_addr.or(nearby_addr).or(dev.addr),
+                    "my_device".to_string(),
+                ));
+            }
+            for (person, devices) in &guard.known_member_devices {
+                if contacts.iter().any(|c| c.person == *person)
+                    && let Some((_, addr)) = devices.iter().find(|(dk, _)| *dk == key)
+                {
+                    return Ok((key, explicit_addr.or(Some(*addr)), "contact".to_string()));
+                }
+            }
+        }
+
+        Err(CommandError::permission_denied(
+            "send.queue is only allowed for my devices or contacts",
+        )
+        .with_hint(
+            "add the device or contact first, or use proximity.send for one-time nearby transfers",
+        ))
+    }
+
+    pub(crate) fn enqueue_send(
+        self: &Arc<Self>,
+        to: String,
+        peer_key: PublicKey,
+        relation: String,
+        addr_hint: Option<SocketAddr>,
+        plan: SendPlan,
+    ) -> Result<QueuedSendSummary, CommandError> {
+        let queue_id = format!("q-{}", self.next_seq());
+        let files: Vec<String> = plan
+            .entries
+            .iter()
+            .filter(|e| e.entry.kind == aa4c_wire::EntryKind::File)
+            .map(|e| e.entry.path.clone())
+            .collect();
+        let summary = QueuedSendSummary {
+            id: queue_id.clone(),
+            to,
+            peer_device: peer_key.fingerprint().short_hex(),
+            relation,
+            status: "waiting_peer".to_string(),
+            files,
+            text: plan.text.clone(),
+            attempts: 0,
+            transfer_id: None,
+            last_error: None,
+            created_at: now_secs(),
+            last_attempt_at: None,
+        };
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.send_queue.insert(
+                queue_id.clone(),
+                QueuedSendEntry {
+                    summary: summary.clone(),
+                    peer_key,
+                    plan,
+                },
+            );
+        }
+        self.events.publish(
+            "send.queued",
+            json!({
+                "queue_id": summary.id,
+                "to": summary.to,
+                "peer_device": summary.peer_device,
+                "relation": summary.relation,
+                "status": summary.status,
+                "notice_zh": "目标设备暂不在线或未打开 AA4C，已加入待发送队列，将在对方上线后自动重投。",
+            }),
+        );
+
+        let has_relay = !self
+            .relay_bridges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty();
+        if addr_hint.is_some() || has_relay {
+            self.try_deliver_queued_item(queue_id.clone(), addr_hint);
+        }
+
+        let current = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .send_queue
+                .get(&queue_id)
+                .map(|e| e.summary.clone())
+                .unwrap_or(summary)
+        };
+        Ok(current)
+    }
+
+    pub(crate) fn list_send_queue(&self) -> Vec<QueuedSendSummary> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .send_queue
+            .values()
+            .map(|e| e.summary.clone())
+            .collect()
+    }
+
+    pub(crate) fn cancel_send_queue(
+        &self,
+        queue_id: &str,
+    ) -> Result<QueuedSendSummary, CommandError> {
+        let (summary, active_transfer) = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(entry) = guard.send_queue.get_mut(queue_id) else {
+                return Err(CommandError::not_found(format!(
+                    "queued send `{queue_id}` not found"
+                )));
+            };
+            if entry.summary.status == "delivered" {
+                return Err(CommandError::new(
+                    ErrorCode::Rejected,
+                    "queued send has already been delivered",
+                ));
+            }
+            entry.summary.status = "cancelled".to_string();
+            (entry.summary.clone(), entry.summary.transfer_id.clone())
+        };
+        if let Some(tx_id) = active_transfer {
+            let _ = self.cancel_transfer(&tx_id);
+        }
+        self.events.publish(
+            "send.queue_cancelled",
+            json!({
+                "queue_id": summary.id,
+                "to": summary.to,
+            }),
+        );
+        Ok(summary)
+    }
+
+    pub(crate) fn flush_send_queue(
+        self: &Arc<Self>,
+        queue_id_filter: Option<&str>,
+        to_filter: Option<&str>,
+    ) -> (Vec<String>, Vec<String>) {
+        let targets: Vec<(String, Option<SocketAddr>, bool)> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let has_relay = !self
+                .relay_bridges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty();
+            guard
+                .send_queue
+                .values()
+                .filter(|entry| entry.summary.status == "waiting_peer")
+                .filter(|entry| {
+                    queue_id_filter.is_none_or(|qid| entry.summary.id == qid)
+                        && to_filter.is_none_or(|needle| {
+                            let clean = needle.strip_prefix("my:").unwrap_or(needle);
+                            entry.summary.to == needle
+                                || entry.summary.to.strip_prefix("my:") == Some(clean)
+                                || entry.summary.peer_device == clean
+                                || entry.peer_key.to_hex() == clean
+                        })
+                })
+                .map(|entry| {
+                    let hex = entry.peer_key.to_hex();
+                    let addr = guard
+                        .nearby
+                        .get(&hex)
+                        .map(|p| p.addr)
+                        .or_else(|| guard.my_devices.get(&hex).and_then(|d| d.addr));
+                    (entry.summary.id.clone(), addr, addr.is_some() || has_relay)
+                })
+                .collect()
+        };
+
+        let mut started = Vec::new();
+        let mut still_waiting = Vec::new();
+        for (qid, addr, can_try) in targets {
+            if can_try {
+                self.try_deliver_queued_item(qid.clone(), addr);
+                started.push(qid);
+            } else {
+                still_waiting.push(qid);
+            }
+        }
+        (started, still_waiting)
+    }
+
+    fn trigger_queued_sends_for_peer(self: &Arc<Self>, peer_hex: &str, peer_addr: SocketAddr) {
+        let matching_ids: Vec<String> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .send_queue
+                .values()
+                .filter(|e| e.summary.status == "waiting_peer" && e.peer_key.to_hex() == peer_hex)
+                .map(|e| e.summary.id.clone())
+                .collect()
+        };
+        for qid in matching_ids {
+            self.try_deliver_queued_item(qid, Some(peer_addr));
+        }
+    }
+
+    fn try_deliver_queued_item(
+        self: &Arc<Self>,
+        queue_id: String,
+        addr_override: Option<SocketAddr>,
+    ) {
+        let prepared = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let (peer_key, mut plan, addr) = {
+                let Some(entry) = guard.send_queue.get(&queue_id) else {
+                    return;
+                };
+                if entry.summary.status != "waiting_peer" {
+                    return;
+                }
+                let hex = entry.peer_key.to_hex();
+                let resolved_addr = addr_override
+                    .or_else(|| guard.nearby.get(&hex).map(|p| p.addr))
+                    .or_else(|| guard.my_devices.get(&hex).and_then(|d| d.addr));
+                (entry.peer_key, entry.plan.clone(), resolved_addr)
+            };
+            let transfer_id = self.next_transfer_id();
+            plan.transfer_id = transfer_id.clone();
+            if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                entry.summary.status = "delivering".to_string();
+                entry.summary.attempts = entry.summary.attempts.saturating_add(1);
+                entry.summary.last_attempt_at = Some(now_secs());
+                entry.summary.transfer_id = Some(transfer_id.clone());
+            }
+            let total_bytes: u64 = plan.entries.iter().map(|e| e.entry.size).sum();
+            let files: Vec<String> = plan
+                .entries
+                .iter()
+                .filter(|e| e.entry.kind == aa4c_wire::EntryKind::File)
+                .map(|e| e.entry.path.clone())
+                .collect();
+            let (cancel_tx, cancel_rx) = cancel_channel();
+            guard.transfers.insert(
+                transfer_id.clone(),
+                TransferRecord {
+                    id: transfer_id.clone(),
+                    direction: "send".to_string(),
+                    peer_device: peer_key.fingerprint().short_hex(),
+                    status: "running".to_string(),
+                    files,
+                    text: plan.text.clone(),
+                    bytes_done: 0,
+                    bytes_total: total_bytes,
+                    error: None,
+                },
+            );
+            guard.cancel_handles.insert(transfer_id.clone(), cancel_tx);
+            (peer_key, plan, addr, transfer_id, cancel_rx)
+        };
+
+        let (peer_key, plan, peer_addr, tx_id, cancel_rx) = prepared;
+        let this = Arc::clone(self);
+        let candidates = peer_addr
+            .map(|addr| {
+                vec![DirectCandidate {
+                    addr,
+                    tier: ConnectionTier::Lan,
+                }]
+            })
+            .unwrap_or_default();
+
+        self.runtime.spawn(async move {
+            let conn = match this
+                .dial_peer_via_ladder(peer_key, candidates, None, None)
+                .await
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    this.finish_transfer_err(&tx_id, "failed", &err.message);
+                    let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id)
+                        && entry.summary.status == "delivering"
+                    {
+                        entry.summary.status = "waiting_peer".to_string();
+                        entry.summary.last_error = Some(err.message.clone());
+                    }
+                    drop(guard);
+                    this.events.publish(
+                        "send.queue_retry_deferred",
+                        json!({
+                            "queue_id": queue_id,
+                            "transfer": tx_id,
+                            "error": err.message,
+                        }),
+                    );
+                    return;
+                }
+            };
+
+            let progress_this = Arc::clone(&this);
+            let res = send_transfer(&conn.peer, &plan, &cancel_rx, |p| {
+                progress_this.update_transfer_progress(&p.transfer_id, p.bytes_done, p.bytes_total);
+            })
+            .await;
+
+            match res {
+                Ok(outcome) => {
+                    let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(rec) = guard.transfers.get_mut(&tx_id) {
+                        rec.status = "done".to_string();
+                        rec.bytes_done = rec.bytes_total;
+                    }
+                    guard.cancel_handles.remove(&tx_id);
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                        entry.summary.status = "delivered".to_string();
+                        entry.summary.last_error = None;
+                        entry.summary.transfer_id = Some(tx_id.clone());
+                    }
+                    drop(guard);
+                    this.events.publish(
+                        "transfer.done",
+                        json!({
+                            "transfer": tx_id,
+                            "direction": "send",
+                            "queue_id": queue_id,
+                            "files_sent": outcome.files_sent,
+                            "bytes_transferred": outcome.bytes_transferred,
+                            "resumed_bytes": outcome.resumed_bytes,
+                            "connection_tier": conn.tier.as_str(),
+                        }),
+                    );
+                    this.events.publish(
+                        "send.queue_delivered",
+                        json!({
+                            "queue_id": queue_id,
+                            "transfer": tx_id,
+                            "files_sent": outcome.files_sent,
+                            "bytes_transferred": outcome.bytes_transferred,
+                        }),
+                    );
+                }
+                Err(aa4c_files::FilesError::Rejected(reason)) => {
+                    let msg = reason.as_deref().unwrap_or("rejected by peer").to_string();
+                    this.finish_transfer_err(&tx_id, "rejected", &msg);
+                    let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                        entry.summary.status = "rejected".to_string();
+                        entry.summary.last_error = Some(msg);
+                    }
+                }
+                Err(aa4c_files::FilesError::Cancelled(reason)) => {
+                    let msg = reason.as_deref().unwrap_or("cancelled").to_string();
+                    this.finish_transfer_err(&tx_id, "cancelled", &msg);
+                    let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                        entry.summary.status = "cancelled".to_string();
+                        entry.summary.last_error = Some(msg);
+                    }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    this.finish_transfer_err(&tx_id, "failed", &msg);
+                    let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id)
+                        && entry.summary.status == "delivering"
+                    {
+                        entry.summary.status = "waiting_peer".to_string();
+                        entry.summary.last_error = Some(msg.clone());
+                    }
+                    drop(guard);
+                    this.events.publish(
+                        "send.queue_retry_deferred",
+                        json!({
+                            "queue_id": queue_id,
+                            "transfer": tx_id,
+                            "error": msg,
+                        }),
+                    );
+                }
+            }
+            conn.peer.close(b"done");
+            drop(conn.bridge);
+        });
     }
 
     pub(crate) fn list_nearby(&self) -> Vec<NearbyPeer> {
@@ -2228,6 +2816,22 @@ async fn handle_inbound_tunnel_open(
     mut recv: aa4c_net::RecvStream,
     open: TunnelOpen,
 ) {
+    // 0. 平台侧禁用了远程访问目标（例如 iOS 仅作前台发起端）时直接拒绝入站转发。
+    if !live.remote_target_enabled() {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::Error(WireErrorMessage {
+                code: ErrorCode::Unsupported,
+                message: "target device does not accept remote access tunnels".to_string(),
+                hint: Some("iOS devices act only as foreground initiators".to_string()),
+                retryable: false,
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
     // 1. 仅允许「我的设备」访问本机开放的服务（ADR 0017）。
     if !matches!(peer.relation(), PeerRelation::MyDevice(_)) {
         let _ = write_frame(
