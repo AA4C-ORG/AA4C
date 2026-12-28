@@ -1,0 +1,174 @@
+#if canImport(SwiftUI) && canImport(UIKit)
+import Foundation
+import SwiftUI
+import UIKit
+
+/// 主界面响应式视图状态：完全由 Rust 引擎命令查询与事件流驱动，不保存平行业务规则。
+@MainActor
+final class Aa4cAppModel: ObservableObject {
+    let controller: Aa4cEngineController
+
+    @Published var stagedPaths: [String] = []
+    @Published var incomingLink: String = ""
+    @Published var statusBanner: String = "AA4C 已在前台就绪：保持此页面在前台即可接收发往本机的文件。"
+    @Published var routesJson: String = "{\"routes\":[]}"
+    @Published var inboxJson: String = "{\"pending\":[],\"received\":[]}"
+    @Published var spacesJson: String = "{\"spaces\":[]}"
+    @Published var devicesJson: String = "{\"devices\":[]}"
+    @Published var tunnelsJson: String = "{\"tunnels\":[]}"
+    @Published var queueJson: String = "{\"items\":[]}"
+    @Published var statusJson: String = "{}"
+    @Published var isInBackground: Bool = false
+
+    private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private let appGroupId = "group.com.aa4c.ios"
+
+    init() {
+        let fm = FileManager.default
+        let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory())
+        let dataDir = docs.appendingPathComponent("aa4c-data", isDirectory: true)
+        let saveDir = docs.appendingPathComponent("AA4C", isDirectory: true)
+        let deviceName = UIDevice.current.name.isEmpty ? "iPhone" : UIDevice.current.name
+        let bridge = IosProximityBridge(
+            initialLanAvailable: true,
+            systemHandoffAvailable: true,
+            handoffPresenter: { urls in
+                IosActivityHandoff.present(urls: urls)
+            }
+        )
+        do {
+            self.controller = try Aa4cEngineController(
+                dataDir: dataDir,
+                saveDir: saveDir,
+                deviceName: deviceName,
+                proximityBridge: bridge
+            )
+        } catch {
+            fatalError("Failed to initialize AA4C Rust engine: \(error)")
+        }
+
+        self.controller.setEventObserver { [weak self] event in
+            Task { @MainActor in
+                self?.handleEngineEvent(event)
+            }
+        }
+
+        IosCameraUploadScheduler.register { [weak self] in
+            _ = try? self?.controller.runCommand("folders.camera_upload", params: [:], humanPresent: false)
+        }
+        IosCameraUploadScheduler.scheduleNext()
+        importShareExtensionStagedFiles()
+        refreshAll()
+    }
+
+    func refreshAll() {
+        controller.refreshCapabilities()
+        if let v = try? controller.runCommand("proximity.routes") { routesJson = v }
+        if let v = try? controller.runCommand("inbox.list") { inboxJson = v }
+        if let v = try? controller.runCommand("spaces.list") { spacesJson = v }
+        if let v = try? controller.runCommand("devices.list") { devicesJson = v }
+        if let v = try? controller.runCommand("tunnel.list") { tunnelsJson = v }
+        if let v = try? controller.runCommand("send.queue.list") { queueJson = v }
+        if let v = try? controller.runCommand("status.show") { statusJson = v }
+    }
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        switch phase {
+        case .active:
+            endBackgroundTaskIfNeeded()
+            isInBackground = false
+            let retried = controller.handleEnterForeground()
+            importShareExtensionStagedFiles()
+            if retried > 0 {
+                statusBanner = "AA4C 已回到前台，正在自动重投 \(retried) 项待发送队列。"
+            } else {
+                statusBanner = "AA4C 已在前台运行：打开 AA4C 即可接收新文件或发起远程转发。"
+            }
+            refreshAll()
+        case .background:
+            isInBackground = true
+            // 申请短时后台任务尽量收尾已在途的传输，同时通知 Rust 引擎主动停止前台临时端口转发。
+            bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "aa4c-graceful-finish") { [weak self] in
+                Task { @MainActor in
+                    self?.endBackgroundTaskIfNeeded()
+                }
+            }
+            let closed = controller.handleEnterBackground()
+            IosCameraUploadScheduler.scheduleNext()
+            statusBanner = closed > 0
+                ? "已切到后台：已停止 \(closed) 条临时远程转发；打开 AA4C 即可接收新文件。"
+                : "已切到后台：打开 AA4C 即可接收新文件。"
+        case .inactive:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        if url.scheme == "aa4c", url.host == "share-staged" {
+            importShareExtensionStagedFiles()
+            return
+        }
+        incomingLink = url.absoluteString
+        statusBanner = "收到 AA4C 链接，请在「设置」页人工确认后打开。"
+    }
+
+    func importShareExtensionStagedFiles() {
+        guard let container = FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroupId
+        ) else { return }
+        let dir = container.appendingPathComponent("shared-staging", isDirectory: true)
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: nil
+        ), !entries.isEmpty else { return }
+
+        var imported = 0
+        for file in entries {
+            if !stagedPaths.contains(file.path) {
+                stagedPaths.append(file.path)
+                imported += 1
+            }
+        }
+        if imported > 0 {
+            statusBanner = "已从系统分享扩展导入 \(imported) 个待发送文件。"
+        }
+    }
+
+    private func handleEngineEvent(_ event: MobileEvent) {
+        if event.kind == "lifecycle.background" {
+            isInBackground = true
+        } else if event.kind == "lifecycle.foreground" {
+            isInBackground = false
+        }
+        refreshAll()
+    }
+
+    private func endBackgroundTaskIfNeeded() {
+        if bgTaskId != .invalid {
+            UIApplication.shared.endBackgroundTask(bgTaskId)
+            bgTaskId = .invalid
+        }
+    }
+}
+
+@main
+struct AA4CApp: App {
+    @StateObject private var model = Aa4cAppModel()
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            ContentView(model: model)
+                .onOpenURL { url in
+                    model.handleIncomingURL(url)
+                }
+                .onChange(of: scenePhase) { newPhase in
+                    model.handleScenePhaseChange(newPhase)
+                }
+        }
+    }
+}
+#endif
