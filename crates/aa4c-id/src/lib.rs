@@ -9,6 +9,7 @@ mod keys;
 mod model;
 mod recovery;
 mod safety_code;
+mod space;
 
 pub use error::IdError;
 pub use keys::{
@@ -21,3 +22,7 @@ pub use model::{
 };
 pub use recovery::{decode_recovery_code, encode_recovery_code};
 pub use safety_code::{SafetyCode, derive_safety_code};
+pub use space::{
+    MAX_SPACE_CHAIN_LEN, MAX_SPACE_ID_BYTES, MAX_SPACE_MEMBERS, MAX_SPACE_NAME_BYTES, SpaceMember,
+    SpaceMemberEpoch, SpaceRole, VerifiedSpace, verify_space_chain,
+};

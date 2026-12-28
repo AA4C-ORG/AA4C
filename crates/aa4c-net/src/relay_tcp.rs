@@ -710,7 +710,10 @@ fn verify_hello_person(
         .get(&cert.person)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    if cert.person == local.person || local.contacts.contains_key(&cert.person) {
+    if cert.person == local.person
+        || local.contacts.contains_key(&cert.person)
+        || local.space_members.contains_key(&cert.person)
+    {
         let verified = verify_device(&cert.person, &chain, &cert, known_revs).map_err(|e| {
             if e == aa4c_id::IdError::DeviceRevoked {
                 NetError::PeerRevoked

@@ -9,6 +9,7 @@ mod events;
 mod policy;
 mod relay_runtime;
 mod runtime;
+mod space_runtime;
 
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};
@@ -16,3 +17,4 @@ pub use runtime::{
     EngineOptions, InboxItem, MyDeviceSummary, NearbyPeer, PendingInboxSummary, ServiceAuditRecord,
     TransferRecord, TunnelSummary,
 };
+pub use space_runtime::PendingSpaceInvite;

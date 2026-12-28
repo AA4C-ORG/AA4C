@@ -54,7 +54,9 @@ impl InboxGate {
         match relation {
             PeerRelation::MyDevice(_) => return GateDecision::AutoAccept,
             PeerRelation::Contact { .. } if contact_auto_accept => return GateDecision::AutoAccept,
-            PeerRelation::Contact { .. } | PeerRelation::Stranger { .. } => {}
+            PeerRelation::Contact { .. }
+            | PeerRelation::SpaceMember { .. }
+            | PeerRelation::Stranger { .. } => {}
         }
 
         // 2. 冷却检查。

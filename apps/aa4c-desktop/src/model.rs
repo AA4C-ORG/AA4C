@@ -164,6 +164,39 @@ pub struct RelayVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceMemberVm {
+    pub display_name: String,
+    pub role: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedFolderVm {
+    pub space_id: String,
+    pub folder_id: String,
+    pub name: String,
+    pub sync_mode: String,
+    pub local_path: String,
+    pub file_count: u64,
+    pub trash_count: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceCardVm {
+    pub space_id: String,
+    pub name: String,
+    pub epoch: u64,
+    pub my_role: String,
+    pub members: Vec<SpaceMemberVm>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSpaceInviteVm {
+    pub space_id: String,
+    pub space_name: String,
+    pub inviter_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendTarget {
     pub target_id: String,
     pub display_name: String,
@@ -190,6 +223,9 @@ pub struct DesktopViewModel {
     pub services: Vec<ServiceVm>,
     pub tunnels: Vec<TunnelVm>,
     pub relay: RelayVm,
+    pub spaces: Vec<SpaceCardVm>,
+    pub pending_space_invites: Vec<PendingSpaceInviteVm>,
+    pub folders: Vec<SharedFolderVm>,
     pub selected_target: Option<SendTarget>,
     pub staged_files: Vec<PathBuf>,
     pub draft_text: String,
@@ -199,6 +235,9 @@ pub struct DesktopViewModel {
     pub draft_share_link_input: String,
     pub draft_service_name: String,
     pub draft_service_addr: String,
+    pub draft_space_name: String,
+    pub draft_folder_name: String,
+    pub draft_folder_full_copy: bool,
     pub last_generated_invite: Option<String>,
     pub last_generated_share: Option<String>,
     pub last_recovery_code: Option<String>,
@@ -227,6 +266,9 @@ impl Default for DesktopViewModel {
             services: Vec::new(),
             tunnels: Vec::new(),
             relay: RelayVm::default(),
+            spaces: Vec::new(),
+            pending_space_invites: Vec::new(),
+            folders: Vec::new(),
             selected_target: None,
             staged_files: Vec::new(),
             draft_text: String::new(),
@@ -236,6 +278,9 @@ impl Default for DesktopViewModel {
             draft_share_link_input: String::new(),
             draft_service_name: "ssh".to_string(),
             draft_service_addr: "127.0.0.1:22".to_string(),
+            draft_space_name: String::new(),
+            draft_folder_name: String::new(),
+            draft_folder_full_copy: true,
             last_generated_invite: None,
             last_generated_share: None,
             last_recovery_code: None,
@@ -330,6 +375,18 @@ impl DesktopController {
                             "确认对方设备在线，或在设置中开启常开中转站以便跨网连接".to_string(),
                         ),
                     });
+                }
+                "space.invite" => {
+                    let sname = ev
+                        .data
+                        .get("space_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("共享空间");
+                    self.push_notification(
+                        "收到空间邀请",
+                        format!("受邀加入「{sname}」，请在「空间」页面确认加入。"),
+                        &ev.kind,
+                    );
                 }
                 _ => {}
             }
@@ -592,6 +649,68 @@ impl DesktopController {
                     .and_then(Value::as_u64)
                     .unwrap_or(0),
             };
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListSpaces.command_id(), json!({}))
+        {
+            if let Some(arr) = val.get("spaces").and_then(Value::as_array) {
+                self.vm.spaces = arr
+                    .iter()
+                    .filter(|s| !s.get("left").and_then(Value::as_bool).unwrap_or(false))
+                    .map(|s| {
+                        let members = s
+                            .get("members")
+                            .and_then(Value::as_array)
+                            .map(|ms| {
+                                ms.iter()
+                                    .map(|m| SpaceMemberVm {
+                                        display_name: str_field(m, "display_name"),
+                                        role: str_field(m, "role"),
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        SpaceCardVm {
+                            space_id: str_field(s, "space_id"),
+                            name: str_field(s, "name"),
+                            epoch: s.get("epoch").and_then(Value::as_u64).unwrap_or(0),
+                            my_role: str_field(s, "my_role"),
+                            members,
+                        }
+                    })
+                    .collect();
+            }
+            if let Some(arr) = val.get("pending_invites").and_then(Value::as_array) {
+                self.vm.pending_space_invites = arr
+                    .iter()
+                    .map(|inv| PendingSpaceInviteVm {
+                        space_id: str_field(inv, "space_id"),
+                        space_name: str_field(inv, "space_name"),
+                        inviter_name: str_field(inv, "inviter_name"),
+                    })
+                    .collect();
+            }
+        }
+
+        if let Ok(val) = self
+            .engine
+            .run(&ctx, DesktopAction::ListFolders.command_id(), json!({}))
+            && let Some(arr) = val.get("folders").and_then(Value::as_array)
+        {
+            self.vm.folders = arr
+                .iter()
+                .map(|f| SharedFolderVm {
+                    space_id: str_field(f, "space_id"),
+                    folder_id: str_field(f, "folder_id"),
+                    name: str_field(f, "name"),
+                    sync_mode: str_field(f, "sync_mode"),
+                    local_path: str_field(f, "local_path"),
+                    file_count: f.get("file_count").and_then(Value::as_u64).unwrap_or(0),
+                    trash_count: f.get("trash_count").and_then(Value::as_u64).unwrap_or(0),
+                })
+                .collect();
         }
     }
 

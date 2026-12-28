@@ -914,6 +914,7 @@ impl DesktopApp {
     }
 
     fn render_spaces_page(&mut self, ui: &mut Ui) {
+        // 1. 新建共享空间
         card_frame(ui, |ui| {
             ui.label(
                 RichText::new("共享空间与常开设备备份")
@@ -921,28 +922,240 @@ impl DesktopApp {
                     .strong()
                     .color(TEXT_PRIMARY),
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(
-                    "空间用于一家人或小团队持续同步共享文件夹与手机相册（如把全家照片自动汇总到家里的常开电脑/NAS）。",
-                )
-                .size(13.5)
-                .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-            ui.label(
-                RichText::new(
-                    "当前版本已打通多设备直连、跨网中转站、一次性链接与远程访问；共享空间成员链与多端文件夹同步计划在下一阶段（S14）交付。",
+                    "建一个空间（如「我们家」「项目组」），在成员设备间同步共享文件夹；每台设备可独立选「完整副本」或「按需取回」。",
                 )
                 .size(12.5)
                 .color(TEXT_MUTED),
             );
-            ui.add_space(12.0);
-            if ui.button("前往设置管理我的设备与中转站").clicked() {
-                self.controller.vm.active_page = NavPage::Settings;
-                self.controller.refresh_all();
-            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.controller.vm.draft_space_name)
+                        .desired_width(240.0)
+                        .hint_text("输入空间名称，例如：我们家…"),
+                );
+                let create_btn =
+                    Button::new(RichText::new("创建空间").strong().color(Color32::WHITE))
+                        .fill(ACCENT_BLUE);
+                if ui.add(create_btn).clicked() {
+                    let name = self.controller.vm.draft_space_name.trim().to_string();
+                    if !name.is_empty()
+                        && self
+                            .controller
+                            .invoke(DesktopAction::CreateSpace, json!({ "name": name }))
+                            .is_ok()
+                    {
+                        self.controller.vm.draft_space_name.clear();
+                        self.controller.refresh_all();
+                    }
+                }
+            });
         });
+
+        // 2. 待接受的空间邀请
+        let pending_invites = self.controller.vm.pending_space_invites.clone();
+        if !pending_invites.is_empty() {
+            ui.add_space(12.0);
+            section_header(
+                ui,
+                "待确认的空间邀请",
+                "确认加入后才会同步该空间的共享文件夹",
+            );
+            for inv in pending_invites {
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "「{}」邀请你加入空间「{}」",
+                                inv.inviter_name, inv.space_name
+                            ))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("确认加入").clicked()
+                                && self
+                                    .controller
+                                    .invoke(
+                                        DesktopAction::AcceptSpaceInvite,
+                                        json!({ "space_id": inv.space_id }),
+                                    )
+                                    .is_ok()
+                            {
+                                self.controller.refresh_all();
+                            }
+                        });
+                    });
+                });
+                ui.add_space(6.0);
+            }
+        }
+
+        // 3. 已加入的空间与共享文件夹
+        ui.add_space(14.0);
+        section_header(
+            ui,
+            "我的空间",
+            "成员链由唯一所有者签名防分叉；删除同步进 30 天回收站",
+        );
+        let spaces = self.controller.vm.spaces.clone();
+        let all_folders = self.controller.vm.folders.clone();
+        if spaces.is_empty() {
+            empty_hint_card(
+                ui,
+                "还没有加入任何空间。输入名称创建一个空间，或等待联系人邀请你加入。",
+            );
+        } else {
+            for sp in spaces {
+                let sp_folders: Vec<_> = all_folders
+                    .iter()
+                    .filter(|f| f.space_id == sp.space_id)
+                    .cloned()
+                    .collect();
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&sp.name)
+                                .size(15.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        badge(
+                            ui,
+                            match sp.my_role.as_str() {
+                                "owner" => "所有者",
+                                "editor" => "可编辑",
+                                _ => "只读",
+                            },
+                            ACCENT_BLUE_SOFT,
+                            ACCENT_BLUE,
+                        );
+                        badge(
+                            ui,
+                            &format!("成员链 v{}", sp.epoch),
+                            BADGE_GRAY_BG,
+                            BADGE_GRAY_FG,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("立即同步").clicked()
+                                && self
+                                    .controller
+                                    .invoke(
+                                        DesktopAction::SyncFolder,
+                                        json!({ "space_id": sp.space_id }),
+                                    )
+                                    .is_ok()
+                            {
+                                self.controller.refresh_all();
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    let member_text = sp
+                        .members
+                        .iter()
+                        .map(|m| {
+                            let r = match m.role.as_str() {
+                                "owner" => "所有者",
+                                "editor" => "可编辑",
+                                _ => "只读",
+                            };
+                            format!("{}（{r}）", m.display_name)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    ui.label(
+                        RichText::new(format!("成员：{member_text}"))
+                            .size(12.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+
+                    if sp_folders.is_empty() {
+                        ui.label(
+                            RichText::new("该空间下还没有共享文件夹。")
+                                .size(12.5)
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        for fld in sp_folders {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("📁 {}", fld.name))
+                                        .strong()
+                                        .size(13.0)
+                                        .color(TEXT_PRIMARY),
+                                );
+                                badge(
+                                    ui,
+                                    if fld.sync_mode == "full" {
+                                        "完整副本"
+                                    } else {
+                                        "按需取回"
+                                    },
+                                    BADGE_GREEN_BG,
+                                    BADGE_GREEN_FG,
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} 个文件 · 回收站 {} 项",
+                                        fld.file_count, fld.trash_count
+                                    ))
+                                    .size(12.0)
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                        }
+                    }
+
+                    if sp.my_role == "owner" || sp.my_role == "editor" {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(
+                                    &mut self.controller.vm.draft_folder_name,
+                                )
+                                .desired_width(180.0)
+                                .hint_text("新建共享文件夹名…"),
+                            );
+                            ui.checkbox(
+                                &mut self.controller.vm.draft_folder_full_copy,
+                                "本机存完整副本",
+                            );
+                            if ui.button("添加文件夹").clicked() {
+                                let fname = self.controller.vm.draft_folder_name.trim().to_string();
+                                if !fname.is_empty() {
+                                    let mode = if self.controller.vm.draft_folder_full_copy {
+                                        "full"
+                                    } else {
+                                        "on_demand"
+                                    };
+                                    if self
+                                        .controller
+                                        .invoke(
+                                            DesktopAction::CreateFolder,
+                                            json!({
+                                                "space_id": sp.space_id,
+                                                "name": fname,
+                                                "sync_mode": mode,
+                                            }),
+                                        )
+                                        .is_ok()
+                                    {
+                                        self.controller.vm.draft_folder_name.clear();
+                                        self.controller.refresh_all();
+                                    }
+                                }
+                            }
+                        });
+                    }
+                });
+                ui.add_space(8.0);
+            }
+        }
     }
 
     fn render_settings_page(&mut self, ui: &mut Ui) {
