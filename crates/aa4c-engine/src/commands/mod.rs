@@ -6,6 +6,7 @@ mod devices;
 mod folders;
 mod inbox;
 mod nearby;
+mod plugin;
 mod relay;
 mod send;
 mod services;
@@ -28,6 +29,7 @@ pub(crate) fn register_all(engine: &mut Engine) {
     folders::register(engine);
     inbox::register(engine);
     nearby::register(engine);
+    plugin::register(engine);
     relay::register(engine);
     send::register(engine);
     services::register(engine);

@@ -13,3 +13,9 @@ workspace = true
 
 [dependencies]
 aa4c-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+wasmi.workspace = true
+
+[dev-dependencies]
+wat = "1"

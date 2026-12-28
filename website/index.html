@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AA4C — 无账号、直接传文件、让自己的设备彼此连得上</title>
+  <style>
+    :root { color-scheme: light dark; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; }
+    body { max-width: 820px; margin: 0 auto; padding: 32px 20px; line-height: 1.65; }
+    header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; border-bottom: 1px solid #8884; padding-bottom: 16px; }
+    nav a { margin-right: 16px; text-decoration: none; color: inherit; font-weight: 600; }
+    .hero { margin: 36px 0; }
+    .btn { display: inline-block; padding: 10px 18px; border-radius: 8px; background: #1d6bf3; color: #fff; text-decoration: none; font-weight: 600; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin: 28px 0; }
+    .card { border: 1px solid #8884; border-radius: 10px; padding: 16px; }
+    footer { margin-top: 48px; border-top: 1px solid #8884; padding-top: 16px; font-size: 0.9em; opacity: 0.8; }
+  </style>
+</head>
+<body>
+  <header>
+    <strong>AA4C</strong>
+    <nav>
+      <a href="/download/">下载</a>
+      <a href="/privacy/">隐私</a>
+      <a href="/security/">安全</a>
+      <a href="https://github.com/AA4C-ORG/AA4C">GitHub</a>
+    </nav>
+  </header>
+
+  <main>
+    <section class="hero">
+      <h1>人与人、设备与设备之间直接传文件</h1>
+      <p>开源、无账号、无官方服务器。优先端到端加密直连，需要时使用你自己的常开设备当中转站；命令行与 MCP 覆盖全部功能，对 AI agent 同样友好。</p>
+      <p><a class="btn" href="/download/">下载 AA4C</a></p>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <h2>身边的人</h2>
+        <p>同局域网打开即传文件、文件夹与文字；对方没装 AA4C 时，点「扫码收发」直接用浏览器收或传。</p>
+      </article>
+      <article class="card">
+        <h2>自己的设备连成一片</h2>
+        <p>电脑、手机与家里 NAS 自动互认；零确认互传，跨网经自建中转站直连 SSH 与远程桌面。</p>
+      </article>
+      <article class="card">
+        <h2>远方的家人与朋友</h2>
+        <p>发一条邀请链接即可加联系人，或生成一次性发送链接；链接载荷藏在 <code>#</code> 之后，网站看不到任何内容。</p>
+      </article>
+      <article class="card">
+        <h2>共享空间与全家相册</h2>
+        <p>建立家庭或项目空间，手机照片自动汇入家里常开 NAS，成员按需浏览取回，删除进 30 天回收站。</p>
+      </article>
+    </section>
+  </main>
+
+  <footer>
+    <p>本网站仅托管纯静态页面，无后端服务、无统计追踪、不保存任何用户文件。支持邮箱：<a href="mailto:support@aa4c.com">support@aa4c.com</a></p>
+  </footer>
+</body>
+</html>

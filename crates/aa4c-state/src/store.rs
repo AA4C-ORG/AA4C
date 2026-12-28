@@ -41,6 +41,8 @@ const POLICY_KEY_RELAY_SETTINGS: &str = "relay_settings";
 const POLICY_KEY_KNOWN_RELAYS: &str = "known_relays";
 const POLICY_KEY_INVITES: &str = "invites";
 const POLICY_KEY_SHARES: &str = "shares";
+const POLICY_KEY_PLUGINS: &str = "plugins";
+const POLICY_KEY_FILE_TAGS: &str = "file_tags";
 
 /// 地址缓存默认保留时间：7 天（S8 定案）。
 pub const DEFAULT_ADDRESS_TTL_SECS: u64 = 7 * 24 * 3600;
@@ -225,6 +227,25 @@ pub struct SpaceRecord {
     #[serde(default)]
     pub left: bool,
     pub updated_at: u64,
+}
+
+/// 已安装 Wasm 插件持久化记录（强持久化，安装时由人确认能力，ADR 0008 / ADR 0011）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledPluginRecord {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub wasm_filename: String,
+    pub wasm_blake3: String,
+    /// 嵌入 manifest 的 JSON 字符串（宿主仅信 `.wasm` 导出）。
+    pub manifest_json: String,
+    /// 安装时由人确认授予的语义目录槽位 -> 本机绝对目录映射。
+    #[serde(default)]
+    pub granted_dirs: std::collections::BTreeMap<String, String>,
+    /// 安装时是否批准读取收到文件的前 64 KiB。
+    #[serde(default)]
+    pub grant_inspect_prefix: bool,
+    pub installed_at: u64,
 }
 
 /// 共享文件夹元数据索引条目（`folder_index` 表，支持百万级规模与可重建）。
@@ -784,6 +805,33 @@ impl StateStore {
     /// 保存全部一次性发送链接记录（强持久化）。
     pub fn save_shares(&self, shares: &[ShareRecord]) -> Result<(), StateError> {
         self.save_policy_json(POLICY_KEY_SHARES, &shares)
+    }
+
+    /// 读取全部已安装插件记录。
+    pub fn list_plugins(&self) -> Result<Vec<InstalledPluginRecord>, StateError> {
+        self.load_policy_json(POLICY_KEY_PLUGINS)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存全部已安装插件记录（强持久化）。
+    pub fn save_plugins(&self, plugins: &[InstalledPluginRecord]) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_PLUGINS, &plugins)
+    }
+
+    /// 读取插件打标的文件标签表（`file_path -> tags`）。
+    pub fn list_file_tags(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, Vec<String>>, StateError> {
+        self.load_policy_json(POLICY_KEY_FILE_TAGS)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存文件标签表（强持久化）。
+    pub fn save_file_tags(
+        &self,
+        tags: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_FILE_TAGS, &tags)
     }
 
     /// 保存或更新一个空间记录（强持久化 `Durability::Immediate`，ADR 0006）。

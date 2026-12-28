@@ -88,12 +88,6 @@ impl CommandDispatcher {
         id: &str,
         params: Value,
     ) -> Result<Value, CommandError> {
-        let command = self
-            .commands
-            .get(id)
-            .ok_or_else(|| CommandError::not_found(format!("unknown command: {id}")))?;
-        let descriptor = command.descriptor();
-
         if let Some(object) = params.as_object()
             && let Some(key) = RESERVED_PARAM_KEYS
                 .iter()
@@ -103,23 +97,45 @@ impl CommandDispatcher {
                 "parameter `{key}` is reserved"
             )));
         }
-        if descriptor.tier > ctx.max_tier {
-            return Err(CommandError::permission_denied(format!(
-                "{id} needs a higher capability level"
-            ))
-            .with_hint("trust-level changes are made by a person in the app"));
-        }
-        if descriptor.human_step && !ctx.human_present {
-            return Err(CommandError::needs_human(format!(
-                "{id} must be completed by a person"
-            )));
+
+        // 先查内置命令，再查已安装插件动态注册的 `plugin.<id>.<name>` 命令。
+        if let Some(command) = self.commands.get(id) {
+            let descriptor = command.descriptor();
+            if descriptor.tier > ctx.max_tier {
+                return Err(CommandError::permission_denied(format!(
+                    "{id} needs a higher capability level"
+                ))
+                .with_hint("trust-level changes are made by a person in the app"));
+            }
+            if descriptor.human_step && !ctx.human_present {
+                return Err(CommandError::needs_human(format!(
+                    "{id} must be completed by a person"
+                )));
+            }
+
+            command.authorize(ctx, &params)?;
+            return catch_unwind(AssertUnwindSafe(|| {
+                command.run(&self.session, ctx, &params)
+            }))
+            .unwrap_or_else(|_| Err(CommandError::internal(format!("{id} failed unexpectedly"))));
         }
 
-        command.authorize(ctx, &params)?;
-        catch_unwind(AssertUnwindSafe(|| {
-            command.run(&self.session, ctx, &params)
-        }))
-        .unwrap_or_else(|_| Err(CommandError::internal(format!("{id} failed unexpectedly"))))
+        if id.starts_with("plugin.")
+            && let Some(live) = self.session.live()
+            && let Some(descriptor) = live.find_plugin_command_descriptor(id)
+        {
+            if descriptor.tier > ctx.max_tier {
+                return Err(CommandError::permission_denied(format!(
+                    "{id} needs a higher capability level"
+                )));
+            }
+            return catch_unwind(AssertUnwindSafe(|| live.invoke_plugin_command(id, &params)))
+                .unwrap_or_else(|_| {
+                    Err(CommandError::internal(format!("{id} failed unexpectedly")))
+                });
+        }
+
+        Err(CommandError::not_found(format!("unknown command: {id}")))
     }
 }
 
@@ -219,12 +235,18 @@ impl Engine {
         self.command_map().keys().collect()
     }
 
-    /// 全部命令描述，按 id 排序。
+    /// 全部命令描述（含已安装插件注册的 `plugin.<id>.<name>`），按 id 排序。
     pub fn descriptors(&self) -> Vec<CommandDescriptor> {
-        self.command_map()
+        let mut all: Vec<CommandDescriptor> = self
+            .command_map()
             .values()
             .map(|c| c.descriptor().clone())
-            .collect()
+            .collect();
+        if let Some(live) = self.session.live() {
+            all.extend(live.plugin_command_descriptors());
+        }
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all
     }
 
     /// 该调用者能看到（也可能调用）的命令：能力级别不超过其上限。MCP 工具清单据此生成。
@@ -306,12 +328,6 @@ impl Engine {
         if let Some(dispatcher) = &self.dispatcher {
             return dispatcher.run(ctx, id, params);
         }
-        let command = self
-            .commands
-            .get(id)
-            .ok_or_else(|| CommandError::not_found(format!("unknown command: {id}")))?;
-        let descriptor = command.descriptor();
-
         if let Some(object) = params.as_object()
             && let Some(key) = RESERVED_PARAM_KEYS
                 .iter()
@@ -321,22 +337,44 @@ impl Engine {
                 "parameter `{key}` is reserved"
             )));
         }
-        if descriptor.tier > ctx.max_tier {
-            return Err(CommandError::permission_denied(format!(
-                "{id} needs a higher capability level"
-            ))
-            .with_hint("trust-level changes are made by a person in the app"));
-        }
-        if descriptor.human_step && !ctx.human_present {
-            return Err(CommandError::needs_human(format!(
-                "{id} must be completed by a person"
-            )));
+
+        // 先查内置命令，再查已安装插件动态注册的 `plugin.<id>.<name>` 命令。
+        if let Some(command) = self.commands.get(id) {
+            let descriptor = command.descriptor();
+            if descriptor.tier > ctx.max_tier {
+                return Err(CommandError::permission_denied(format!(
+                    "{id} needs a higher capability level"
+                ))
+                .with_hint("trust-level changes are made by a person in the app"));
+            }
+            if descriptor.human_step && !ctx.human_present {
+                return Err(CommandError::needs_human(format!(
+                    "{id} must be completed by a person"
+                )));
+            }
+
+            command.authorize(ctx, &params)?;
+            return catch_unwind(AssertUnwindSafe(|| {
+                command.run(&self.session, ctx, &params)
+            }))
+            .unwrap_or_else(|_| Err(CommandError::internal(format!("{id} failed unexpectedly"))));
         }
 
-        command.authorize(ctx, &params)?;
-        catch_unwind(AssertUnwindSafe(|| {
-            command.run(&self.session, ctx, &params)
-        }))
-        .unwrap_or_else(|_| Err(CommandError::internal(format!("{id} failed unexpectedly"))))
+        if id.starts_with("plugin.")
+            && let Some(live) = self.session.live()
+            && let Some(descriptor) = live.find_plugin_command_descriptor(id)
+        {
+            if descriptor.tier > ctx.max_tier {
+                return Err(CommandError::permission_denied(format!(
+                    "{id} needs a higher capability level"
+                )));
+            }
+            return catch_unwind(AssertUnwindSafe(|| live.invoke_plugin_command(id, &params)))
+                .unwrap_or_else(|_| {
+                    Err(CommandError::internal(format!("{id} failed unexpectedly")))
+                });
+        }
+
+        Err(CommandError::not_found(format!("unknown command: {id}")))
     }
 }

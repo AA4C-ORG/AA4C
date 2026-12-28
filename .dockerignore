@@ -1,0 +1,5 @@
+target/
+.git/
+book/book/
+aa4c-data/
+*.bak-*

@@ -6,6 +6,7 @@ mod commands;
 mod context;
 mod engine;
 mod events;
+mod plugin_runtime;
 mod policy;
 mod relay_runtime;
 mod runtime;
