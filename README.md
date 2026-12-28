@@ -6,7 +6,7 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
 全部功能都通过命令行与 MCP 开放；在你信任的设备之间，agent 不用先配置就能收发文件、操作另一台设备。
 
-[![Release: v0.0.1 preview](https://img.shields.io/badge/release-v0.0.1--preview-blue)](CHANGELOG.md)
+[![Release: v0.0.2 preview](https://img.shields.io/badge/release-v0.0.2--preview-blue)](CHANGELOG.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
 [![Desktop: egui](https://img.shields.io/badge/desktop-egui-0ea5e9)](docs/adr/0023-egui-for-desktop-shell.md)
 [![Agents: CLI + MCP](https://img.shields.io/badge/agents-CLI%20%2B%20MCP-6f42c1)](book/src/surfaces/agents.md)
@@ -14,12 +14,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> **v0.0.1 早期预览版已发布（阶段一 + 阶段二 S0–S10 完成）**：纯 Rust 引擎内核、无界面版 `aa4c`（CLI / MCP / 自建 UDP 中转站 / 远程访问）、跨网连接阶梯与 `egui` 桌面版四页外壳均已落地并通过自动化测试；阶段三（扫码收发页、中转站 TCP 回退、Android/iOS、共享空间同步、Wasm 插件）将按[路线图](book/src/roadmap.md)继续推进。详见 [CHANGELOG.md](CHANGELOG.md)。
+> **v0.0.2 预览版已发布（S0–S12 + S14 + S16 核心完成）**：纯 Rust 引擎、无界面版 `aa4c`（CLI / MCP / UDP 与 TLS-TCP 回退自建中转站 / 远程访问）、`egui` 桌面版四页外壳、纯 HTML 零 JS 扫码收发页、共享空间与常开设备备份、`wasmi` 零导入 Wasm 插件沙箱、Docker 中转站与静态站均已落地并通过三平台 CI；阶段三仅剩 Android（S13）与 iOS（S15）原生薄壳。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
 - [适用场景](#适用场景)
-- [快速开始（v0.0.1 预览版）](#快速开始v001-预览版)
+- [快速开始（v0.0.2 预览版）](#快速开始v002-预览版)
 - [功能](#功能)
 - [为 AI agent 设计](#为-ai-agent-设计)
 - [设计原则](#设计原则)
@@ -40,18 +40,20 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 - **自己的几台电脑和 NAS**：在单位或外面 SSH、远程桌面到家里的设备。
 - **AI agent**：让 agent 把报告发到你的手机、从 NAS 取回资料，或把文件交给另一台设备上的 agent 接着处理。
 
-## 快速开始（v0.0.1 预览版）
+## 快速开始（v0.0.2 预览版）
 
-需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.1` 预编译二进制）：
+需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.2` 预编译二进制，或用 Docker 一键跑起中转站）：
 
 ```bash
-# 查看全部已注册命令与完整参数 Schema（43 条命令）
+# 查看全部已注册命令与完整参数 Schema（63 条命令）
 cargo run -p aa4c -- commands
 cargo run -p aa4c -- commands --json
 
-# 启动无界面节点 / 开启自建 UDP 中转站
-cargo run -p aa4c -- up --home ./my-node --name "家里 NAS"
-cargo run -p aa4c -- relay enable --home ./my-node
+# 启动无界面节点并一键开启 UDP + TLS/TCP 回退自建中转站
+AA4C_DEVICE_NAME="家里 NAS" cargo run -p aa4c -- up --home ./my-node --bind 0.0.0.0:41234 --relay
+
+# 或在 NAS / 服务器用 Docker 一个容器跑起常开中转站
+docker compose -f docker-compose.relay.yml up -d
 
 # 启动 MCP 服务（默认对我的设备可用；越界操作需显式授予，trust 命令自动隐藏）
 cargo run -p aa4c -- mcp --home ./my-node --read-root docs=~/Documents
@@ -152,13 +154,14 @@ mdbook serve book
 | S0 | 已完成 | 地基：工作区骨架、分层/依赖门禁、三平台 CI、命令注册表原型、原始公钥 QUIC 与隐私信标实验 |
 | S1–S7 | 已完成（`v0.0.1`） | 纯 Rust 内核与无界面闭环：身份与主设备二次验证 → 线路协议 → 本地状态与 `cap-std` 文件根 → 发现与 QUIC 收口 → 文件传输 → 局域网互传 → 我的设备/联系人与 MCP |
 | S8–S10 | 已完成（`v0.0.1`） | 跨网连接阶梯与 UDP 自建中转站、`netsim` 模拟台、邀请/一次性链接、远程访问（SSH / 远程桌面服务转发）、`egui` 桌面版外壳 |
-| S11–S16 | 进行中 / 计划中 | 扫码收发页、中转站极窄 TLS/TCP 回退、Android 与近场交付、共享空间与同步、iOS、Wasm 插件与正式发布 |
+| S11–S12 / S14 / S16 | 已完成（`v0.0.2`） | 扫码收发页（零 JS 纯 HTML）、中转站极窄 TLS/TCP 回退、共享空间签名成员链与常开设备备份（含 100 万条 `redb` 压测）、`wasmi` 零导入 Wasm 插件沙箱、Docker 中转站与静态站 |
+| S13 / S15 | 计划中 | Android（UniFFI + Kotlin 薄壳与近场交付）与 iOS（SwiftUI 薄壳）原生移动端外壳 |
 
 每个里程碑以「真人在真设备上完成场景」加自动化测试为完成标准，详见[路线图](book/src/roadmap.md)。
 
 ## 参与贡献
 
-欢迎试用 `v0.0.1` 预览版并提出反馈、问题或改进建议：
+欢迎试用 `v0.0.2` 预览版并提出反馈、问题或改进建议：
 
 - 对设计有疑问或建议，请在 [Issues](https://github.com/AA4C-ORG/AA4C/issues) 中提出；[待细化的问题](book/src/open-questions.md)是很好的起点。
 - 修改文档前，请先阅读 [AGENTS.md](AGENTS.md)（人与 AI agent 共用的协作约定）、[GLOSSARY.md](GLOSSARY.md) 与相关 [ADR](docs/adr/)。

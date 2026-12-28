@@ -2,6 +2,42 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.2] - 2026-12-28（预览版）
+
+落地路线图阶段三核心后端、桌面联动与交付能力：**S11 扫码收发页**、**S12 中转站极窄 TLS/TCP 回退**、**S14 共享空间与常开设备备份**、**S16 `wasmi` Wasm 插件沙箱与容器化交付**。
+
+### 新增功能
+
+- **扫码收发页 Web drop（S11，`aa4c-files` + `aa4c-engine`，[ADR 0001](docs/adr/0001-rust-engine-native-mobile-shells.md)）**
+  - 结项待定问题 #16：维持纯 HTML 零 JavaScript，叠加 256 位随机口令路径、10 分钟自动超时、强 `Content-Security-Policy` 禁脚本响应头与明文局域网提醒。
+  - 零新增依赖纯 Rust HTTP/1.1 临时服务：支持 UTF-8 `filename*` 流式下载与 `multipart/form-data` 上传（413 超限保护 + RFC 9112 半关闭防 RST、文件名净化、`.aa4c-webdrop-*.part` 暂存、人工确认入收件箱）。
+  - 新增 `proximity.routes`、`webdrop.start`（`trust` 级）、`webdrop.list`、`webdrop.stop` 命令，并接入桌面端收件箱确认。
+- **中转站极窄 TLS 1.3 over TCP 回退（S12，`aa4c-net` + `aa4c-engine`，[ADR 0022](docs/adr/0022-narrow-tcp-fallback-for-relay-only.md)）**
+  - 零新增依赖复用 `rustls 0.23` TLS 1.3 + RFC 7250 Ed25519 原始公钥双向认证（ALPN `aa4c-relay-tcp/1`）；直连仍只走 QUIC，仅作封 UDP 网络下连向自建中转站的最后一档回退（`ConnectionTier::RelayedTcp` / 「经中转站（TCP 回退，较慢）」）。
+  - 两端设备依然终止完整端到端 QUIC，中转站零明文；与 UDP 中转共享授权、限额与 circuit 表，支持 TCP↔TCP 与 TCP↔UDP 互通，单连接出站队列硬上限 64 帧拥塞丢包、明文缓冲上限 256 KiB。
+  - `relay.status` 暴露 `tcp_fallback_addr`，`relay.use` 支持 UDP 不可达自动回退 TLS/TCP 登记；经 `netsim` `UdpBlocked` 场景实测跑通文件传输与 SSH 转发。
+- **共享空间、签名成员链与常开设备备份（S14，`aa4c-id` + `aa4c-state` + `aa4c-files` + `aa4c-engine` + `aa4c-desktop`）**
+  - 结项待定问题 #11 / #12 并关闭 [ADR 0006](docs/adr/0006-redb-not-sqlite.md) 全部验证条件：`redb` 百万级 `folder_index` 压测实测 5.64s 写入 1,000,000 条（177k 条/s）、4.22 µs 点查、85.9 ms 千文件目录前缀扫描、`compact()` 1.58s 回收 87.4% 空间。
+  - 单所有者空间成员签名链（`SpaceRole`: `Owner` / `Editor` / `Viewer`，防离线双所有者分叉，支持主设备签发与显式移交所有权）；状态库升级至 Schema `v2`（自动备份 `v1` 旧库）；线路新增 `space.invite` / `space.index` / `space.fetch` 与 `PeerRelation::SpaceMember`。
+  - 每台设备可按共享文件夹独立选择 `full`（完整副本）或 `on_demand`（按需取回）；删除同步进入各设备「AA4C 回收站」（`.aa4c-trash/` 保留 30 天）；并发编辑冲突保留两份（`文件名（<成员名>的版本）`）；`Viewer` 只读修改绝不上传；支持相机相册自动增量上传与 `devices.run` 远程管理常开 NAS；`relay.social.set` 支持按空间开放社交中转。
+  - 新增 13 条空间/共享文件夹命令（`spaces.*` / `folders.*`），桌面端「空间」页正式接入真实引擎命令（46 项桌面动作 100% 映射核验）。
+- **Wasm 插件沙箱、Docker 中转站与静态站（S16，`aa4c-plugins` + `aa4c-engine` + `apps/aa4c`，[ADR 0008](docs/adr/0008-wasm-plugins-not-lua.md) / [ADR 0012](docs/adr/0012-aa4c-com-static-only.md)）**
+  - 固定引入纯 Rust `wasmi 2.0.6`（`portable-dispatch` + `validate`，无 JIT、无 C 代码、全平台含 iOS 可用）：零宿主导入、单次调用全新实例、fuel 指令预算、16 MiB 线性内存上限、墙钟超时与 `catch_unwind` panic 兜底。
+  - 落地 ABI v1 导出校验与声明式意图执行（`move_to` / `tag` / `notify`，禁止通用意图调任意命令）；新增 `plugin.list`、`plugin.install`（`trust`）、`plugin.remove`（`trust`），安装后自动注册 `plugin.<id>.<name>` 到统一命令注册表与 MCP，并在收文件时触发 `on_receive` 钩子；8 类恶意插件与「归档规则」示例端到端测试全绿。
+  - 新增 `aa4c up --relay`、多阶段非 root `Dockerfile` / `docker-compose.relay.yml` 一键常开中转站与纯静态 `website/` 落地页（`/`、`/download/`、`/i/`、`/s/`、`/privacy/`、`/security/`）。
+
+### 工程与质量指标
+
+- `aa4c` 无界面版运行时外部依赖：**91 / 130** 个唯一 crate（`wasmi 2.0.6` 仅增 7 个纯 Rust crate，零 C 代码）
+- 注册表命令：**63 条**内置命令 + 动态 `plugin.<id>.<name>` 命令，全量通过 `panic_hunt` 与 `xtask commands`
+- 自动化测试：**85 项全绿** + 1 项 100 万条 `redb` release 压测通过
+
+### 已知限制（阶段三剩余项）
+
+- 尚未交付 Android Kotlin 原生薄壳与近场平台能力适配（S13）及 iOS SwiftUI 原生薄壳（S15）；国内应用商店上架待 #17 备案调研与移动端薄壳完成后统一推进。
+
+---
+
 ## [v0.0.1] - 2026-12-28（早期预览版）
 
 完成路线图**阶段一（S1–S7）**与**阶段二（S8–S10）**全部模块，交付可运行的纯 Rust 引擎、无界面版 `aa4c`（CLI / MCP / 自建中转站 / 远程访问）与 `egui` 桌面版外壳。
