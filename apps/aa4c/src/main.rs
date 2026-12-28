@@ -275,6 +275,8 @@ fn run_up(args: &[&str]) -> ExitCode {
     let mut home = default_home();
     let mut bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
     let mut everyone = false;
+    let mut enable_relay = false;
+    let mut public_addr: Option<String> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -305,6 +307,18 @@ fn run_up(args: &[&str]) -> ExitCode {
                 everyone = true;
                 idx += 1;
             }
+            Some("--relay") => {
+                enable_relay = true;
+                idx += 1;
+            }
+            Some("--public-addr") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--public-addr requires <host:port>");
+                    return ExitCode::from(2);
+                };
+                public_addr = Some(v.to_string());
+                idx += 2;
+            }
             Some(other) => {
                 eprintln!("unknown option: {other}");
                 return ExitCode::from(2);
@@ -331,6 +345,21 @@ fn run_up(args: &[&str]) -> ExitCode {
             json!({"mode": "everyone", "duration_secs": 600}),
         );
     }
+    let relay_info = if enable_relay {
+        let mut params = serde_json::Map::new();
+        if let Some(addr) = public_addr {
+            params.insert("public_addr".to_string(), Value::String(addr));
+        }
+        match engine.run(&CallerContext::cli(), "relay.enable", Value::Object(params)) {
+            Ok(val) => Some(val),
+            Err(err) => {
+                engine.shutdown();
+                return print_error(&err, true);
+            }
+        }
+    } else {
+        None
+    };
 
     let events = engine.subscribe();
     if let (Some(id), Some(addr)) = (engine.local_identity(), engine.local_addr()) {
@@ -340,6 +369,7 @@ fn run_up(args: &[&str]) -> ExitCode {
             "device_fingerprint": id.device.fingerprint().short_hex(),
             "device_pubkey": id.device.to_hex(),
             "local_addr": addr.to_string(),
+            "relay": relay_info,
         });
         if let Ok(text) = serde_json::to_string(&ready) {
             println!("{text}");

@@ -1,6 +1,6 @@
 # 0008 插件用 wasmi，不用 Lua
 
-状态：已接受（2026-10-29）。设计见 [book/src/plugins.md](../../book/src/plugins.md)。
+状态：已接受并实现（S16，`wasmi 2.0.6` `portable-dispatch`，2026-12-28）。设计见 [book/src/plugins.md](../../book/src/plugins.md)。
 
 插件运行的是别人写的代码，第一要求是**沙箱**：拿不到文件系统和网络，死循环会被终止，内存吃不爆，任何错误都不能让宿主崩溃。
 

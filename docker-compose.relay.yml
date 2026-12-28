@@ -1,0 +1,26 @@
+# 在 NAS / 小主机上一键启动 AA4C 常开设备与自建中转站（含 UDP + TLS/TCP 回退）
+# 启动命令: docker compose -f docker-compose.relay.yml up -d
+# 查看就绪指纹与端口: docker compose -f docker-compose.relay.yml logs -f
+
+services:
+  aa4c-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aa4c-relay
+    restart: unless-stopped
+    environment:
+      AA4C_HOME: /data
+      AA4C_DEVICE_NAME: "Home-NAS-Relay"
+    ports:
+      - "41234:41234/udp"
+      - "41234:41234/tcp"
+    volumes:
+      - ./aa4c-data:/data
+    command:
+      - up
+      - --home
+      - /data
+      - --bind
+      - 0.0.0.0:41234
+      - --relay
