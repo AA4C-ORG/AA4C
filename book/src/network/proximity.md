@@ -57,12 +57,19 @@ Apple 平台的 Network framework 可按系统和硬件能力启用点对点 Wi-
 4. 选「用系统直接发送」时，AA4C 打开系统选择器；用户选定真实设备并完成系统确认。
 5. AA4C 只陈述它能证明的结果：引擎传输可报告校验完成；平台交付若只报告「已提交」，界面就不能写「对方已收到」。
 
-## M3 开工前必须验证
+## 五平台近场能力矩阵（S13 实测与系统 API 边界）
 
-近场能力决定近场路径怎么做，推翻不了核心设计，所以不放进 M0。
+以下矩阵明确记录各平台公开系统接口边界，运行时均以平台适配器探测结果为准，**「系统没有公开接口」也是有效结论**：
 
-- Android 真机：Wi-Fi Direct 或临时热点建立本地 IP 后，已安装的对端能走 QUIC；未安装的对端能按系统允许的步骤打开扫码收发页。
-- Apple 真机：列出各目标系统版本能用的点对点网络 API、权限和前后台限制；iOS 实现阶段不得沿用已废弃 API 作为新基线。
-- Windows、macOS、Linux、Android、iOS 逐一产出能力矩阵：本地 IP、建网、经典蓝牙、系统文件交付；「系统没有公开接口」也是有效结论。
-- 用假平台适配器测试能力在运行中消失、用户取消、权限拒绝、建立链路超时和只报告「已提交」的状态，不允许 panic 或误报送达。
-- 记录新增依赖与权限。平台 API 能完成时不引入跨平台无线框架，也不为一个条件性功能突破依赖预算。
+| 平台 | 共同局域网本地 IP | 无路由器本地建网 | 经典蓝牙 / BLE | 系统文件交付（`proximity.handoff`） | 关键系统权限与限制 |
+|---|---|---|---|---|---|
+| **Android (API 29–36)** | ✅ 标准 Wi-Fi / 以太网（需 `WifiManager.MulticastLock` 接收组播信标） | ✅ `WifiP2pManager`（Wi-Fi Direct 创建 P2P 组）与 `LocalOnlyHotspot`（Android 8+ 临时热点） | ⚠ 经典蓝牙公开 RFCOMM，BLE 不作大文件通道 | ✅ `Intent.ACTION_SEND` / `ACTION_SEND_MULTIPLE` + `FileProvider` 调起系统分享（含 Quick Share / 蓝牙发送） | API 33+ 须 `NEARBY_WIFI_DEVICES`；`LocalOnlyHotspot` 需位置/附近权限；系统分享仅返回已提交，不保证送达 |
+| **iOS / iPadOS (iOS 16+)** | ✅ 本地 Wi-Fi（需 `NSLocalNetworkUsageDescription` 与 Bonjour/组播授权） | ⚠ `Network.framework`（`includePeerToPeer = true`，AWDL 点对点 Wi-Fi，按硬件与系统支持；绝不沿用已废弃的多点旧 API 建网） | ⚠ 仅 BLE 引导/CoreBluetooth，不公开经典蓝牙 SPP/RFCOMM | ✅ `UIActivityViewController` 调起系统分享面板（含 AirDrop） | App 退到后台受系统限制，无法长期监听；`UIActivityViewController` 仅可获知提交/取消 |
+| **macOS** | ✅ 完整支持（Wi-Fi / 以太网 / Thunderbolt 桥接） | ⚠ `Network.framework` P2P（系统受控），无通用公开建热点 API | ⚠ 系统提供蓝牙共享但不作为第二文件协议 | ✅ `NSSharingServicePicker`（含 AirDrop，规划在桌面系统扩展中挂载） | 需本地网络访问权限 |
+| **Windows 10/11** | ✅ 完整支持（需 Windows 防火墙放行入站 UDP） | ⚠ WinRT `WiFiDirectAdvertisementPublisher` / 移动热点受无线网卡驱动与管理员/策略限制，运行时探测 | ⚠ 经典蓝牙 RFCOMM，不作为第二文件协议 | ✅ WinRT `DataTransferManager`（就近共享 / 系统分享） | 依赖无线网卡支持托管网络 / Wi-Fi Direct |
+| **Linux (桌面 / 无界面 NAS)** | ✅ 完整支持 | ❌ 无跨发行版统一无特权建网 API（按「系统无公开接口」处理，不强引未维护无线框架） | ❌ 无统一无特权系统交付面板 | ❌ 无通用桌面分享面板（`system_handoff` 隐藏） | 无界面与 Docker 默认仅提供局域网 AA4C QUIC 与 Web drop |
+
+## 验证结论（S13 落地）
+
+- 假平台适配器全场景测试（`crates/aa4c-engine/tests/proximity_adapter.rs`）已覆盖：拒绝 `"auto"`、严禁从加密 `aa4c_direct` 静默降级、能力在运行中消失返回 `unsupported`、Wi-Fi Direct 建链后复用 Web drop 扫码收发页、权限拒绝、用户取消、只报告「已提交（`delivered_verified: false`）」以及 MCP 不可替人执行 `proximity.handoff`（`needs_human`）。
+- 未引入任何跨平台无线框架依赖，`aa4c` 依赖预算维持 `91 / 130`。
