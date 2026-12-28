@@ -41,6 +41,10 @@ use zeroize::Zeroize;
 use crate::context::CallerContext;
 use crate::engine::CommandDispatcher;
 use crate::events::EventBus;
+use crate::proximity::{
+    DefaultHeadlessProximityAdapter, HandoffOutcome, LocalLinkKind, PreparedLocalLink,
+    ProximityPlatformAdapter,
+};
 use crate::relay_runtime::{
     handle_inbound_contact_invite, handle_inbound_relay_message, handle_inbound_share_redeem,
     limits_from_settings,
@@ -255,6 +259,7 @@ pub(crate) struct LiveRuntime {
     identity: Mutex<LocalIdentityRecord>,
     pub(crate) state: Mutex<LiveState>,
     pub(crate) events: Arc<EventBus>,
+    proximity_adapter: Mutex<Arc<dyn ProximityPlatformAdapter>>,
     dispatcher: OnceLock<Weak<CommandDispatcher>>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     seq: AtomicU64,
@@ -386,6 +391,7 @@ impl LiveRuntime {
             identity: Mutex::new(identity),
             state: Mutex::new(initial_state),
             events,
+            proximity_adapter: Mutex::new(Arc::new(DefaultHeadlessProximityAdapter)),
             dispatcher: OnceLock::new(),
             shutdown_tx,
             seq: AtomicU64::new(1),
@@ -1533,40 +1539,160 @@ impl LiveRuntime {
         }
     }
 
+    pub(crate) fn set_proximity_adapter(&self, adapter: Arc<dyn ProximityPlatformAdapter>) {
+        {
+            let mut slot = self
+                .proximity_adapter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *slot = adapter;
+        }
+        self.publish_proximity_routes_changed();
+    }
+
+    pub(crate) fn proximity_adapter(&self) -> Arc<dyn ProximityPlatformAdapter> {
+        let slot = self
+            .proximity_adapter
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(&*slot)
+    }
+
+    pub(crate) fn publish_proximity_routes_changed(&self) {
+        let routes = self.proximity_routes_json();
+        self.events.publish("proximity.routes_changed", routes);
+    }
+
     pub(crate) fn proximity_routes_json(&self) -> Value {
-        json!({
-            "routes": [
-                {
-                    "id": "aa4c_direct",
-                    "label_zh": "用 AA4C 接收",
-                    "available": true,
-                    "recommended": true,
-                    "requires_install": true,
-                    "human_step": false,
-                    "security": "AA4C 设备认证 + 端到端加密（支持续传与大文件）",
-                    "command": "send.files",
-                },
-                {
-                    "id": "web_drop",
-                    "label_zh": "扫码直接收（免安装）",
-                    "available": true,
-                    "recommended": false,
-                    "requires_install": false,
-                    "human_step": true,
-                    "security": WEBDROP_SECURITY_WARNING_ZH,
-                    "command": "webdrop.start",
-                },
-                {
-                    "id": "system_handoff",
-                    "label_zh": "用系统直接发送",
-                    "available": false,
-                    "recommended": false,
-                    "requires_install": false,
-                    "human_step": true,
-                    "unavailable_reason": "当前无界面引擎未挂载平台原生分享面板适配器（将在移动端与系统扩展阶段提供）",
-                }
-            ]
+        let caps = self.proximity_adapter().capabilities();
+        let aa4c_recommended = caps.lan_available;
+        let web_drop_recommended = !aa4c_recommended && caps.lan_available;
+        let mut routes = vec![
+            json!({
+                "id": "aa4c_direct",
+                "label_zh": "用 AA4C 接收",
+                "available": caps.lan_available,
+                "recommended": aa4c_recommended,
+                "requires_install": true,
+                "human_step": false,
+                "security": "AA4C 设备认证 + 端到端加密（支持续传与大文件）",
+                "command": "proximity.send",
+                "unavailable_reason": if caps.lan_available { Value::Null } else { json!("当前未连接到可用局域网或本地 IP 链路") },
+            }),
+            json!({
+                "id": "web_drop",
+                "label_zh": "扫码直接收（共同局域网，免安装）",
+                "available": caps.lan_available,
+                "recommended": web_drop_recommended,
+                "requires_install": false,
+                "human_step": true,
+                "security": WEBDROP_SECURITY_WARNING_ZH,
+                "command": "proximity.send",
+                "unavailable_reason": if caps.lan_available { Value::Null } else { json!("当前未连接到共同局域网；可尝试 Wi-Fi Direct 或临时热点建立本地链路") },
+            }),
+            json!({
+                "id": "web_drop_wifi_direct",
+                "label_zh": "扫码直接收（无路由器 · Wi-Fi Direct）",
+                "available": caps.wifi_direct_available,
+                "recommended": !caps.lan_available && caps.wifi_direct_available,
+                "requires_install": false,
+                "human_step": true,
+                "security": WEBDROP_SECURITY_WARNING_ZH,
+                "command": "proximity.send",
+                "unavailable_reason": if caps.wifi_direct_available { Value::Null } else { json!(caps.wifi_direct_reason.unwrap_or_else(|| "当前设备不支持 Wi-Fi Direct".to_string())) },
+            }),
+            json!({
+                "id": "web_drop_hotspot",
+                "label_zh": "扫码直接收（无路由器 · 临时本地热点）",
+                "available": caps.local_hotspot_available,
+                "recommended": !caps.lan_available && !caps.wifi_direct_available && caps.local_hotspot_available,
+                "requires_install": false,
+                "human_step": true,
+                "security": WEBDROP_SECURITY_WARNING_ZH,
+                "command": "proximity.send",
+                "unavailable_reason": if caps.local_hotspot_available { Value::Null } else { json!(caps.local_hotspot_reason.unwrap_or_else(|| "当前设备不支持临时本地热点".to_string())) },
+            }),
+            json!({
+                "id": "system_handoff",
+                "label_zh": caps.system_handoff_label.unwrap_or_else(|| "用系统直接发送".to_string()),
+                "available": caps.system_handoff_available,
+                "recommended": false,
+                "requires_install": false,
+                "human_step": true,
+                "security": "使用操作系统自带分享/近场配对与加密语义；AA4C 只记录已提交，不证明对方已收到",
+                "command": "proximity.handoff",
+                "unavailable_reason": if caps.system_handoff_available { Value::Null } else { json!(caps.system_handoff_reason.unwrap_or_else(|| "当前平台未提供系统分享面板适配器".to_string())) },
+            }),
+        ];
+        // 保持不可用原因字段干净：可用时移除 null 的 unavailable_reason。
+        for item in &mut routes {
+            if let Some(obj) = item.as_object_mut()
+                && obj.get("unavailable_reason").is_some_and(Value::is_null)
+            {
+                obj.remove("unavailable_reason");
+            }
+        }
+        json!({ "routes": routes })
+    }
+
+    pub(crate) fn prepare_proximity_local_link(
+        &self,
+        kind: LocalLinkKind,
+    ) -> Result<PreparedLocalLink, CommandError> {
+        let adapter = self.proximity_adapter();
+        let caps = adapter.capabilities();
+        let available = match kind {
+            LocalLinkKind::WifiDirect => caps.wifi_direct_available,
+            LocalLinkKind::LocalHotspot => caps.local_hotspot_available,
+        };
+        if !available {
+            return Err(CommandError::unsupported(
+                "所选无路由器本地链路当前不可用（可能已关闭或权限被撤销）",
+            ));
+        }
+        adapter.prepare_local_ip_link(kind).map_err(|reason| {
+            let lower = reason.to_ascii_lowercase();
+            if lower.contains("permission") || reason.contains("权限") {
+                CommandError::permission_denied(reason)
+            } else if lower.contains("cancel") || reason.contains("取消") {
+                CommandError::new(ErrorCode::Rejected, reason)
+            } else {
+                CommandError::new(ErrorCode::Unreachable, reason)
+            }
         })
+    }
+
+    pub(crate) fn run_proximity_handoff(&self, paths: &[PathBuf]) -> Result<Value, CommandError> {
+        let adapter = self.proximity_adapter();
+        let caps = adapter.capabilities();
+        if !caps.system_handoff_available {
+            return Err(CommandError::unsupported(
+                caps.system_handoff_reason
+                    .unwrap_or_else(|| "当前平台不支持系统直接发送".to_string()),
+            ));
+        }
+        match adapter.handoff_files(paths) {
+            HandoffOutcome::Submitted { detail } => Ok(json!({
+                "route_id": "system_handoff",
+                "status": "submitted",
+                "delivered_verified": false,
+                "files_count": paths.len(),
+                "detail": detail,
+                "notice": "已交给操作系统处理；AA4C 无法证明对方已收到，请以系统结果为准。",
+            })),
+            HandoffOutcome::Cancelled => Ok(json!({
+                "route_id": "system_handoff",
+                "status": "cancelled",
+                "delivered_verified": false,
+                "files_count": paths.len(),
+                "notice": "用户已取消系统发送。",
+            })),
+            HandoffOutcome::PermissionDenied { reason } => {
+                Err(CommandError::permission_denied(reason))
+            }
+            HandoffOutcome::Unsupported { reason } => Err(CommandError::unsupported(reason)),
+            HandoffOutcome::Failed { reason } => Err(CommandError::new(ErrorCode::Io, reason)),
+        }
     }
 
     pub(crate) fn next_transfer_id(&self) -> String {
