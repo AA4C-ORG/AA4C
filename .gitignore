@@ -1,3 +1,8 @@
 .DS_Store
 book/book/
 /target
+apps/aa4c-android/.gradle/
+apps/aa4c-android/local.properties
+apps/aa4c-android/**/build/
+apps/aa4c-android/app/src/main/jniLibs/
+apps/aa4c-android/app/src/main/java/uniffi/

@@ -8,12 +8,17 @@ mod engine;
 mod events;
 mod plugin_runtime;
 mod policy;
+mod proximity;
 mod relay_runtime;
 mod runtime;
 mod space_runtime;
 
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};
+pub use proximity::{
+    DefaultHeadlessProximityAdapter, HandoffOutcome, LocalLinkKind, PlatformProximityCapabilities,
+    PreparedLocalLink, ProximityPlatformAdapter,
+};
 pub use runtime::{
     EngineOptions, InboxItem, MyDeviceSummary, NearbyPeer, PendingInboxSummary, ServiceAuditRecord,
     TransferRecord, TunnelSummary,

@@ -303,6 +303,25 @@ impl Engine {
         live.add_contact(contact, secret)
     }
 
+    /// 挂载平台薄壳提供的近场交付适配器（Android / iOS / 桌面 / 测试假适配器），并广播 `proximity.routes_changed`。
+    pub fn set_proximity_adapter(
+        &self,
+        adapter: Arc<dyn crate::proximity::ProximityPlatformAdapter>,
+    ) -> Result<(), CommandError> {
+        let Some(live) = self.session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.set_proximity_adapter(adapter);
+        Ok(())
+    }
+
+    /// 通知引擎平台近场能力已变化，立即发布 `proximity.routes_changed` 事件。
+    pub fn notify_proximity_routes_changed(&self) {
+        if let Some(live) = self.session.live() {
+            live.publish_proximity_routes_changed();
+        }
+    }
+
     /// 标准输入输出直连目标我的设备的指定服务（供 `aa4c connect` 作 SSH `ProxyCommand`）。
     pub fn connect_stdio(&self, device: &str, service: &str) -> Result<(), CommandError> {
         let Some(live) = self.session.live() else {
