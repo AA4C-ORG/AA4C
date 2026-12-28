@@ -1,6 +1,6 @@
 //! 引擎持久化运行时：管理 `tokio` 执行器、身份与状态库、QUIC 监听、附近设备表、收件箱、传输与跨设备调用。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
@@ -231,6 +231,7 @@ pub(crate) struct LiveState {
     webdrop_sessions: BTreeMap<String, WebDropHandle>,
     pub(crate) pending_space_invites: BTreeMap<String, PendingSpaceInvite>,
     pub(crate) known_member_devices: BTreeMap<PublicKey, Vec<(PublicKey, SocketAddr)>>,
+    pub(crate) plugin_notify_windows: BTreeMap<String, VecDeque<u64>>,
 }
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
@@ -2393,6 +2394,11 @@ async fn handle_inbound_send(
                     "bytes_transferred": outcome.bytes_transferred,
                     "resumed_bytes": outcome.resumed_bytes,
                 }),
+            );
+            live.run_on_receive_plugins(
+                &outcome.files_received,
+                &peer_device.fingerprint().short_hex(),
+                relation_label,
             );
         }
         Err(aa4c_files::FilesError::Rejected(reason)) => {
