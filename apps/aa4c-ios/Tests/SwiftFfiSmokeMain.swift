@@ -1,0 +1,107 @@
+import Foundation
+
+/// S15 Swift → UniFFI → Rust 真实编译与端到端冒烟验证程序。
+///
+/// 验证内容：
+/// 1. `Aa4cEngineController` + `IosProximityBridge` + UniFFI 生成的 `aa4c_mobile.swift` 在 Swift 6 下完整编译链接；
+/// 2. `MobileEngine.startIos` 启动真实 Rust 引擎，校验 `remote_target_enabled == false`；
+/// 3. 校验 iOS 尝试 `services.publish` 被引擎拒绝为 `unsupported`；
+/// 4. 校验 `proximity.handoff` 回调 Swift 平台桥并返回 `submitted` + `delivered_verified == false`；
+/// 5. 校验 `handleEnterBackground()` / `handleEnterForeground()` 正确触发 `lifecycle.background` / `lifecycle.foreground` 事件并优雅关停。
+@main
+struct SwiftFfiSmokeMain {
+    static func main() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("aa4c-swift-smoke-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let sampleFile = tmp.appendingPathComponent("trip-photo.jpg")
+        try Data("swift-ffi-smoke-photo".utf8).write(to: sampleFile)
+
+        final class Collector: @unchecked Sendable {
+            let lock = NSLock()
+            var handedOffCount = 0
+            var events: [String] = []
+        }
+        let collector = Collector()
+
+        let bridge = IosProximityBridge(
+            initialLanAvailable: true,
+            systemHandoffAvailable: true,
+            handoffPresenter: { urls in
+                collector.lock.lock()
+                collector.handedOffCount += urls.count
+                collector.lock.unlock()
+                return .submitted(detail: "Mock UIActivityViewController presented (\(urls.count) files)")
+            }
+        )
+
+        let controller = try Aa4cEngineController(
+            dataDir: tmp.appendingPathComponent("data", isDirectory: true),
+            saveDir: tmp.appendingPathComponent("inbox", isDirectory: true),
+            deviceName: "iPhone-Smoke",
+            proximityBridge: bridge
+        )
+        defer { controller.shutdown() }
+
+        controller.setEventObserver { ev in
+            collector.lock.lock()
+            collector.events.append(ev.kind)
+            collector.lock.unlock()
+        }
+
+        // 1. 命令注册表完整可读且包含 S15 新增的 send.queue 命令。
+        let cmdsJson = try controller.commandsJson()
+        precondition(cmdsJson.contains("\"send.queue\""), "missing send.queue command")
+        precondition(cmdsJson.contains("\"proximity.handoff\""), "missing proximity.handoff command")
+
+        // 2. status.show 必须诚实报告 remote_target_enabled = false。
+        let statusJson = try controller.runCommand("status.show")
+        let statusObj = try JSONSerialization.jsonObject(with: Data(statusJson.utf8)) as? [String: Any]
+        precondition((statusObj?["remote_target_enabled"] as? Bool) == false, "iOS must disable remote_target_enabled")
+
+        // 3. services.publish 必须被拒绝为 unsupported。
+        var rejectedUnsupported = false
+        do {
+            _ = try controller.runCommand(
+                "services.publish",
+                params: ["name": "ssh", "target_addr": "127.0.0.1:22"]
+            )
+        } catch let MobileError.CommandFailed(code, _, _, _) {
+            rejectedUnsupported = (code == "unsupported")
+        }
+        precondition(rejectedUnsupported, "iOS must reject services.publish with unsupported")
+
+        // 4. proximity.handoff 经 Swift 桥回调且绝不伪造送达。
+        let handoffJson = try controller.runCommand(
+            "proximity.handoff",
+            params: ["paths": [sampleFile.path]]
+        )
+        let handoffObj = try JSONSerialization.jsonObject(with: Data(handoffJson.utf8)) as? [String: Any]
+        precondition((handoffObj?["status"] as? String) == "submitted", "expected submitted status")
+        precondition((handoffObj?["delivered_verified"] as? Bool) == false, "must not fake delivery verification")
+        collector.lock.lock()
+        let handed = collector.handedOffCount
+        collector.lock.unlock()
+        precondition(handed == 1, "expected handoff presenter called once")
+
+        // 5. 前后台生命周期事件完整送达 Swift 监听者。
+        _ = controller.handleEnterBackground()
+        _ = controller.handleEnterForeground()
+
+        let deadline = Date().addingTimeInterval(2.0)
+        var sawBoth = false
+        while Date() < deadline {
+            collector.lock.lock()
+            sawBoth = collector.events.contains("lifecycle.background")
+                && collector.events.contains("lifecycle.foreground")
+            collector.lock.unlock()
+            if sawBoth { break }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        precondition(sawBoth, "expected lifecycle.background and lifecycle.foreground events in Swift")
+
+        print("Swift FFI smoke passed: iOS engine started, remote target disabled, AirDrop handoff & lifecycle verified.")
+    }
+}

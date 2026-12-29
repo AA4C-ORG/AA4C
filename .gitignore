@@ -6,3 +6,6 @@ apps/aa4c-android/local.properties
 apps/aa4c-android/**/build/
 apps/aa4c-android/app/src/main/jniLibs/
 apps/aa4c-android/app/src/main/java/uniffi/
+apps/aa4c-ios/Generated/
+apps/aa4c-ios/AA4CMobileFFI.xcframework/
+apps/aa4c-ios/.build/

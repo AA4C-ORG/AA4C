@@ -20,7 +20,7 @@ pub use proximity::{
     PreparedLocalLink, ProximityPlatformAdapter,
 };
 pub use runtime::{
-    EngineOptions, InboxItem, MyDeviceSummary, NearbyPeer, PendingInboxSummary, ServiceAuditRecord,
-    TransferRecord, TunnelSummary,
+    EngineOptions, InboxItem, MyDeviceSummary, NearbyPeer, PendingInboxSummary, QueuedSendSummary,
+    ServiceAuditRecord, TransferRecord, TunnelSummary,
 };
 pub use space_runtime::PendingSpaceInvite;

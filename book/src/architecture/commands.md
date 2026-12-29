@@ -60,7 +60,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 | `nearby` | `nearby.list` | — | `nearby.receive_mode.set` |
 | `proximity` | `proximity.routes` | `proximity.send`、`proximity.handoff` | — |
 | `contacts` | `contacts.list` | `contacts.rename` | `contacts.add.qr`、`contacts.invite.create`、`contacts.invite.accept`、`contacts.invite.approve`、`contacts.remove`、`contacts.settings.set` |
-| `send` | — | `send.files`、`send.text`、`send.cancel`、`send.retry` | — |
+| `send` | `send.queue.list` | `send.files`、`send.text`、`send.cancel`、`send.queue`、`send.queue.flush`、`send.queue.cancel` | — |
 | `inbox` | `inbox.list` | `inbox.accept`（已有关系）、`inbox.reject`、`inbox.open` | `inbox.accept_stranger` |
 | `transfers` | `transfers.list`、`transfers.show` | — | — |
 | `share` | `share.list` | `share.create`、`share.revoke` | `share.accept` |
@@ -100,7 +100,8 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 事件是引擎推送的 JSON 对象，`{"type": "transfer.progress", "at": …, "data": {…}}`。主要类型：
 
 `nearby.changed`、`proximity.routes_changed`、`device.reachability`（含档位与失败原因）、`inbox.request`、`transfer.progress`、`transfer.done`、
-`transfer.failed`、`contact.request`（有人兑现我的邀请，等我确认）、`contact.added`、`space.invite`、`space.changed`、`folder.changed`、
+`transfer.failed`、`send.queued`、`send.queue_delivered`、`send.queue_retry_deferred`、`send.queue_cancelled`、`lifecycle.background`、`lifecycle.foreground`、
+`contact.request`（有人兑现我的邀请，等我确认）、`contact.added`、`space.invite`、`space.changed`、`folder.changed`、
 `relay.status`、`tunnel.changed`、`plugin.notify`。
 
 外壳订阅事件来刷新界面；CLI 用 `aa4c events` 输出为 NDJSON；MCP 以通知或资源的形式提供。

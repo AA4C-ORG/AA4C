@@ -249,7 +249,7 @@ impl fmt::Debug for MobileEngine {
 
 #[uniffi::export]
 impl MobileEngine {
-    /// 启动内嵌 Rust 引擎并挂载平台近场适配器。
+    /// 启动内嵌 Rust 引擎并挂载平台近场适配器（通用/Android 模式，允许发布本机远程服务）。
     #[uniffi::constructor]
     pub fn start(
         data_dir: String,
@@ -257,23 +257,28 @@ impl MobileEngine {
         save_dir: Option<String>,
         bridge: Option<Box<dyn MobilePlatformBridge>>,
     ) -> Result<Arc<Self>, MobileError> {
-        let mut opts = EngineOptions::new(PathBuf::from(data_dir)).with_device_name(device_name);
-        if let Some(dir) = save_dir
-            && !dir.trim().is_empty()
-        {
-            opts = opts.with_save_dir(PathBuf::from(dir));
-        }
-        let engine =
-            Engine::start(opts).map_err(|e| MobileError::EngineInit { message: e.message })?;
-        let adapter = Arc::new(BridgedProximityAdapter::new(bridge));
-        engine
-            .set_proximity_adapter(adapter.clone())
-            .map_err(|e| MobileError::EngineInit { message: e.message })?;
-        Ok(Arc::new(Self {
-            engine,
-            adapter,
-            stopped: Arc::new(AtomicBool::new(false)),
-        }))
+        Self::start_internal(data_dir, device_name, save_dir, true, bridge)
+    }
+
+    /// 以 iOS 模式启动内嵌 Rust 引擎：显式禁用远程服务发布（只作前台发起端，S15 / 结项 #15）。
+    #[uniffi::constructor]
+    pub fn start_ios(
+        data_dir: String,
+        device_name: String,
+        save_dir: Option<String>,
+        bridge: Option<Box<dyn MobilePlatformBridge>>,
+    ) -> Result<Arc<Self>, MobileError> {
+        Self::start_internal(data_dir, device_name, save_dir, false, bridge)
+    }
+
+    /// 移动端切入后台时由薄壳调用：主动关闭前台临时本地转发隧道并发出 `lifecycle.background` 事件。
+    pub fn enter_background(&self) -> u32 {
+        u32::try_from(self.engine.enter_background()).unwrap_or(u32::MAX)
+    }
+
+    /// 移动端回到前台时由薄壳调用：发出 `lifecycle.foreground` 事件并触发积压队列自动重投。
+    pub fn enter_foreground(&self) -> u32 {
+        u32::try_from(self.engine.enter_foreground()).unwrap_or(u32::MAX)
     }
 
     /// 返回全部已注册命令描述的 JSON 数组（与 `aa4c commands --json` 同一份真源）。
@@ -340,5 +345,35 @@ impl MobileEngine {
     pub fn shutdown(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         self.engine.shutdown();
+    }
+}
+
+impl MobileEngine {
+    fn start_internal(
+        data_dir: String,
+        device_name: String,
+        save_dir: Option<String>,
+        remote_target_enabled: bool,
+        bridge: Option<Box<dyn MobilePlatformBridge>>,
+    ) -> Result<Arc<Self>, MobileError> {
+        let mut opts = EngineOptions::new(PathBuf::from(data_dir))
+            .with_device_name(device_name)
+            .with_remote_target_enabled(remote_target_enabled);
+        if let Some(dir) = save_dir
+            && !dir.trim().is_empty()
+        {
+            opts = opts.with_save_dir(PathBuf::from(dir));
+        }
+        let engine =
+            Engine::start(opts).map_err(|e| MobileError::EngineInit { message: e.message })?;
+        let adapter = Arc::new(BridgedProximityAdapter::new(bridge));
+        engine
+            .set_proximity_adapter(adapter.clone())
+            .map_err(|e| MobileError::EngineInit { message: e.message })?;
+        Ok(Arc::new(Self {
+            engine,
+            adapter,
+            stopped: Arc::new(AtomicBool::new(false)),
+        }))
     }
 }

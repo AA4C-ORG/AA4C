@@ -1,0 +1,43 @@
+name: AA4C
+options:
+  bundleIdPrefix: com.aa4c
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+targets:
+  AA4C:
+    type: application
+    platform: iOS
+    sources:
+      - path: Generated/aa4c_mobile.swift
+      - path: Sources/AA4CCore
+      - path: Sources/AA4CApp
+    info:
+      path: App/Info.plist
+    entitlements:
+      path: App/AA4C.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aa4c.ios
+        SWIFT_VERSION: "6.0"
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Generated"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/Generated"
+        OTHER_LDFLAGS: "-lc++"
+    dependencies:
+      - framework: AA4CMobileFFI.xcframework
+      - target: AA4CShareExtension
+
+  AA4CShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShareExtension/ShareViewController.swift
+    info:
+      path: ShareExtension/Info.plist
+    entitlements:
+      path: App/AA4C.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aa4c.ios.share
+        SWIFT_VERSION: "6.0"
