@@ -369,8 +369,9 @@ impl MobileEngine {
         remote_target_enabled: bool,
         bridge: Option<Box<dyn MobilePlatformBridge>>,
     ) -> Result<Arc<Self>, MobileError> {
-        // 移动端真实外壳默认使用非回环监听并启用局域网组播信标发现（P0-1）。
+        // 移动端真实外壳默认使用非回环监听并启用局域网组播信标发现（P0-1）；App 沙箱内无需本地 IPC 监听。
         let mut opts = EngineOptions::for_shell(PathBuf::from(data_dir))
+            .with_ipc(false)
             .with_device_name(device_name)
             .with_remote_target_enabled(remote_target_enabled);
         if let Some(dir) = save_dir

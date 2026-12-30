@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
-use aa4c_engine::{CallerContext, Engine};
+use aa4c_engine::{CallerContext, Engine, EngineClient};
 use aa4c_types::{CommandError, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -291,9 +291,9 @@ impl Default for DesktopViewModel {
     }
 }
 
-/// 桌面外壳控制器：持有引擎引用、事件订阅与视图模型，所有业务操作一律走命令注册表。
+/// 桌面外壳控制器：持有统一引擎客户端（本地宿主或 IPC 远程连接）、事件订阅与视图模型，所有业务操作一律走命令注册表。
 pub struct DesktopController {
-    engine: Arc<Engine>,
+    client: Arc<EngineClient>,
     events_rx: Receiver<Event>,
     pub vm: DesktopViewModel,
 }
@@ -303,15 +303,24 @@ impl std::fmt::Debug for DesktopController {
         f.debug_struct("DesktopController")
             .field("active_page", &self.vm.active_page)
             .field("device_name", &self.vm.device_name)
+            .field("remote_ipc", &self.client.is_remote())
             .finish_non_exhaustive()
     }
 }
 
 impl DesktopController {
     pub fn new(engine: Arc<Engine>) -> Self {
-        let events_rx = engine.subscribe();
+        let client = Arc::new(EngineClient::from_local(engine, CallerContext::ui(true)));
+        Self::from_client(client)
+    }
+
+    pub fn from_client(client: Arc<EngineClient>) -> Self {
+        let events_rx = client.subscribe().unwrap_or_else(|_| {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            rx
+        });
         let mut controller = Self {
-            engine,
+            client,
             events_rx,
             vm: DesktopViewModel::default(),
         };
@@ -322,8 +331,7 @@ impl DesktopController {
 
     /// 通过引擎命令注册表执行一个桌面动作（唯一业务入口）。
     pub fn invoke(&mut self, action: DesktopAction, params: Value) -> Result<Value, CommandError> {
-        let ctx = CallerContext::ui(true);
-        let res = self.engine.run(&ctx, action.command_id(), params);
+        let res = self.client.run(action.command_id(), params);
         if let Err(ref err) = res {
             self.vm.banner = Some(FeedbackBanner {
                 kind: BannerKind::Error,
@@ -411,19 +419,17 @@ impl DesktopController {
 
     /// 刷新全部四个页面所需快照（全部走只读命令）。
     pub fn refresh_all(&mut self) {
-        let ctx = CallerContext::ui(true);
-
-        if let Ok(status) =
-            self.engine
-                .run(&ctx, DesktopAction::RefreshStatus.command_id(), json!({}))
+        if let Ok(status) = self
+            .client
+            .run(DesktopAction::RefreshStatus.command_id(), json!({}))
             && let Some(mode) = status.get("receive_mode").and_then(Value::as_str)
         {
             self.vm.receive_mode = mode.to_string();
         }
 
         if let Ok(cfg) = self
-            .engine
-            .run(&ctx, DesktopAction::RefreshConfig.command_id(), json!({}))
+            .client
+            .run(DesktopAction::RefreshConfig.command_id(), json!({}))
         {
             if let Some(name) = cfg
                 .get("me")
@@ -450,8 +456,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListDevices.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListDevices.command_id(), json!({}))
             && let Some(arr) = val.get("devices").and_then(Value::as_array)
         {
             self.vm.devices = arr
@@ -496,8 +502,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListContacts.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListContacts.command_id(), json!({}))
             && let Some(arr) = val.get("contacts").and_then(Value::as_array)
         {
             self.vm.contacts = arr
@@ -518,8 +524,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListNearby.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListNearby.command_id(), json!({}))
             && let Some(arr) = val.get("peers").and_then(Value::as_array)
         {
             self.vm.nearby = arr
@@ -534,8 +540,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListInbox.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListInbox.command_id(), json!({}))
         {
             if let Some(arr) = val.get("pending").and_then(Value::as_array) {
                 self.vm.pending_inbox = arr
@@ -565,8 +571,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListTransfers.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListTransfers.command_id(), json!({}))
             && let Some(arr) = val.get("transfers").and_then(Value::as_array)
         {
             self.vm.transfers = arr
@@ -586,8 +592,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListServices.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListServices.command_id(), json!({}))
             && let Some(arr) = val.get("services").and_then(Value::as_array)
         {
             self.vm.services = arr
@@ -604,8 +610,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListTunnels.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListTunnels.command_id(), json!({}))
             && let Some(arr) = val.get("tunnels").and_then(Value::as_array)
         {
             self.vm.tunnels = arr
@@ -620,8 +626,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::RelayStatus.command_id(), json!({}))
+            .client
+            .run(DesktopAction::RelayStatus.command_id(), json!({}))
         {
             self.vm.relay = RelayVm {
                 enabled: val.get("enabled").and_then(Value::as_bool).unwrap_or(false),
@@ -652,8 +658,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListSpaces.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListSpaces.command_id(), json!({}))
         {
             if let Some(arr) = val.get("spaces").and_then(Value::as_array) {
                 self.vm.spaces = arr
@@ -695,8 +701,8 @@ impl DesktopController {
         }
 
         if let Ok(val) = self
-            .engine
-            .run(&ctx, DesktopAction::ListFolders.command_id(), json!({}))
+            .client
+            .run(DesktopAction::ListFolders.command_id(), json!({}))
             && let Some(arr) = val.get("folders").and_then(Value::as_array)
         {
             self.vm.folders = arr

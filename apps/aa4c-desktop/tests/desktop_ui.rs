@@ -208,3 +208,56 @@ fn offscreen_renders_all_four_pages_as_valid_non_blank_pngs() {
 
     engine.shutdown();
 }
+
+#[test]
+fn desktop_controller_shares_resident_engine_over_local_ipc_without_stopping_host() {
+    use aa4c_desktop::DesktopAction;
+    use aa4c_engine::{EngineClient, IpcSessionConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let host = Engine::start(
+        EngineOptions::new(dir.path())
+            .with_device_name("常驻宿主 Mac")
+            .with_ipc(true),
+    )
+    .unwrap();
+
+    let remote_client = Arc::new(
+        EngineClient::connect_or_start(EngineOptions::new(dir.path()), IpcSessionConfig::ui(true))
+            .unwrap(),
+    );
+    assert!(remote_client.is_remote());
+
+    let mut controller = DesktopController::from_client(Arc::clone(&remote_client));
+    assert_eq!(controller.vm.device_name, "常驻宿主 Mac");
+
+    // 桌面经由本地 IPC 创建空间，宿主引擎应立即看到该空间。
+    controller
+        .invoke(DesktopAction::CreateSpace, json!({"name": "桌面共享空间"}))
+        .unwrap();
+    controller.refresh_all();
+    assert!(
+        controller
+            .vm
+            .spaces
+            .iter()
+            .any(|s| s.name == "桌面共享空间")
+    );
+
+    // 关闭桌面控制器与 IPC 客户端，宿主引擎继续在线。
+    drop(controller);
+    remote_client.shutdown();
+    drop(remote_client);
+
+    let spaces = host
+        .run(&CallerContext::cli(), "spaces.list", json!({}))
+        .unwrap();
+    assert!(
+        spaces["spaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "桌面共享空间")
+    );
+    host.shutdown();
+}

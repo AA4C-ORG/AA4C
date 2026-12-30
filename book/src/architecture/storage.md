@@ -19,8 +19,8 @@
 ```text
 config.toml        人类可读的配置（引擎启动时校验；运行时通过 config 命令修改）
 state.redb         状态库
-engine.lock        单实例锁
-engine.sock        本地 IPC（Unix）
+engine.ipc.json    本地 IPC 端点描述与一次性随机鉴权令牌（0600，宿主退出时自动清理）
+engine.sock        本地 IPC（Unix Domain Socket，0600；Windows 或超长路径自动回退 127.0.0.1 回环 TCP）
 plugins/           已安装的插件（.wasm + manifest）
 logs/              日志（不含私钥、文件内容、完整公钥、口令）
 ```
