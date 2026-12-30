@@ -241,19 +241,25 @@ pub(crate) fn spawn_lan_discovery(
                                     };
                                     let peer_addr = SocketAddr::new(src.ip(), card.port);
                                     let (relation, display_name) = if slot_id == MY_DEVICES_SECRET_SLOT_ID {
-                                        let known_name = live
+                                        // P1-01 安全防御：仅允许本地已核实且未吊销的「我的设备」进入 my_device 列表；
+                                        // 未加入、记录缺失或已吊销的设备绝不按信标自动信任或构造自有设备显示名。
+                                        let Some(verified_dev) = live
                                             .list_my_devices()
                                             .into_iter()
-                                            .find(|d| d.device_hex == dev_pub.to_hex())
-                                            .map(|d| d.name)
-                                            .unwrap_or_else(|| format!("我的设备 {}", dev_pub.fingerprint().short_hex()));
-                                        ("my_device".to_string(), known_name)
+                                            .find(|d| {
+                                                !d.is_self
+                                                    && !d.revoked
+                                                    && d.device_hex == dev_pub.to_hex()
+                                            })
+                                        else {
+                                            continue;
+                                        };
+                                        ("my_device".to_string(), verified_dev.name)
                                     } else {
-                                        let remark = slot_contacts
-                                            .get(&slot_id)
-                                            .map(|(_, r)| r.clone())
-                                            .unwrap_or_else(|| dev_pub.fingerprint().short_hex());
-                                        ("contact".to_string(), remark)
+                                        let Some((_, remark)) = slot_contacts.get(&slot_id) else {
+                                            continue;
+                                        };
+                                        ("contact".to_string(), remark.clone())
                                     };
                                     live.observe_discovered_nearby(NearbyPeer {
                                         device_hex: dev_pub.to_hex(),

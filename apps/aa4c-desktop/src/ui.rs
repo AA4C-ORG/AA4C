@@ -210,7 +210,8 @@ impl DesktopApp {
 
                 ui.add_space(18.0);
                 let pending_count = self.controller.vm.pending_inbox.len()
-                    + self.controller.vm.pending_contact_requests.len();
+                    + self.controller.vm.pending_contact_requests.len()
+                    + self.controller.vm.pending_device_joins.len();
                 for page in [
                     NavPage::Home,
                     NavPage::Inbox,
@@ -779,6 +780,70 @@ impl DesktopApp {
     }
 
     fn render_inbox_page(&mut self, ui: &mut Ui) {
+        let pending_joins = self.controller.vm.pending_device_joins.clone();
+        if !pending_joins.is_empty() {
+            section_header(
+                ui,
+                "待确认的设备入组请求",
+                "请核对对方主设备名与 6 位核对码完全一致后再同意加入",
+            );
+            for req in pending_joins {
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "主设备「{}」（{}）邀请本机加入我的设备",
+                                        req.inviter_name, req.inviter_device_fingerprint
+                                    ))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                badge(ui, "需核对确认", BADGE_AMBER_BG, BADGE_AMBER_FG);
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "核对码：{}   {}",
+                                    req.safety_digits, req.safety_symbols
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(ACCENT_BLUE),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "对方身份指纹：{} · 同意后将切换为同一身份并签发独立设备证书。",
+                                    req.inviter_person_fingerprint
+                                ))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("拒绝").clicked() {
+                                let _ = self
+                                    .controller
+                                    .confirm_device_join_request(&req.approval_id, false);
+                            }
+                            let ok_btn = Button::new(
+                                RichText::new("同意加入").strong().color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE);
+                            if ui.add(ok_btn).clicked() {
+                                let _ = self
+                                    .controller
+                                    .confirm_device_join_request(&req.approval_id, true);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+            ui.add_space(10.0);
+        }
+
         let pending_contacts = self.controller.vm.pending_contact_requests.clone();
         if !pending_contacts.is_empty() {
             section_header(
@@ -1522,6 +1587,131 @@ impl DesktopApp {
                                 .clicked()
                             {
                                 self.controller.clear_share_preview();
+                            }
+                        });
+                    });
+            }
+        });
+
+        ui.add_space(12.0);
+
+        // 3.5 加入我的其他设备（双端核对码，不复制私钥）
+        card_frame(ui, |ui| {
+            ui.label(
+                RichText::new("加入我的其他设备（不复制私钥）")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(
+                    "新设备点「生成 5 分钟加入码」，在已有主设备粘贴预览并核对 6 位核对码，双端确认后即可免确认互传。",
+                )
+                .size(12.0)
+                .color(TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("我是新设备：生成 5 分钟加入码").clicked() {
+                    let _ = self.controller.generate_device_join_code();
+                }
+                if let Some(short) = &self.controller.vm.last_generated_join_short_code {
+                    badge(
+                        ui,
+                        &format!("核对短码 {short}"),
+                        ACCENT_BLUE_SOFT,
+                        ACCENT_BLUE,
+                    );
+                }
+            });
+            if let Some(mut code_copy) = self.controller.vm.last_generated_join_code.clone() {
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut code_copy)
+                        .desired_width(480.0)
+                        .interactive(true),
+                );
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(
+                        &mut self.controller.vm.draft_device_join_code_input,
+                    )
+                    .desired_width(360.0)
+                    .hint_text("主设备在此粘贴新设备加入码 aa4c://join#…"),
+                );
+                if ui
+                    .add_enabled(
+                        !self.controller.vm.async_link_busy,
+                        Button::new("离线预览加入码"),
+                    )
+                    .clicked()
+                {
+                    let code = self.controller.vm.draft_device_join_code_input.clone();
+                    let _ = self.controller.preview_device_join_code(&code);
+                }
+            });
+            if let Some(preview) = self.controller.vm.device_join_preview.clone() {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "新设备：{}（{} · 指纹 {}）",
+                                preview.new_device_name,
+                                preview.new_device_platform,
+                                preview.new_device_fingerprint
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "核对码：{}   {}",
+                                preview.safety_digits, preview.safety_symbols
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(ACCENT_BLUE),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let ok_btn = Button::new(
+                                RichText::new(if self.controller.vm.async_link_busy {
+                                    "等待新设备确认中…"
+                                } else {
+                                    "确认加入我的设备"
+                                })
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE);
+                            if ui
+                                .add_enabled(
+                                    !preview.expired
+                                        && !preview.is_self
+                                        && !self.controller.vm.async_link_busy,
+                                    ok_btn,
+                                )
+                                .clicked()
+                            {
+                                self.controller.submit_previewed_device_join_async();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.controller.vm.async_link_busy,
+                                    Button::new("取消"),
+                                )
+                                .clicked()
+                            {
+                                self.controller.clear_device_join_preview();
                             }
                         });
                     });

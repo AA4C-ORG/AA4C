@@ -57,7 +57,7 @@ use crate::space_runtime::{
 };
 
 const SECRET_SLOT_DEVICE_KEY: &str = "device_key";
-const SECRET_SLOT_IDENTITY_ROOT: &str = "identity_root";
+pub(crate) const SECRET_SLOT_IDENTITY_ROOT: &str = "identity_root";
 
 /// 启动运行中引擎所需的配置项。
 #[derive(Debug, Clone)]
@@ -252,10 +252,10 @@ pub struct ServiceAuditRecord {
     pub bytes_out: u64,
 }
 
-struct ActiveInboundTunnel {
-    peer_device: PublicKey,
+pub(crate) struct ActiveInboundTunnel {
+    pub(crate) peer_device: PublicKey,
     service: String,
-    cancel_tx: watch::Sender<bool>,
+    pub(crate) cancel_tx: watch::Sender<bool>,
 }
 
 impl fmt::Debug for ActiveInboundTunnel {
@@ -326,9 +326,9 @@ impl fmt::Debug for PendingContactRequest {
     }
 }
 
-struct QueuedSendEntry {
-    summary: QueuedSendSummary,
-    peer_key: PublicKey,
+pub(crate) struct QueuedSendEntry {
+    pub(crate) summary: QueuedSendSummary,
+    pub(crate) peer_key: PublicKey,
     plan: Option<SendPlan>,
     /// 非受限主机路径列表（`Some` 表示可跨重启恢复并重投前重新构建 `SendPlan`；受限会话为 `None` 不持久化）。
     persist_host_paths: Option<Vec<String>>,
@@ -352,16 +352,19 @@ pub(crate) struct LiveState {
     pub(crate) my_devices: BTreeMap<String, MyDeviceSummary>,
     pub(crate) transfers: BTreeMap<String, TransferRecord>,
     pub(crate) cancel_handles: BTreeMap<String, CancelHandle>,
-    send_queue: BTreeMap<String, QueuedSendEntry>,
+    pub(crate) send_queue: BTreeMap<String, QueuedSendEntry>,
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
     pub(crate) pending_contact_requests: BTreeMap<String, PendingContactRequest>,
+    pub(crate) active_join_ticket: Option<crate::device_join::ActiveJoinTicket>,
+    pub(crate) pending_device_join_requests:
+        BTreeMap<String, crate::device_join::PendingDeviceJoinRequest>,
     pub(crate) in_flight_invites: BTreeSet<String>,
     pub(crate) in_flight_shares: BTreeSet<String>,
     /// 已成功向对端传输但本地核销落盘失败的一次性取件链接集合（禁止回退为可取，防重复交付 P0-05）。
     pub(crate) delivered_unfinalized_shares: BTreeSet<String>,
     pub(crate) inbox_history: Vec<InboxItem>,
     pub(crate) gate: InboxGate,
-    inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
+    pub(crate) inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
     outbound_tunnels: BTreeMap<String, ActiveOutboundTunnel>,
     service_audits: Vec<ServiceAuditRecord>,
     pub(crate) peer_tiers: BTreeMap<PublicKey, ConnectionTier>,
@@ -386,14 +389,14 @@ pub(crate) struct LiveRuntime {
     pub(crate) relay_bridges: Mutex<Vec<RelayClientBridge>>,
     pub(crate) relay_tcp_guards: Mutex<Vec<RelayTcpBridgeGuard>>,
     pub(crate) local_addr: SocketAddr,
-    data_dir: PathBuf,
+    pub(crate) data_dir: PathBuf,
     config_path: PathBuf,
     save_dir: PathBuf,
     pub(crate) save_root: Arc<GrantedRoot>,
-    secrets: FileSecretStore,
+    pub(crate) secrets: FileSecretStore,
     pub(crate) store: Mutex<StateStore>,
     config: Mutex<AppConfig>,
-    identity: Mutex<LocalIdentityRecord>,
+    pub(crate) identity: Mutex<LocalIdentityRecord>,
     pub(crate) state: Mutex<LiveState>,
     pub(crate) events: Arc<EventBus>,
     proximity_adapter: Mutex<Arc<dyn ProximityPlatformAdapter>>,
@@ -833,9 +836,10 @@ impl LiveRuntime {
         Ok((id, cert))
     }
 
-    /// 吊销我的一台设备：普通设备由单台主设备立即吊销；≥2 台主设备时吊销主设备须恢复码（或 2-of-N 联签）。
+    /// 吊销我的一台设备：普通设备由单台主设备立即吊销；≥2 台主设备时吊销主设备须恢复码（或 2-of-N 联签），
+    /// 并立即清理未发队列、切断活跃通道并广播 `identity.sync`（P1-01 / ADR 0021）。
     pub(crate) fn revoke_my_device(
-        &self,
+        self: &Arc<Self>,
         target_device: PublicKey,
         reason: &str,
         recovery_code: Option<&str>,
@@ -900,20 +904,8 @@ impl LiveRuntime {
                 .record_revocation(&rev)
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         }
-        {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(dev) = state.my_devices.get_mut(&target_device.to_hex()) {
-                dev.revoked = true;
-            }
-            // 吊销立即断开该设备所有活跃的远程访问转发与中转 circuit（ADR 0017 / relay.md）。
-            for active in state.inbound_tunnels.values() {
-                if active.peer_device == target_device {
-                    let _ = active.cancel_tx.send(true);
-                }
-            }
-        }
-        let _ = self.persist_my_devices();
-        self.relay_server.revoke_device(target_device);
+        self.purge_revoked_device_state(target_device);
+        self.broadcast_identity_sync(None);
         Ok(rev)
     }
 
@@ -1414,24 +1406,31 @@ impl LiveRuntime {
 
     pub(crate) fn classify_nearby_device_relation(&self, device: &PublicKey) -> String {
         let hex = device.to_hex();
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard
-            .my_devices
-            .get(&hex)
-            .is_some_and(|d| !d.is_self && !d.revoked)
-        {
-            return "my_device".to_string();
-        }
-        for (person, devs) in &guard.known_member_devices {
-            if devs.iter().any(|(dk, _)| dk == device) {
-                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                if store
-                    .list_contacts()
-                    .ok()
-                    .is_some_and(|list| list.iter().any(|c| c.person == *person))
-                {
-                    return "contact".to_string();
-                }
+        let candidate_persons: Vec<PublicKey> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .my_devices
+                .get(&hex)
+                .is_some_and(|d| !d.is_self && !d.revoked)
+            {
+                return "my_device".to_string();
+            }
+            guard
+                .known_member_devices
+                .iter()
+                .filter_map(|(person, devs)| {
+                    devs.iter().any(|(dk, _)| dk == device).then_some(*person)
+                })
+                .collect()
+        };
+        if !candidate_persons.is_empty() {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(list) = store.list_contacts()
+                && candidate_persons
+                    .iter()
+                    .any(|person| list.iter().any(|c| c.person == *person))
+            {
+                return "contact".to_string();
             }
         }
         "stranger".to_string()
@@ -3182,6 +3181,15 @@ impl LiveRuntime {
 
     pub(crate) fn handshake_context(&self) -> Result<LocalHandshakeContext, CommandError> {
         let identity = self.local_identity();
+        let now = now_secs();
+        // 先独立读取 state 中的活跃加入码，再锁 store，避免与 state -> store 路径形成 AB-BA 嵌套锁。
+        let has_active_join = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_join_ticket
+            .as_ref()
+            .is_some_and(|t| t.expires_at > now);
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let policy = store
             .receive_policy()
@@ -3220,8 +3228,8 @@ impl LiveRuntime {
                 revocations.insert(*person, revs);
             }
         }
-        let now = now_secs();
-        let has_active_token = store.relay_settings().map(|r| r.enabled).unwrap_or(false)
+        let has_active_token = has_active_join
+            || store.relay_settings().map(|r| r.enabled).unwrap_or(false)
             || store
                 .list_invites()
                 .map(|l| {
@@ -3377,6 +3385,7 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
                 first_msg,
                 WireMessage::ContactInvite(_)
                     | WireMessage::ShareRedeem(_)
+                    | WireMessage::DeviceJoinOffer(_)
                     | WireMessage::RelayLookup(_)
                     | WireMessage::RelayPunch(_)
                     | WireMessage::RelayOpenCircuit(_)
@@ -3426,6 +3435,28 @@ async fn handle_inbound_connection(live: Arc<LiveRuntime>, raw_conn: aa4c_net::C
             }
             WireMessage::SpaceFetch(req) => {
                 handle_inbound_space_fetch(Arc::clone(&live), &peer, send, recv, req).await;
+            }
+            WireMessage::DeviceJoinOffer(offer) => {
+                crate::device_join::handle_inbound_device_join_offer(
+                    Arc::clone(&live),
+                    &peer,
+                    send,
+                    recv,
+                    offer,
+                )
+                .await;
+                break;
+            }
+            WireMessage::IdentitySync(sync) => {
+                crate::device_join::handle_inbound_identity_sync(
+                    Arc::clone(&live),
+                    &peer,
+                    send,
+                    recv,
+                    sync,
+                )
+                .await;
+                break;
             }
             msg @ WireMessage::RelayRegister(_) => {
                 handle_inbound_relay_message(Arc::clone(&live), &peer, send, recv, msg).await;

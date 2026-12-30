@@ -69,6 +69,7 @@ fn requires_resident_engine(cmd_id: &str) -> bool {
         "share.create"
             | "webdrop.start"
             | "contacts.invite.create"
+            | "devices.join.code"
             | "tunnel.open"
             | "services.publish"
     )

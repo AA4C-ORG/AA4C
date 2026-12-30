@@ -226,6 +226,31 @@ pub struct SharePreviewVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeviceJoinVm {
+    pub approval_id: String,
+    pub inviter_name: String,
+    pub inviter_person_fingerprint: String,
+    pub inviter_device_fingerprint: String,
+    pub safety_digits: String,
+    pub safety_symbols: String,
+    pub received_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceJoinPreviewVm {
+    pub code: String,
+    pub new_device_name: String,
+    pub new_device_platform: String,
+    pub new_device_fingerprint: String,
+    pub expires_at: u64,
+    pub expired: bool,
+    pub has_relay_voucher: bool,
+    pub safety_digits: String,
+    pub safety_symbols: String,
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSpaceInviteVm {
     pub space_id: String,
     pub space_name: String,
@@ -255,6 +280,7 @@ pub struct DesktopViewModel {
     pub nearby: Vec<NearbyCardVm>,
     pub pending_inbox: Vec<PendingInboxVm>,
     pub pending_contact_requests: Vec<PendingContactRequestVm>,
+    pub pending_device_joins: Vec<PendingDeviceJoinVm>,
     pub received_inbox: Vec<ReceivedInboxVm>,
     pub transfers: Vec<TransferVm>,
     pub services: Vec<ServiceVm>,
@@ -270,9 +296,13 @@ pub struct DesktopViewModel {
     pub draft_device_name: String,
     pub draft_invite_link_input: String,
     pub draft_share_link_input: String,
+    pub draft_device_join_code_input: String,
     pub invite_preview: Option<InvitePreviewVm>,
     pub share_preview: Option<SharePreviewVm>,
+    pub device_join_preview: Option<DeviceJoinPreviewVm>,
     pub async_link_busy: bool,
+    pub last_generated_join_code: Option<String>,
+    pub last_generated_join_short_code: Option<String>,
     pub draft_service_name: String,
     pub draft_service_addr: String,
     pub draft_space_name: String,
@@ -302,6 +332,7 @@ impl Default for DesktopViewModel {
             nearby: Vec::new(),
             pending_inbox: Vec::new(),
             pending_contact_requests: Vec::new(),
+            pending_device_joins: Vec::new(),
             received_inbox: Vec::new(),
             transfers: Vec::new(),
             services: Vec::new(),
@@ -317,9 +348,13 @@ impl Default for DesktopViewModel {
             draft_device_name: String::new(),
             draft_invite_link_input: String::new(),
             draft_share_link_input: String::new(),
+            draft_device_join_code_input: String::new(),
             invite_preview: None,
             share_preview: None,
+            device_join_preview: None,
             async_link_busy: false,
+            last_generated_join_code: None,
+            last_generated_join_short_code: None,
             draft_service_name: "ssh".to_string(),
             draft_service_addr: "127.0.0.1:22".to_string(),
             draft_space_name: String::new(),
@@ -338,6 +373,7 @@ impl Default for DesktopViewModel {
 enum AsyncLinkResult {
     InviteAccepted(Result<Value, CommandError>),
     ShareAccepted(Result<Value, CommandError>),
+    DeviceJoinApproved(Result<Value, CommandError>),
 }
 
 /// 桌面外壳控制器：持有统一引擎客户端（本地宿主或 IPC 远程连接）、事件订阅与视图模型，所有业务操作一律走命令注册表。
@@ -446,11 +482,76 @@ impl DesktopController {
                         suggestion: err.hint,
                     });
                 }
+                AsyncLinkResult::DeviceJoinApproved(Ok(val)) => {
+                    self.vm.draft_device_join_code_input.clear();
+                    self.vm.device_join_preview = None;
+                    let dev_name = str_field(&val, "name");
+                    let dev_fp = str_field(&val, "device_fingerprint");
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Success,
+                        title: format!("新设备「{dev_name}」已加入我的设备"),
+                        detail: format!("设备指纹：{dev_fp}（独立设备证书，未复制私钥）。"),
+                        suggestion: None,
+                    });
+                }
+                AsyncLinkResult::DeviceJoinApproved(Err(err)) => {
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Error,
+                        title: "加入我的设备未完成".to_string(),
+                        detail: err.message,
+                        suggestion: err.hint,
+                    });
+                }
             }
         }
         while let Ok(ev) = self.events_rx.try_recv() {
             changed = true;
             match ev.kind.as_str() {
+                "device.join_request" => {
+                    let inviter = ev
+                        .data
+                        .get("inviter_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("主设备");
+                    let digits = ev
+                        .data
+                        .get("safety_code")
+                        .and_then(|s| s.get("digits"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.push_notification(
+                        "收到设备入组确认请求",
+                        format!(
+                            "主设备「{inviter}」邀请本机加入我的设备（核对码 {digits}），请在「收到的」页核对后确认。"
+                        ),
+                        &ev.kind,
+                    );
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Info,
+                        title: format!("主设备「{inviter}」请求将本机加入我的设备"),
+                        detail: format!("核对码：{digits}（请到「收到的」页面核对一致后点同意）"),
+                        suggestion: None,
+                    });
+                }
+                "device.joined" => {
+                    self.vm.last_generated_join_code = None;
+                    self.vm.last_generated_join_short_code = None;
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Success,
+                        title: "已加入我的设备".to_string(),
+                        detail: "身份证书与联系人已同步完成，现在可以直接与你的其他设备互通。"
+                            .to_string(),
+                        suggestion: None,
+                    });
+                }
+                "device.revoked_self" => {
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Warning,
+                        title: "本设备已被主设备移除".to_string(),
+                        detail: "本机已不再属于原身份的受信设备列表。".to_string(),
+                        suggestion: None,
+                    });
+                }
                 "contact.request" => {
                     let peer_name = ev
                         .data
@@ -736,6 +837,25 @@ impl DesktopController {
                     invite_id: str_field(r, "invite_id"),
                     peer_person_fingerprint: str_field(r, "peer_person_fingerprint"),
                     peer_name: str_field(r, "peer_name"),
+                    safety_digits: str_field(r, "safety_digits"),
+                    safety_symbols: str_field(r, "safety_symbols"),
+                    received_at: r.get("received_at").and_then(Value::as_u64).unwrap_or(0),
+                })
+                .collect();
+        }
+
+        if let Ok(val) = self.client.run(
+            DesktopAction::ListPendingDeviceJoinRequests.command_id(),
+            json!({}),
+        ) && let Some(arr) = val.get("requests").and_then(Value::as_array)
+        {
+            self.vm.pending_device_joins = arr
+                .iter()
+                .map(|r| PendingDeviceJoinVm {
+                    approval_id: str_field(r, "approval_id"),
+                    inviter_name: str_field(r, "inviter_name"),
+                    inviter_person_fingerprint: str_field(r, "inviter_person_fingerprint"),
+                    inviter_device_fingerprint: str_field(r, "inviter_device_fingerprint"),
                     safety_digits: str_field(r, "safety_digits"),
                     safety_symbols: str_field(r, "safety_symbols"),
                     received_at: r.get("received_at").and_then(Value::as_u64).unwrap_or(0),
@@ -1232,6 +1352,149 @@ impl DesktopController {
             );
             let _ = tx.send(AsyncLinkResult::ShareAccepted(res));
         });
+    }
+
+    /// P1-01：在新设备上生成 5 分钟有效的一次性加入码（`aa4c://join#...`）。
+    pub fn generate_device_join_code(&mut self) -> Result<Value, CommandError> {
+        let val = self.invoke(DesktopAction::GenerateDeviceJoinCode, json!({}))?;
+        let code = str_field(&val, "join_code");
+        let short_code = str_field(&val, "short_code");
+        self.vm.last_generated_join_code = Some(code);
+        self.vm.last_generated_join_short_code = Some(short_code.clone());
+        self.vm.banner = Some(FeedbackBanner {
+            kind: BannerKind::Success,
+            title: "5 分钟设备加入码已生成".to_string(),
+            detail: format!("6 位核对短码：{short_code}。请复制到你已有的主设备粘贴并核对。"),
+            suggestion: Some(
+                "加入码 5 分钟后自动失效，单次可用；核对码一致后再在两台设备上确认".to_string(),
+            ),
+        });
+        Ok(val)
+    }
+
+    /// P1-01：在已有主设备上离线预览新设备的加入码与对称 6 位核对码（不联网、不消耗加入码）。
+    pub fn preview_device_join_code(&mut self, raw_code: &str) -> Result<(), CommandError> {
+        let code = raw_code.trim().to_string();
+        if code.is_empty() {
+            return Err(CommandError::invalid_params("请先粘贴新设备的加入码"));
+        }
+        let val = self.invoke(
+            DesktopAction::PreviewDeviceJoinCode,
+            json!({ "code": code }),
+        )?;
+        let safety_digits = val
+            .get("safety_code")
+            .and_then(|s| s.get("digits"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let safety_symbols = val
+            .get("safety_code")
+            .and_then(|s| s.get("symbols"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        self.vm.device_join_preview = Some(DeviceJoinPreviewVm {
+            code,
+            new_device_name: str_field(&val, "new_device_name"),
+            new_device_platform: str_field(&val, "new_device_platform"),
+            new_device_fingerprint: str_field(&val, "new_device_fingerprint"),
+            expires_at: val.get("expires_at").and_then(Value::as_u64).unwrap_or(0),
+            expired: val.get("expired").and_then(Value::as_bool).unwrap_or(false),
+            has_relay_voucher: val
+                .get("has_relay_voucher")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            safety_digits,
+            safety_symbols,
+            is_self: val.get("is_self").and_then(Value::as_bool).unwrap_or(false),
+        });
+        Ok(())
+    }
+
+    pub fn clear_device_join_preview(&mut self) {
+        self.vm.device_join_preview = None;
+    }
+
+    /// P1-01：主设备核对预览无误后在后台线程发起 `devices.join.approve`（不冻结桌面界面）。
+    pub fn submit_previewed_device_join_async(&mut self) {
+        if self.vm.async_link_busy {
+            return;
+        }
+        let Some(preview) = self.vm.device_join_preview.clone() else {
+            return;
+        };
+        if preview.expired || preview.is_self {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Warning,
+                title: "加入码无效或已过期".to_string(),
+                detail: "请在新设备上重新生成 5 分钟加入码。".to_string(),
+                suggestion: None,
+            });
+            return;
+        }
+        self.vm.async_link_busy = true;
+        self.vm.banner = Some(FeedbackBanner {
+            kind: BannerKind::Info,
+            title: format!("已向新设备「{}」发出加入确认", preview.new_device_name),
+            detail: format!(
+                "核对码：{}。请在新设备的「收到的」页面核对一致并点击同意（最长 30 秒）。",
+                preview.safety_digits
+            ),
+            suggestion: None,
+        });
+        let client = Arc::clone(&self.client);
+        let tx = self.async_tx.clone();
+        let code = preview.code;
+        std::thread::spawn(move || {
+            let res = client.run(
+                DesktopAction::ApproveDeviceJoin.command_id(),
+                json!({ "code": code }),
+            );
+            let _ = tx.send(AsyncLinkResult::DeviceJoinApproved(res));
+        });
+    }
+
+    /// P1-01：在新设备上人工确认或拒绝来自主设备的入组请求。
+    pub fn confirm_device_join_request(
+        &mut self,
+        approval_id: &str,
+        approve: bool,
+    ) -> Result<Value, CommandError> {
+        let res = self.invoke(
+            DesktopAction::ConfirmDeviceJoinRequest,
+            json!({
+                "approval_id": approval_id,
+                "approve": approve,
+            }),
+        );
+        if res.is_ok() {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: if approve {
+                    BannerKind::Success
+                } else {
+                    BannerKind::Info
+                },
+                title: if approve {
+                    "已同意加入我的设备".to_string()
+                } else {
+                    "已拒绝该入组请求".to_string()
+                },
+                detail: if approve {
+                    "本机身份已更新为同一账号组下的受信设备。".to_string()
+                } else {
+                    "本机保留原独立身份不变。".to_string()
+                },
+                suggestion: None,
+            });
+            self.refresh_all();
+        }
+        res
     }
 
     pub fn open_service_shortcut(&mut self, device_name: &str, service_name: &str) {

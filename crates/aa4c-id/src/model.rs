@@ -129,6 +129,16 @@ impl PrimaryEpochDraft {
         verify_epoch_transition(&self.inner.person, prev, &self.inner)?;
         Ok(self.inner)
     }
+
+    /// 导出尚未收集满联签的草案（供多主设备二步联签跨设备传递，最终仍须通过 `verify_chain` 验签）。
+    pub fn into_unverified_epoch(self) -> PrimaryEpoch {
+        self.inner
+    }
+
+    /// 将跨设备传入的半签名主设备清单草案恢复为 `PrimaryEpochDraft` 以追加联签并执行严格验签。
+    pub fn from_unverified_epoch(inner: PrimaryEpoch) -> Self {
+        Self { inner }
+    }
 }
 
 impl PrimaryEpoch {

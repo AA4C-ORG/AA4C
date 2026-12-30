@@ -55,8 +55,8 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 
 | 命名空间 | `read` | `act` | `trust` 👤 |
 |---|---|---|---|
-| `me` | `me.show` | `me.rename` | `me.recovery.export` |
-| `devices` | `devices.list` | `devices.run` | `devices.join.start`、`devices.join.accept`、`devices.revoke` |
+| `me` | `me.show` | `me.rename` | `me.recovery.export`、`me.recovery.restore` |
+| `devices` | `devices.list`、`devices.join.preview`、`devices.join.pending` | `devices.run` | `devices.join.code`、`devices.join.approve`、`devices.join.confirm`、`devices.join.start`、`devices.join.accept`、`devices.primary.promote`、`devices.primary.cosign`、`devices.revoke` |
 | `nearby` | `nearby.list` | — | `nearby.receive_mode.set` |
 | `proximity` | `proximity.routes` | `proximity.send`、`proximity.handoff` | — |
 | `contacts` | `contacts.list`、`contacts.invite.list`、`contacts.invite.pending`、`contacts.invite.preview` | `contacts.rename` | `contacts.add.qr`、`contacts.invite.create`、`contacts.invite.revoke`、`contacts.invite.accept`、`contacts.invite.approve`、`contacts.remove`、`contacts.settings.set` |
@@ -77,6 +77,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 👤 = 信任级，MCP 默认不暴露。插件声明的命令 `plugin.<id>.<name>` 只能是 `read` 或 `act`。
 
 - `devices.run` 在我的另一台设备上执行一个 `read` 或 `act` 命令；内层命令是 `trust` 时直接拒绝。
+- `devices.join.code` 在新设备生成 5 分钟一次性 `aa4c://join#...` 加入码（仅内存存口令哈希）；`devices.join.preview` 在主设备离线解析并计算双端对称 6 位核对码；`devices.join.approve` 由主设备签发普通设备证书并推送，新设备经 `devices.join.pending` / `devices.join.confirm` 核对同意后原子切身份并擦除临时旧根（不复制私钥）。`devices.primary.promote` 与 `devices.primary.cosign` 落地 [ADR 0021](../../../docs/adr/0021-primary-devices-and-two-step-trust.md) 单主升主与 ≥ 2 主设备的 2-of-N 二次验证联签；`me.recovery.restore` 用离线恢复码在新设备恢复身份根与主设备控制权。
 - `contacts.invite.preview` 与 `share.preview` 离线解析链接摘要（发起方名称、指纹、核对码或文件统计），不连网、不核销一次性口令；`contacts.invite.accept` 是 B 预览后发起兑现，`contacts.invite.pending` 列出待确认的入站邀请请求，`contacts.invite.approve` 是 A 核对对方名字与核对码后的最终同意或拒绝；`spaces.invite.accept` 是受邀者接受空间邀请。
 - `contacts.settings.set` 管免确认与能否经我的中转站中转，所以是 `trust`；只改备注名用 `contacts.rename`。
 - `share.accept` 收的是没有关系的人发来的内容，与 `inbox.accept_stranger` 同级。
@@ -100,7 +101,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 
 `nearby.changed`、`proximity.routes_changed`、`device.reachability`（含档位与失败原因）、`inbox.request`、`transfer.progress`、`transfer.done`、
 `transfer.failed`、`send.queued`、`send.queue_delivered`、`send.queue_retry_deferred`、`send.queue_cancelled`、`lifecycle.background`、`lifecycle.foreground`、
-`contact.request`（有人兑现我的邀请，等我确认）、`contact.added`、`space.invite`、`space.changed`、`folder.changed`、
+`contact.request`（有人兑现我的邀请，等我确认）、`contact.added`、`device.join_request`（主设备发起入组，等新设备核对确认）、`device.joined`、`device.revoked_self`、`identity.restored`、`space.invite`、`space.changed`、`folder.changed`、
 `relay.status`、`tunnel.changed`、`plugin.notify`。
 
 外壳订阅事件来刷新界面；CLI 用 `aa4c events` 输出为 NDJSON；MCP 以通知或资源的形式提供。

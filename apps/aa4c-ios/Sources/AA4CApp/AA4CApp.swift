@@ -20,6 +20,8 @@ final class Aa4cAppModel: ObservableObject {
     @Published var nearbyJson: String = "{\"peers\":[]}"
     @Published var inboxJson: String = "{\"pending\":[],\"received\":[]}"
     @Published var pendingContactInvitesJson: String = "{\"requests\":[]}"
+    @Published var pendingDeviceJoinsJson: String = "{\"requests\":[]}"
+    @Published var generatedJoinCode: String = ""
     @Published var spacesJson: String = "{\"spaces\":[]}"
     @Published var devicesJson: String = "{\"devices\":[]}"
     @Published var tunnelsJson: String = "{\"tunnels\":[]}"
@@ -88,6 +90,7 @@ final class Aa4cAppModel: ObservableObject {
         if let v = try? controller.runCommand("nearby.list") { nearbyJson = v }
         if let v = try? controller.runCommand("inbox.list") { inboxJson = v }
         if let v = try? controller.runCommand("contacts.invite.pending") { pendingContactInvitesJson = v }
+        if let v = try? controller.runCommand("devices.join.pending") { pendingDeviceJoinsJson = v }
         if let v = try? controller.runCommand("spaces.list") { spacesJson = v }
         if let v = try? controller.runCommand("devices.list") { devicesJson = v }
         if let v = try? controller.runCommand("tunnel.list") { tunnelsJson = v }
@@ -166,6 +169,11 @@ final class Aa4cAppModel: ObservableObject {
             isInBackground = false
         } else if event.kind == "contact.request" {
             statusBanner = "收到新的联系人邀请申请，请到「收到的」页核对核对码并决定同意或拒绝。"
+        } else if event.kind == "device.join_request" {
+            statusBanner = "收到主设备的入组确认请求，请到「收到的」页核对 6 位核对码并确认。"
+        } else if event.kind == "device.joined" {
+            generatedJoinCode = ""
+            statusBanner = "本设备已加入我的设备，证书与联系人同步完成。"
         } else if event.kind == "send.queue_needs_reconfirm" {
             statusBanner = "待发文件在确认后发生变化，已暂停发送，请重新确认。"
         }

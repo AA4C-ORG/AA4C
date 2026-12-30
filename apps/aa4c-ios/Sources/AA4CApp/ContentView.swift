@@ -152,6 +152,34 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("待确认的设备入组请求") {
+                    let joinReqs = parsedPendingDeviceJoins()
+                    if joinReqs.isEmpty {
+                        Text("当前没有待确认的设备入组请求。").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(joinReqs, id: \.requestId) { req in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("主设备「\(req.inviterName)」（\(req.inviterPersonFp)）邀请本机加入")
+                                    .font(.headline)
+                                Text("核对码：\(req.safetyDigits)  \(req.safetySymbols)")
+                                    .font(.caption)
+                                    .foregroundStyle(.blue)
+                                HStack {
+                                    Button("同意加入") {
+                                        handleDeviceJoinDecision(req: req, approve: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    Button("拒绝", role: .destructive) {
+                                        handleDeviceJoinDecision(req: req, approve: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 Section("待确认的联系人邀请") {
                     let contactReqs = parsedPendingContactInvites()
                     if contactReqs.isEmpty {
@@ -287,8 +315,17 @@ struct ContentView: View {
                         .font(.caption2.monospaced())
                 }
 
-                Section("粘贴邀请链接 / 一次性发送链接") {
-                    TextField("https://aa4c.com/i/#... 或 /s/#...", text: $model.incomingLink)
+                Section("加入我的设备 / 粘贴邀请或取件链接") {
+                    Button("我是新设备：生成 5 分钟加入码") {
+                        generateJoinCode()
+                    }
+                    .disabled(isLinkBusy)
+                    if !model.generatedJoinCode.isEmpty {
+                        Text(model.generatedJoinCode)
+                            .font(.caption2.monospaced())
+                            .textSelection(.enabled)
+                    }
+                    TextField("https://aa4c.com/i/#...、/s/#... 或 aa4c://join#...", text: $model.incomingLink)
                         .onChange(of: model.incomingLink) { _ in
                             linkPreview = nil
                         }
@@ -300,7 +337,7 @@ struct ContentView: View {
                             {
                                 model.incomingLink = text
                                 linkPreview = nil
-                                model.statusBanner = "已粘贴链接，请先点「离线预览」核对来源与核对码。"
+                                model.statusBanner = "已粘贴内容，请先点「离线预览」核对来源与核对码。"
                             }
                         }
                         .disabled(isLinkBusy)
@@ -316,7 +353,13 @@ struct ContentView: View {
                             Text(preview.title).font(.headline)
                             Text(preview.detail).font(.caption).foregroundStyle(.secondary)
                             HStack {
-                                Button(isLinkBusy ? "处理中…" : (preview.isShare ? "确认加密取回" : "申请添加（需对方同意）")) {
+                                Button(
+                                    isLinkBusy
+                                        ? "处理中…"
+                                        : (preview.kind == "share"
+                                            ? "确认加密取回"
+                                            : (preview.kind == "invite" ? "申请添加（需对方同意）" : "确认加入我的设备"))
+                                ) {
                                     confirmPreviewedLink(preview)
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -370,12 +413,78 @@ struct ContentView: View {
         let safetySymbols: String
     }
 
+    private struct PendingDeviceJoinItem {
+        let requestId: String
+        let inviterName: String
+        let inviterPersonFp: String
+        let safetyDigits: String
+        let safetySymbols: String
+    }
+
     private struct LinkPreviewInfo {
         let link: String
-        let isShare: Bool
+        let kind: String
         let title: String
         let detail: String
         let expired: Bool
+    }
+
+    private func parsedPendingDeviceJoins() -> [PendingDeviceJoinItem] {
+        guard let data = model.pendingDeviceJoinsJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reqs = obj["requests"] as? [[String: Any]]
+        else { return [] }
+        return reqs.compactMap { item in
+            guard let rid = item["approval_id"] as? String, !rid.isEmpty else { return nil }
+            return PendingDeviceJoinItem(
+                requestId: rid,
+                inviterName: item["inviter_name"] as? String ?? "主设备",
+                inviterPersonFp: item["inviter_person_fingerprint"] as? String ?? "",
+                safetyDigits: item["safety_digits"] as? String ?? "",
+                safetySymbols: item["safety_symbols"] as? String ?? ""
+            )
+        }
+    }
+
+    private func handleDeviceJoinDecision(req: PendingDeviceJoinItem, approve: Bool) {
+        guard let controller = model.controller else { return }
+        let reqId = req.requestId
+        Task.detached {
+            do {
+                _ = try controller.confirmDeviceJoin(requestId: reqId, approve: approve)
+                await MainActor.run {
+                    model.statusBanner = approve
+                        ? "已同意加入我的设备。"
+                        : "已拒绝该设备入组请求。"
+                    model.refreshAllReadOnly()
+                }
+            } catch {
+                await MainActor.run {
+                    model.statusBanner = "确认失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func generateJoinCode() {
+        guard let controller = model.controller else { return }
+        Task.detached {
+            do {
+                let raw = try controller.generateDeviceJoinCode()
+                let obj = raw.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let code = obj?["join_code"] as? String ?? ""
+                let shortCode = obj?["short_code"] as? String ?? ""
+                await MainActor.run {
+                    model.generatedJoinCode = code
+                    model.statusBanner = "已生成 5 分钟设备加入码（核对短码 \(shortCode)），请复制到主设备粘贴预览。"
+                }
+            } catch {
+                await MainActor.run {
+                    model.statusBanner = "生成加入码失败：\(error.localizedDescription)"
+                }
+            }
+        }
     }
 
     private func parsedPendingContactInvites() -> [PendingContactInviteItem] {
@@ -423,7 +532,9 @@ struct ContentView: View {
             model.statusBanner = "请先粘贴链接。"
             return
         }
-        let isShare = trimmed.hasPrefix("https://aa4c.com/s/#")
+        let kind = trimmed.hasPrefix("https://aa4c.com/s/#")
+            ? "share"
+            : (trimmed.hasPrefix("https://aa4c.com/i/#") ? "invite" : "device_join")
         do {
             let raw = try controller.previewLink(trimmed)
             guard let data = raw.data(using: .utf8),
@@ -432,7 +543,7 @@ struct ContentView: View {
                 model.statusBanner = "预览数据格式异常。"
                 return
             }
-            if isShare {
+            if kind == "share" {
                 let sender = obj["sender_name"] as? String ?? "发送方"
                 let fp = obj["sender_device_fingerprint"] as? String ?? ""
                 let count = (obj["entries_count"] as? NSNumber)?.intValue ?? 0
@@ -440,25 +551,38 @@ struct ContentView: View {
                 let expired = (obj["expired"] as? Bool) ?? false
                 linkPreview = LinkPreviewInfo(
                     link: trimmed,
-                    isShare: true,
+                    kind: kind,
                     title: "一次性取件：来自 \(sender)（\(fp)）",
                     detail: "预计 \(count) 个文件 · \(bytes) 字节（\(expired ? "已过期" : "未过期")），未消耗链接。",
                     expired: expired
                 )
                 model.statusBanner = "离线预览完成，请核对后再确认加密取回。"
-            } else {
+            } else if kind == "invite" {
                 let inviter = obj["inviter_name"] as? String ?? "邀请人"
                 let fp = obj["inviter_fingerprint"] as? String ?? ""
                 let digits = (obj["safety_code"] as? [String: Any])?["digits"] as? String ?? ""
                 let expired = (obj["expired"] as? Bool) ?? false
                 linkPreview = LinkPreviewInfo(
                     link: trimmed,
-                    isShare: false,
+                    kind: kind,
                     title: "联系人邀请：来自 \(inviter)（\(fp)）",
                     detail: "核对码：\(digits)（\(expired ? "已过期" : "有效")），申请后需对方点击同意。",
                     expired: expired
                 )
                 model.statusBanner = "离线预览完成，请核对核对码后再发出申请。"
+            } else {
+                let name = obj["new_device_name"] as? String ?? "新设备"
+                let fp = obj["new_device_fingerprint"] as? String ?? ""
+                let digits = (obj["safety_code"] as? [String: Any])?["digits"] as? String ?? ""
+                let expired = (obj["expired"] as? Bool) ?? false
+                linkPreview = LinkPreviewInfo(
+                    link: trimmed,
+                    kind: kind,
+                    title: "加入我的设备：\(name)（\(fp)）",
+                    detail: "核对码：\(digits)（\(expired ? "已过期" : "有效")），确认后需在新设备点击同意。",
+                    expired: expired
+                )
+                model.statusBanner = "离线预览完成，请核对核对码后再批准加入。"
             }
         } catch {
             model.statusBanner = "预览失败：\(error.localizedDescription)"
@@ -469,10 +593,12 @@ struct ContentView: View {
         guard let controller = model.controller, !isLinkBusy else { return }
         isLinkBusy = true
         let link = preview.link
-        let isShare = preview.isShare
-        model.statusBanner = isShare
+        let kind = preview.kind
+        model.statusBanner = kind == "share"
             ? "正在后台加密取回内容，请保持页面在前台…"
-            : "已发出申请，正在等待对方点击同意（最长 30 秒）…"
+            : (kind == "invite"
+                ? "已发出申请，正在等待对方点击同意（最长 30 秒）…"
+                : "已向新设备发出加入确认，请在新设备点同意…")
         Task.detached {
             do {
                 _ = try controller.openConfirmedLink(link)
@@ -480,9 +606,11 @@ struct ContentView: View {
                     isLinkBusy = false
                     linkPreview = nil
                     model.incomingLink = ""
-                    model.statusBanner = isShare
+                    model.statusBanner = kind == "share"
                         ? "取件已完成并保存到收件目录。"
-                        : "双方已确认，联系人添加成功。"
+                        : (kind == "invite"
+                            ? "双方已确认，联系人添加成功。"
+                            : "双方已确认，新设备已加入我的设备。")
                     model.refreshAllReadOnly()
                 }
             } catch {

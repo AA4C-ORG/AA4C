@@ -101,7 +101,7 @@ public final class Aa4cEngineController: @unchecked Sendable {
         return engine.enterForeground()
     }
 
-    /// 离线预览邀请链接或一次性发送链接元数据（绝不联网、绝不消耗链接，P0-04）。
+    /// 离线预览邀请链接、一次性发送链接或设备加入码元数据（绝不联网、绝不消耗，P0-04 / P1-01）。
     public func previewLink(_ rawLink: String) throws -> String {
         let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("https://aa4c.com/s/#"), trimmed.count > "https://aa4c.com/s/#".count {
@@ -110,10 +110,13 @@ public final class Aa4cEngineController: @unchecked Sendable {
         if trimmed.hasPrefix("https://aa4c.com/i/#"), trimmed.count > "https://aa4c.com/i/#".count {
             return try runCommand("contacts.invite.preview", params: ["link": trimmed], humanPresent: true)
         }
+        if trimmed.hasPrefix("aa4c://join#"), trimmed.count > "aa4c://join#".count {
+            return try runCommand("devices.join.preview", params: ["code": trimmed], humanPresent: true)
+        }
         throw MobileError.CommandFailed(
             code: "invalid_params",
-            detail: "链接必须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头且包含完整片段",
-            hint: "请从原消息完整复制包含 # 及之后内容的网址",
+            detail: "链接必须以 https://aa4c.com/i/#、https://aa4c.com/s/# 或 aa4c://join# 开头且包含完整片段",
+            hint: "请从原消息完整复制包含 # 及之后内容的网址或加入码",
             retryable: false
         )
     }
@@ -130,7 +133,24 @@ public final class Aa4cEngineController: @unchecked Sendable {
         )
     }
 
-    /// 打开邀请链接或一次性发送链接（严格校验完整前缀，绝不靠模糊子串猜测；应在用户核对预览后在后台线程调用）。
+    /// 在新设备上生成 5 分钟有效的一次性加入码（`devices.join.code`，P1-01）。
+    public func generateDeviceJoinCode() throws -> String {
+        try runCommand("devices.join.code", params: [:], humanPresent: true)
+    }
+
+    /// 新设备人工确认或拒绝来自主设备的入组请求（`devices.join.confirm`，P1-01）。
+    public func confirmDeviceJoin(requestId: String, approve: Bool) throws -> String {
+        try runCommand(
+            "devices.join.confirm",
+            params: [
+                "approval_id": requestId,
+                "approve": approve,
+            ],
+            humanPresent: true
+        )
+    }
+
+    /// 打开邀请链接、一次性发送链接或设备加入码（严格校验完整前缀；应在用户核对预览后在后台线程调用）。
     public func openConfirmedLink(_ rawLink: String) throws -> String {
         let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("https://aa4c.com/s/#"), trimmed.count > "https://aa4c.com/s/#".count {
@@ -139,10 +159,13 @@ public final class Aa4cEngineController: @unchecked Sendable {
         if trimmed.hasPrefix("https://aa4c.com/i/#"), trimmed.count > "https://aa4c.com/i/#".count {
             return try runCommand("contacts.invite.accept", params: ["link": trimmed], humanPresent: true)
         }
+        if trimmed.hasPrefix("aa4c://join#"), trimmed.count > "aa4c://join#".count {
+            return try runCommand("devices.join.approve", params: ["code": trimmed], humanPresent: true)
+        }
         throw MobileError.CommandFailed(
             code: "invalid_params",
-            detail: "链接必须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头且包含完整片段",
-            hint: "请从原消息完整复制包含 # 及之后内容的网址",
+            detail: "链接必须以 https://aa4c.com/i/#、https://aa4c.com/s/# 或 aa4c://join# 开头且包含完整片段",
+            hint: "请从原消息完整复制包含 # 及之后内容的网址或加入码",
             retryable: false
         )
     }
