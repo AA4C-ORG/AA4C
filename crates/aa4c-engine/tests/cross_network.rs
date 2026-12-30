@@ -297,14 +297,53 @@ fn invite_link_social_relay_and_one_time_share_link_end_to_end() {
     assert!(invite_link.starts_with("https://aa4c.com/i/#"));
     assert_eq!(inv["has_relay_voucher"], json!(true));
 
-    // Bob 接受邀请链接：经中转站链接担保跨网建立联系人并返回核对码与电话核对提示。
-    let accepted = bob
+    // Bob 先只读预览邀请链接（不发网络请求、不消耗链接）。
+    let preview = bob
         .run(
-            &CallerContext::ui(true),
-            "contacts.invite.accept",
-            json!({ "link": invite_link, "remark": "Alice" }),
+            &CallerContext::cli(),
+            "contacts.invite.preview",
+            json!({ "link": invite_link }),
         )
         .unwrap();
+    assert_eq!(preview["inviter_name"], json!("Alice-Phone"));
+    assert_eq!(preview["expired"], json!(false));
+
+    // Bob 接受邀请链接的同时，Alice 手机收到 `contact.request` 事件并人工调用 `contacts.invite.approve` 批准（P0-4 双向人工确认）。
+    let alice_events = alice_phone.subscribe();
+    let link_for_bob = invite_link.clone();
+    let bob_handle = std::thread::spawn(move || {
+        let res = bob
+            .run(
+                &CallerContext::ui(true),
+                "contacts.invite.accept",
+                json!({ "link": link_for_bob, "remark": "Alice" }),
+            )
+            .unwrap();
+        (bob, res)
+    });
+
+    let req_deadline = Instant::now() + Duration::from_secs(10);
+    let mut approval_id = None;
+    while Instant::now() < req_deadline {
+        if let Ok(ev) = alice_events.recv_timeout(Duration::from_millis(50))
+            && ev.kind == "contact.request"
+        {
+            approval_id = ev.data["approval_id"].as_str().map(str::to_owned);
+            break;
+        }
+    }
+    let approval_id =
+        approval_id.expect("Alice should receive contact.request event before adding Bob");
+    let approved = alice_phone
+        .run(
+            &CallerContext::ui(true),
+            "contacts.invite.approve",
+            json!({ "approval_id": approval_id, "approve": true, "remark": "Bob" }),
+        )
+        .unwrap();
+    assert_eq!(approved["approved"], json!(true));
+
+    let (bob, accepted) = bob_handle.join().unwrap();
     assert_eq!(accepted["added"], json!(true));
     assert_eq!(accepted["connection_tier"], json!("relayed"));
     assert!(accepted["safety_code"]["digits"].as_str().unwrap().len() == 7);

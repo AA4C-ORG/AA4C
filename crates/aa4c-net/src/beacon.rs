@@ -8,13 +8,23 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 
 use aa4c_id::{DeviceKey, PublicKey, SignatureBytes};
 use aa4c_state::DiscoverySecret;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
 use zeroize::Zeroize;
+
+/// 默认局域网发现 IPv4 组播组（RFC 2365 本地管理范围）。
+pub const DEFAULT_BEACON_MULTICAST_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 41, 43);
+/// 默认局域网发现 UDP 端口（错开 QUIC 41234 与 UDP 中转数据面 41235）。
+pub const DEFAULT_BEACON_PORT: u16 = 41236;
+/// 临时「所有人」模式公开签名信标数据报前缀魔数。
+pub const PUBLIC_BEACON_MAGIC: &[u8; 4] = b"AA4P";
 
 /// 私密信标版本号。
 pub const BEACON_VERSION: u8 = 1;
@@ -407,5 +417,108 @@ impl PublicBeaconCard {
         buf.extend_from_slice(&window.to_be_bytes());
         buf.extend_from_slice(display_name.as_bytes());
         buf
+    }
+}
+
+fn is_usable_lan_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    let is_benchmark_or_tun = a == 198 && (b == 18 || b == 19);
+    !v4.is_loopback()
+        && !v4.is_unspecified()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && !is_benchmark_or_tun
+}
+
+/// 通过查询本机内核路由表探测当前可用的非回环本地局域网 IP（不发送任何网络数据包）。
+///
+/// 优先探测 RFC 1918 私网目标并显式过滤 `198.18.0.0/15`（代理软件 TUN / Fake-IP 虚拟网卡常用段），
+/// 避免在开启透明代理的机器上误拿到无法互通的虚拟网卡地址。
+pub fn detect_local_lan_ip() -> Option<IpAddr> {
+    let v4_probes = [
+        "192.168.1.1:80",
+        "10.0.0.1:80",
+        "172.16.0.1:80",
+        "192.0.2.1:80",
+    ];
+    for target in v4_probes {
+        if let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
+            && sock.connect(target).is_ok()
+            && let Ok(local) = sock.local_addr()
+            && let IpAddr::V4(v4) = local.ip()
+            && is_usable_lan_ipv4(v4)
+        {
+            return Some(IpAddr::V4(v4));
+        }
+    }
+    if let Ok(sock) = UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        && sock.connect("[2001:db8::1]:80").is_ok()
+        && let Ok(local) = sock.local_addr()
+        && let IpAddr::V6(v6) = local.ip()
+        && !v6.is_loopback()
+        && !v6.is_unspecified()
+    {
+        return Some(IpAddr::V6(v6));
+    }
+    None
+}
+
+/// 真实局域网 UDP 组播信标套接字（支持同机多进程与局域网跨机发现）。
+pub struct LanBeaconSocket {
+    socket: tokio::net::UdpSocket,
+    group: SocketAddrV4,
+}
+
+impl fmt::Debug for LanBeaconSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LanBeaconSocket")
+            .field("group", &self.group)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LanBeaconSocket {
+    /// 绑定组播收发套接字并加入指定 IPv4 组播组。
+    pub fn bind(group: SocketAddrV4) -> io::Result<Self> {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_reuse_address(true)?;
+        #[cfg(all(unix, not(target_os = "solaris"), not(target_os = "illumos")))]
+        {
+            let _ = sock.set_reuse_port(true);
+        }
+        let bind_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, group.port()));
+        sock.bind(&bind_addr.into())?;
+        let _ = sock.set_multicast_loop_v4(true);
+        let _ = sock.set_multicast_ttl_v4(1);
+        // 加入组播组：优先绑定检测到的本机局域网接口，再兜底 UNSPECIFIED 与回环（支持同机多节点测试）。
+        let mut joined = false;
+        if let Some(IpAddr::V4(lan_ip)) = detect_local_lan_ip()
+            && sock.join_multicast_v4(group.ip(), &lan_ip).is_ok()
+        {
+            let _ = sock.set_multicast_if_v4(&lan_ip);
+            joined = true;
+        }
+        if !joined {
+            let _ = sock.join_multicast_v4(group.ip(), &Ipv4Addr::UNSPECIFIED);
+        }
+        let _ = sock.join_multicast_v4(group.ip(), &Ipv4Addr::LOCALHOST);
+
+        sock.set_nonblocking(true)?;
+        let std_udp: UdpSocket = sock.into();
+        let socket = tokio::net::UdpSocket::from_std(std_udp)?;
+        Ok(Self { socket, group })
+    }
+
+    pub fn group(&self) -> SocketAddrV4 {
+        self.group
+    }
+
+    pub async fn send_datagram(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.socket.send_to(bytes, SocketAddr::V4(self.group)).await
+    }
+
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.socket.recv_from(buf).await
     }
 }

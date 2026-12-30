@@ -265,6 +265,10 @@ impl Engine {
         self.session.live.as_ref().map(|l| l.local_addr())
     }
 
+    pub fn advertise_addr(&self) -> Option<SocketAddr> {
+        self.session.live.as_ref().and_then(|l| l.advertise_addr())
+    }
+
     pub fn save_dir(&self) -> Option<PathBuf> {
         self.session.live.as_ref().map(|l| l.save_dir().clone())
     }

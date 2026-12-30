@@ -11,7 +11,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use aa4c_id::{DeviceCert, PrimaryEpoch, PublicKey, Revocation, SpaceMemberEpoch};
+use aa4c_id::{DeviceCert, DeviceRole, PrimaryEpoch, PublicKey, Revocation, SpaceMemberEpoch};
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -43,6 +43,8 @@ const POLICY_KEY_INVITES: &str = "invites";
 const POLICY_KEY_SHARES: &str = "shares";
 const POLICY_KEY_PLUGINS: &str = "plugins";
 const POLICY_KEY_FILE_TAGS: &str = "file_tags";
+const POLICY_KEY_MY_DEVICES: &str = "my_devices";
+const POLICY_KEY_SEND_QUEUE: &str = "send_queue";
 
 /// 地址缓存默认保留时间：7 天（S8 定案）。
 pub const DEFAULT_ADDRESS_TTL_SECS: u64 = 7 * 24 * 3600;
@@ -109,6 +111,41 @@ pub struct PublishedService {
     pub target_addr: String,
     pub max_connections: u32,
     pub max_bandwidth_mbps: u32,
+}
+
+/// 已持久化的「我的其他设备」稳定身份记录（与短期在线地址分离，重启不丢失）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedMyDevice {
+    pub device_hex: String,
+    pub device_fingerprint: String,
+    pub name: String,
+    pub platform: String,
+    pub role: DeviceRole,
+    pub revoked: bool,
+}
+
+/// 已持久化的离线待发送队列条目（仅非受限主机路径/文字可跨重启恢复，重投前需重新校验文件与目标关系）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedQueuedSend {
+    pub id: String,
+    pub to: String,
+    pub peer_key_hex: String,
+    pub peer_device: String,
+    pub relation: String,
+    pub status: String,
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub host_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_attempt_at: Option<u64>,
 }
 
 /// 地址缓存（可重建，允许弱持久化；保留 7 天，连续失败 3 次标为失效）。
@@ -816,6 +853,28 @@ impl StateStore {
     /// 保存全部已安装插件记录（强持久化）。
     pub fn save_plugins(&self, plugins: &[InstalledPluginRecord]) -> Result<(), StateError> {
         self.save_policy_json(POLICY_KEY_PLUGINS, &plugins)
+    }
+
+    /// 读取已持久化的「我的其他设备」名单。
+    pub fn list_my_devices(&self) -> Result<Vec<PersistedMyDevice>, StateError> {
+        self.load_policy_json(POLICY_KEY_MY_DEVICES)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存「我的其他设备」名单（强持久化）。
+    pub fn save_my_devices(&self, devices: &[PersistedMyDevice]) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_MY_DEVICES, &devices)
+    }
+
+    /// 读取已持久化的待发送队列。
+    pub fn list_send_queue(&self) -> Result<Vec<PersistedQueuedSend>, StateError> {
+        self.load_policy_json(POLICY_KEY_SEND_QUEUE)
+            .map(|opt| opt.unwrap_or_default())
+    }
+
+    /// 保存待发送队列（强持久化）。
+    pub fn save_send_queue(&self, items: &[PersistedQueuedSend]) -> Result<(), StateError> {
+        self.save_policy_json(POLICY_KEY_SEND_QUEUE, &items)
     }
 
     /// 读取插件打标的文件标签表（`file_path -> tags`）。

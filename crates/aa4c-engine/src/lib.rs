@@ -4,6 +4,7 @@
 
 mod commands;
 mod context;
+mod discovery;
 mod engine;
 mod events;
 mod plugin_runtime;
@@ -13,6 +14,7 @@ mod relay_runtime;
 mod runtime;
 mod space_runtime;
 
+pub use aa4c_state::default_data_dir;
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};
 pub use proximity::{

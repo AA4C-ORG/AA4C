@@ -271,9 +271,11 @@ impl Command for SendQueueCommand {
         let parsed = Self::parse(params)?;
         let (peer_key, peer_addr, relation) = live.resolve_queue_target(&parsed.to)?;
         let transfer_id = live.next_transfer_id();
-        let plan = if let Some(text) = parsed.text {
-            SendPlan::text(&transfer_id, text)
-                .map_err(|e| CommandError::invalid_params(e.to_string()))?
+        let (plan, persist_host_paths) = if let Some(text) = parsed.text {
+            let p = SendPlan::text(&transfer_id, text)
+                .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+            let persist = matches!(ctx.read_roots, RootScope::Unrestricted).then(Vec::new);
+            (p, persist)
         } else {
             match &ctx.read_roots {
                 RootScope::Granted(roots) => {
@@ -289,11 +291,14 @@ impl Command for SendQueueCommand {
                         };
                         granted_files.push((Arc::clone(handle), path.clone()));
                     }
-                    SendPlan::from_granted_files(&transfer_id, granted_files)
-                        .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+                    let p = SendPlan::from_granted_files(&transfer_id, granted_files)
+                        .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+                    // 受限会话（如 MCP 临时授权根）排队不跨重启持久化，避免会话结束后悄悄留存目录权限。
+                    (p, None)
                 }
                 RootScope::Unrestricted => {
                     let mut host_paths = Vec::with_capacity(parsed.paths.len());
+                    let mut raw_strings = Vec::with_capacity(parsed.paths.len());
                     for spec in &parsed.paths {
                         let PathSpec::Raw(raw) = spec else {
                             return Err(CommandError::invalid_params(
@@ -301,14 +306,23 @@ impl Command for SendQueueCommand {
                             ));
                         };
                         host_paths.push(PathBuf::from(raw));
+                        raw_strings.push(raw.clone());
                     }
-                    SendPlan::from_host_paths(&transfer_id, &host_paths)
-                        .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
+                    let p = SendPlan::from_host_paths(&transfer_id, &host_paths)
+                        .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+                    (p, Some(raw_strings))
                 }
             }
         };
 
-        let summary = live.enqueue_send(parsed.to, peer_key, relation, peer_addr, plan)?;
+        let summary = live.enqueue_send(
+            parsed.to,
+            peer_key,
+            relation,
+            peer_addr,
+            plan,
+            persist_host_paths,
+        )?;
         serde_json::to_value(summary).map_err(|e| CommandError::internal(e.to_string()))
     }
 }

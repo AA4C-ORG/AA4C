@@ -1,9 +1,9 @@
 //! 引擎持久化运行时：管理 `tokio` 执行器、身份与状态库、QUIC 监听、附近设备表、收件箱、传输与跨设备调用。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
@@ -20,14 +20,16 @@ use aa4c_id::{
     Revocation, decode_recovery_code, encode_recovery_code,
 };
 use aa4c_net::{
-    ConnectionTier, DirectCandidate, ExpectPeer, LocalHandshakeContext, PeerConnection,
-    PeerRelation, QuicEndpoint, RelayClientBridge, RelayServer, RelayTcpBridgeGuard,
-    RelayTcpFallbackServer, bridge_quic_and_io, bridge_quic_and_tcp, finish_gracefully,
-    handshake_inbound, read_frame, write_frame,
+    ConnectionTier, DEFAULT_BEACON_MULTICAST_V4, DEFAULT_BEACON_PORT, DirectCandidate, ExpectPeer,
+    LocalHandshakeContext, PeerConnection, PeerRelation, QuicEndpoint, RelayClientBridge,
+    RelayServer, RelayTcpBridgeGuard, RelayTcpFallbackServer, bridge_quic_and_io,
+    bridge_quic_and_tcp, detect_local_lan_ip, finish_gracefully, handshake_inbound, read_frame,
+    write_frame,
 };
 use aa4c_state::{
     AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
-    PublishedService, ReceiveMode, ReceivePolicy, SecretStore, StateStore,
+    PersistedMyDevice, PersistedQueuedSend, PublishedService, ReceiveMode, ReceivePolicy,
+    SecretStore, StateStore,
 };
 use aa4c_types::{CommandError, ErrorCode};
 use aa4c_wire::{
@@ -66,9 +68,18 @@ pub struct EngineOptions {
     pub save_dir: Option<PathBuf>,
     /// 是否允许本设备作为远程访问目标发布本机服务（iOS 仅作前台发起端，须置为 `false`）。
     pub remote_target_enabled: bool,
+    /// 是否启用真实局域网 UDP 组播信标发现循环（面向用户的桌面/手机/`aa4c up` 开启，进程内单测默认关闭防互串）。
+    pub lan_discovery: bool,
+    /// 局域网组播发现组地址与端口（默认 `239.255.41.43:41236`）。
+    pub beacon_group: SocketAddrV4,
+    /// 可选显式指定自建中转站 UDP 数据面监听地址。
+    pub relay_udp_bind: Option<SocketAddr>,
+    /// 可选显式指定自建中转站 TLS 1.3/TCP 回退监听地址。
+    pub relay_tcp_bind: Option<SocketAddr>,
 }
 
 impl EngineOptions {
+    /// 进程内回环默认配置（用于自动化测试与短生命周期命令，不主动对外广播）。
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             data_dir: data_dir.into(),
@@ -76,6 +87,19 @@ impl EngineOptions {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             save_dir: None,
             remote_target_enabled: true,
+            lan_discovery: false,
+            beacon_group: SocketAddrV4::new(DEFAULT_BEACON_MULTICAST_V4, DEFAULT_BEACON_PORT),
+            relay_udp_bind: None,
+            relay_tcp_bind: None,
+        }
+    }
+
+    /// 面向真实用户的桌面/移动端外壳配置：监听非回环网卡并开启局域网信标自动发现。
+    pub fn for_shell(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
+            lan_discovery: true,
+            ..Self::new(data_dir)
         }
     }
 
@@ -96,6 +120,26 @@ impl EngineOptions {
 
     pub fn with_remote_target_enabled(mut self, enabled: bool) -> Self {
         self.remote_target_enabled = enabled;
+        self
+    }
+
+    pub fn with_lan_discovery(mut self, enabled: bool) -> Self {
+        self.lan_discovery = enabled;
+        self
+    }
+
+    pub fn with_beacon_group(mut self, group: SocketAddrV4) -> Self {
+        self.beacon_group = group;
+        self
+    }
+
+    pub fn with_relay_udp_bind(mut self, addr: SocketAddr) -> Self {
+        self.relay_udp_bind = Some(addr);
+        self
+    }
+
+    pub fn with_relay_tcp_bind(mut self, addr: SocketAddr) -> Self {
+        self.relay_tcp_bind = Some(addr);
         self
     }
 }
@@ -248,10 +292,37 @@ pub struct QueuedSendSummary {
     pub last_attempt_at: Option<u64>,
 }
 
+/// 等待邀请方人工确认的入站联系人请求摘要（P0-4 / flows.md）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingContactRequestSummary {
+    pub approval_id: String,
+    pub invite_id: String,
+    pub peer_person_fingerprint: String,
+    pub peer_name: String,
+    pub safety_digits: String,
+    pub safety_symbols: String,
+    pub received_at: u64,
+}
+
+pub(crate) struct PendingContactRequest {
+    pub(crate) summary: PendingContactRequestSummary,
+    pub(crate) decision_tx: Option<oneshot::Sender<(bool, Option<String>)>>,
+}
+
+impl fmt::Debug for PendingContactRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PendingContactRequest")
+            .field("summary", &self.summary)
+            .finish_non_exhaustive()
+    }
+}
+
 struct QueuedSendEntry {
     summary: QueuedSendSummary,
     peer_key: PublicKey,
-    plan: SendPlan,
+    plan: Option<SendPlan>,
+    /// 非受限主机路径列表（`Some` 表示可跨重启恢复并重投前重新构建 `SendPlan`；受限会话为 `None` 不持久化）。
+    persist_host_paths: Option<Vec<String>>,
 }
 
 impl fmt::Debug for QueuedSendEntry {
@@ -265,11 +336,16 @@ impl fmt::Debug for QueuedSendEntry {
 #[derive(Debug, Default)]
 pub(crate) struct LiveState {
     pub(crate) nearby: BTreeMap<String, NearbyPeer>,
+    /// 由真实局域网信标自动发现的设备公钥集合（用于 15 秒超时离线清扫，不误删手动/测试条目）。
+    pub(crate) discovered_nearby_keys: BTreeSet<String>,
     pub(crate) my_devices: BTreeMap<String, MyDeviceSummary>,
     pub(crate) transfers: BTreeMap<String, TransferRecord>,
     pub(crate) cancel_handles: BTreeMap<String, CancelHandle>,
     send_queue: BTreeMap<String, QueuedSendEntry>,
     pending_inbox: BTreeMap<String, PendingInboxEntry>,
+    pub(crate) pending_contact_requests: BTreeMap<String, PendingContactRequest>,
+    pub(crate) in_flight_invites: BTreeSet<String>,
+    pub(crate) in_flight_shares: BTreeSet<String>,
     pub(crate) inbox_history: Vec<InboxItem>,
     pub(crate) gate: InboxGate,
     inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
@@ -391,7 +467,22 @@ impl LiveRuntime {
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("local addr: {e}")))?;
 
         let relay_settings = store.relay_settings().unwrap_or_default();
-        let relay_bind = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        // 推导中转站 UDP 数据面与 TCP 回退监听地址：
+        // - 回环测试默认绑定 127.0.0.1:0（零端口冲突）；
+        // - 非回环显式端口（如 Docker 0.0.0.0:41234）时，TCP 回退复用同端口（41234/TCP），
+        //   UDP 数据面默认使用下一端口（41235/UDP），均可经选项显式覆盖。
+        let relay_bind = options.relay_udp_bind.unwrap_or_else(|| {
+            if options.bind_addr.ip().is_loopback() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            } else if options.bind_addr.port() != 0 {
+                SocketAddr::new(
+                    options.bind_addr.ip(),
+                    options.bind_addr.port().saturating_add(1),
+                )
+            } else {
+                SocketAddr::new(options.bind_addr.ip(), 0)
+            }
+        });
         let relay_server = runtime
             .block_on(async {
                 RelayServer::bind(
@@ -404,6 +495,33 @@ impl LiveRuntime {
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("bind relay server: {e}")))?;
 
         let mut initial_state = LiveState::default();
+        // 从持久化状态库恢复已加入过的「我的其他设备」（分离身份与短期在线地址）及吊销状态。
+        let revoked_set: BTreeSet<PublicKey> = store
+            .list_revocations_for(&identity.person)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| r.target_device)
+            .collect();
+        for dev in store.list_my_devices().unwrap_or_default() {
+            if dev.device_hex == identity.device.to_hex() {
+                continue;
+            }
+            let is_revoked = dev.revoked
+                || PublicKey::from_hex(&dev.device_hex).is_ok_and(|k| revoked_set.contains(&k));
+            initial_state.my_devices.insert(
+                dev.device_hex.clone(),
+                MyDeviceSummary {
+                    device_hex: dev.device_hex,
+                    device_fingerprint: dev.device_fingerprint,
+                    name: dev.name,
+                    platform: dev.platform,
+                    role: dev.role,
+                    addr: None,
+                    is_self: false,
+                    revoked: is_revoked,
+                },
+            );
+        }
         initial_state.my_devices.insert(
             identity.device.to_hex(),
             MyDeviceSummary {
@@ -417,6 +535,48 @@ impl LiveRuntime {
                 revoked: false,
             },
         );
+        // 恢复跨重启持久化的非受限待发送队列（delivering 复位为 waiting_peer）。
+        let mut max_queue_seq: u64 = 0;
+        for item in store.list_send_queue().unwrap_or_default() {
+            if let Some(num) = item
+                .id
+                .strip_prefix("q-")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                max_queue_seq = max_queue_seq.max(num);
+            }
+            let Ok(peer_key) = PublicKey::from_hex(&item.peer_key_hex) else {
+                continue;
+            };
+            let restored_status = if item.status == "delivering" {
+                "waiting_peer".to_string()
+            } else {
+                item.status.clone()
+            };
+            let persist_host_paths = Some(item.host_paths.clone());
+            initial_state.send_queue.insert(
+                item.id.clone(),
+                QueuedSendEntry {
+                    summary: QueuedSendSummary {
+                        id: item.id,
+                        to: item.to,
+                        peer_device: item.peer_device,
+                        relation: item.relation,
+                        status: restored_status,
+                        files: item.files,
+                        text: item.text,
+                        attempts: item.attempts,
+                        transfer_id: item.transfer_id,
+                        last_error: item.last_error,
+                        created_at: item.created_at,
+                        last_attempt_at: item.last_attempt_at,
+                    },
+                    peer_key,
+                    plan: None,
+                    persist_host_paths,
+                },
+            );
+        }
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let live = Arc::new(Self {
@@ -442,7 +602,7 @@ impl LiveRuntime {
             shutdown_tx,
             remote_target_enabled: options.remote_target_enabled,
             in_background: AtomicBool::new(false),
-            seq: AtomicU64::new(1),
+            seq: AtomicU64::new(max_queue_seq.saturating_add(1)),
         });
 
         // 启动与 UDP RelayServer 共享策略/吊销/circuit 的极窄 TLS 1.3 over TCP 回退监听（ADR 0022）。
@@ -457,7 +617,15 @@ impl LiveRuntime {
                 .handshake_context()
                 .map_err(|e| aa4c_net::NetError::RelayRejected(e.message))
         });
-        let tcp_bind = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let tcp_bind = options.relay_tcp_bind.unwrap_or_else(|| {
+            if options.bind_addr.ip().is_loopback() {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+            } else if options.bind_addr.port() != 0 {
+                SocketAddr::new(options.bind_addr.ip(), options.bind_addr.port())
+            } else {
+                SocketAddr::new(options.bind_addr.ip(), 0)
+            }
+        });
         let tcp_srv = live
             .runtime
             .block_on(async {
@@ -474,6 +642,17 @@ impl LiveRuntime {
             })?;
         let _ = live.relay_tcp_server.set(tcp_srv);
 
+        // 同步展开持久化中转策略（包含空间社交中转成员列表）。
+        live.refresh_relay_limits();
+
+        if options.lan_discovery {
+            crate::discovery::spawn_lan_discovery(
+                live.clone(),
+                options.beacon_group,
+                shutdown_rx.clone(),
+            );
+        }
+
         spawn_accept_loop(live.clone(), shutdown_rx);
         Ok(live)
     }
@@ -484,6 +663,17 @@ impl LiveRuntime {
 
     pub(crate) fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// 返回对外可供同局域网设备访问的地址（将 `0.0.0.0` / `::` 解析为探测到的真实本地局域网 IP）。
+    pub(crate) fn advertise_addr(&self) -> Option<SocketAddr> {
+        if self.local_addr.ip().is_loopback() {
+            return Some(self.local_addr);
+        }
+        if self.local_addr.ip().is_unspecified() {
+            return detect_local_lan_ip().map(|ip| SocketAddr::new(ip, self.local_addr.port()));
+        }
+        Some(self.local_addr)
     }
 
     pub(crate) fn save_dir(&self) -> &PathBuf {
@@ -691,6 +881,7 @@ impl LiveRuntime {
                 }
             }
         }
+        let _ = self.persist_my_devices();
         self.relay_server.revoke_device(target_device);
         Ok(rev)
     }
@@ -984,9 +1175,68 @@ impl LiveRuntime {
         guard.my_devices.values().cloned().collect()
     }
 
+    pub(crate) fn persist_my_devices(&self) -> Result<(), CommandError> {
+        let records: Vec<PersistedMyDevice> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .my_devices
+                .values()
+                .filter(|d| !d.is_self)
+                .map(|d| PersistedMyDevice {
+                    device_hex: d.device_hex.clone(),
+                    device_fingerprint: d.device_fingerprint.clone(),
+                    name: d.name.clone(),
+                    platform: d.platform.clone(),
+                    role: d.role,
+                    revoked: d.revoked,
+                })
+                .collect()
+        };
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .save_my_devices(&records)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
+    pub(crate) fn persist_send_queue(&self) -> Result<(), CommandError> {
+        let records: Vec<PersistedQueuedSend> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .send_queue
+                .values()
+                .filter_map(|e| {
+                    let host_paths = e.persist_host_paths.as_ref()?.clone();
+                    Some(PersistedQueuedSend {
+                        id: e.summary.id.clone(),
+                        to: e.summary.to.clone(),
+                        peer_key_hex: e.peer_key.to_hex(),
+                        peer_device: e.summary.peer_device.clone(),
+                        relation: e.summary.relation.clone(),
+                        status: e.summary.status.clone(),
+                        files: e.summary.files.clone(),
+                        host_paths,
+                        text: e.summary.text.clone(),
+                        attempts: e.summary.attempts,
+                        transfer_id: e.summary.transfer_id.clone(),
+                        last_error: e.summary.last_error.clone(),
+                        created_at: e.summary.created_at,
+                        last_attempt_at: e.summary.last_attempt_at,
+                    })
+                })
+                .collect()
+        };
+        let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store
+            .save_send_queue(&records)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
     pub(crate) fn register_my_device(&self, dev: MyDeviceSummary) {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.my_devices.insert(dev.device_hex.clone(), dev);
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.my_devices.insert(dev.device_hex.clone(), dev);
+        }
+        let _ = self.persist_my_devices();
     }
 
     pub(crate) fn register_my_device_live(self: &Arc<Self>, dev: MyDeviceSummary) {
@@ -1071,6 +1321,103 @@ impl LiveRuntime {
         store
             .remove_contact(&found.person)
             .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+    }
+
+    pub(crate) fn classify_nearby_device_relation(&self, device: &PublicKey) -> String {
+        let hex = device.to_hex();
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .my_devices
+            .get(&hex)
+            .is_some_and(|d| !d.is_self && !d.revoked)
+        {
+            return "my_device".to_string();
+        }
+        for (person, devs) in &guard.known_member_devices {
+            if devs.iter().any(|(dk, _)| dk == device) {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                if store
+                    .list_contacts()
+                    .ok()
+                    .is_some_and(|list| list.iter().any(|c| c.person == *person))
+                {
+                    return "contact".to_string();
+                }
+            }
+        }
+        "stranger".to_string()
+    }
+
+    /// 由真实局域网信标循环上报发现的设备：仅在新增或地址/关系变化时发 `nearby.changed` 避免刷屏，
+    /// 同时自动唤醒等待该设备的 `send.queue` 条目。
+    pub(crate) fn observe_discovered_nearby(self: &Arc<Self>, peer: NearbyPeer) {
+        let peer_hex = peer.device_hex.clone();
+        let peer_addr = peer.addr;
+        let changed = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.discovered_nearby_keys.insert(peer_hex.clone());
+            let prev = guard.nearby.get(&peer_hex);
+            let is_changed = match prev {
+                None => true,
+                Some(old) => {
+                    old.addr != peer.addr
+                        || old.display_name != peer.display_name
+                        || old.relation != peer.relation
+                }
+            };
+            guard.nearby.insert(peer_hex.clone(), peer.clone());
+            is_changed
+        };
+        if changed {
+            self.events.publish(
+                "nearby.changed",
+                json!({
+                    "action": "found",
+                    "device": peer.device_fingerprint,
+                    "name": peer.display_name,
+                    "relation": peer.relation,
+                    "addr": peer.addr.to_string(),
+                }),
+            );
+        }
+        self.trigger_queued_sends_for_peer(&peer_hex, peer_addr);
+    }
+
+    /// 清扫超过 `expiry_secs` 秒未续期的组播发现设备并发出离线事件。
+    pub(crate) fn expire_stale_nearby(&self, now: u64, expiry_secs: u64) {
+        let expired: Vec<NearbyPeer> = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let stale_keys: Vec<String> = guard
+                .discovered_nearby_keys
+                .iter()
+                .filter(|k| {
+                    guard
+                        .nearby
+                        .get(*k)
+                        .is_some_and(|p| now.saturating_sub(p.last_seen) > expiry_secs)
+                })
+                .cloned()
+                .collect();
+            let mut out = Vec::with_capacity(stale_keys.len());
+            for k in stale_keys {
+                guard.discovered_nearby_keys.remove(&k);
+                if let Some(p) = guard.nearby.remove(&k) {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        for peer in expired {
+            self.events.publish(
+                "nearby.changed",
+                json!({
+                    "action": "expired",
+                    "device": peer.device_fingerprint,
+                    "name": peer.display_name,
+                    "relation": peer.relation,
+                }),
+            );
+        }
     }
 
     pub(crate) fn register_nearby(self: &Arc<Self>, peer: NearbyPeer) {
@@ -1200,6 +1547,7 @@ impl LiveRuntime {
         relation: String,
         addr_hint: Option<SocketAddr>,
         plan: SendPlan,
+        persist_host_paths: Option<Vec<String>>,
     ) -> Result<QueuedSendSummary, CommandError> {
         let queue_id = format!("q-{}", self.next_seq());
         let files: Vec<String> = plan
@@ -1229,10 +1577,12 @@ impl LiveRuntime {
                 QueuedSendEntry {
                     summary: summary.clone(),
                     peer_key,
-                    plan,
+                    plan: Some(plan),
+                    persist_host_paths,
                 },
             );
         }
+        self.persist_send_queue()?;
         self.events.publish(
             "send.queued",
             json!({
@@ -1294,6 +1644,7 @@ impl LiveRuntime {
             entry.summary.status = "cancelled".to_string();
             (entry.summary.clone(), entry.summary.transfer_id.clone())
         };
+        self.persist_send_queue()?;
         if let Some(tx_id) = active_transfer {
             let _ = self.cancel_transfer(&tx_id);
         }
@@ -1380,7 +1731,7 @@ impl LiveRuntime {
     ) {
         let prepared = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (peer_key, mut plan, addr) = {
+            let (peer_key, cached_plan, host_paths, text, addr) = {
                 let Some(entry) = guard.send_queue.get(&queue_id) else {
                     return;
                 };
@@ -1388,12 +1739,52 @@ impl LiveRuntime {
                     return;
                 }
                 let hex = entry.peer_key.to_hex();
+                // 重投前复核目标设备未被吊销，绝不向已吊销设备续投（P0-6）。
+                if entry.summary.relation == "my_device"
+                    && guard.my_devices.get(&hex).is_some_and(|d| d.revoked)
+                {
+                    drop(guard);
+                    self.abort_queued_item(&queue_id, "target device has been revoked");
+                    return;
+                }
                 let resolved_addr = addr_override
                     .or_else(|| guard.nearby.get(&hex).map(|p| p.addr))
                     .or_else(|| guard.my_devices.get(&hex).and_then(|d| d.addr));
-                (entry.peer_key, entry.plan.clone(), resolved_addr)
+                (
+                    entry.peer_key,
+                    entry.plan.clone(),
+                    entry.persist_host_paths.clone(),
+                    entry.summary.text.clone(),
+                    resolved_addr,
+                )
             };
             let transfer_id = self.next_transfer_id();
+            let mut plan = match cached_plan {
+                Some(p) => p,
+                None => {
+                    let rebuilt = if let Some(t) = text {
+                        SendPlan::text(&transfer_id, t)
+                    } else if let Some(paths) = host_paths {
+                        let bufs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
+                        SendPlan::from_host_paths(&transfer_id, &bufs)
+                    } else {
+                        Err(aa4c_files::FilesError::InvalidPlan(
+                            "queued send has no restorable source",
+                        ))
+                    };
+                    match rebuilt {
+                        Ok(p) => p,
+                        Err(err) => {
+                            drop(guard);
+                            self.abort_queued_item(
+                                &queue_id,
+                                &format!("source unavailable: {err}"),
+                            );
+                            return;
+                        }
+                    }
+                }
+            };
             plan.transfer_id = transfer_id.clone();
             if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
                 entry.summary.status = "delivering".to_string();
@@ -1427,6 +1818,7 @@ impl LiveRuntime {
             (peer_key, plan, addr, transfer_id, cancel_rx)
         };
 
+        let _ = self.persist_send_queue();
         let (peer_key, plan, peer_addr, tx_id, cancel_rx) = prepared;
         let this = Arc::clone(self);
         let candidates = peer_addr
@@ -1454,6 +1846,7 @@ impl LiveRuntime {
                         entry.summary.last_error = Some(err.message.clone());
                     }
                     drop(guard);
+                    let _ = this.persist_send_queue();
                     this.events.publish(
                         "send.queue_retry_deferred",
                         json!({
@@ -1486,6 +1879,7 @@ impl LiveRuntime {
                         entry.summary.transfer_id = Some(tx_id.clone());
                     }
                     drop(guard);
+                    let _ = this.persist_send_queue();
                     this.events.publish(
                         "transfer.done",
                         json!({
@@ -1516,6 +1910,8 @@ impl LiveRuntime {
                         entry.summary.status = "rejected".to_string();
                         entry.summary.last_error = Some(msg);
                     }
+                    drop(guard);
+                    let _ = this.persist_send_queue();
                 }
                 Err(aa4c_files::FilesError::Cancelled(reason)) => {
                     let msg = reason.as_deref().unwrap_or("cancelled").to_string();
@@ -1525,6 +1921,8 @@ impl LiveRuntime {
                         entry.summary.status = "cancelled".to_string();
                         entry.summary.last_error = Some(msg);
                     }
+                    drop(guard);
+                    let _ = this.persist_send_queue();
                 }
                 Err(err) => {
                     let msg = err.to_string();
@@ -1537,6 +1935,7 @@ impl LiveRuntime {
                         entry.summary.last_error = Some(msg.clone());
                     }
                     drop(guard);
+                    let _ = this.persist_send_queue();
                     this.events.publish(
                         "send.queue_retry_deferred",
                         json!({
@@ -1550,6 +1949,24 @@ impl LiveRuntime {
             conn.peer.close(b"done");
             drop(conn.bridge);
         });
+    }
+
+    fn abort_queued_item(&self, queue_id: &str, reason: &str) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.send_queue.get_mut(queue_id) {
+                entry.summary.status = "cancelled".to_string();
+                entry.summary.last_error = Some(reason.to_string());
+            }
+        }
+        let _ = self.persist_send_queue();
+        self.events.publish(
+            "send.queue_cancelled",
+            json!({
+                "queue_id": queue_id,
+                "reason": reason,
+            }),
+        );
     }
 
     pub(crate) fn list_nearby(&self) -> Vec<NearbyPeer> {
@@ -1978,13 +2395,38 @@ impl LiveRuntime {
         auto_close_after_done: bool,
     ) -> Result<Value, CommandError> {
         let session_id = format!("wd-{}-{}", now_secs(), self.next_seq());
-        let bind = bind_addr.unwrap_or_else(|| {
-            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
-        });
-        let advertise_ip = if bind.ip().is_unspecified() {
-            Some(self.local_addr.ip())
-        } else {
-            Some(bind.ip())
+        let (bind, advertise_ip) = match bind_addr {
+            Some(explicit) => {
+                let adv = if explicit.ip().is_unspecified() {
+                    detect_local_lan_ip().or_else(|| {
+                        if self.local_addr.ip().is_loopback() {
+                            Some(self.local_addr.ip())
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    Some(explicit.ip())
+                };
+                (explicit, adv)
+            }
+            None if self.local_addr.ip().is_loopback() => (
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ),
+            None => {
+                let Some(lan_ip) = detect_local_lan_ip() else {
+                    return Err(CommandError::new(
+                        ErrorCode::Unreachable,
+                        "未检测到可用的局域网 IP 地址，无法启动跨设备扫码收发页",
+                    )
+                    .with_hint("请先连接同一 Wi-Fi / 局域网，或通过 Wi-Fi Direct / 临时热点建链"));
+                };
+                (
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+                    Some(lan_ip),
+                )
+            }
         };
         let cfg = WebDropConfig {
             session_id: session_id.clone(),
