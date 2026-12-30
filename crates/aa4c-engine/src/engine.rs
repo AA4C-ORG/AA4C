@@ -2,8 +2,9 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use aa4c_id::{DeviceCert, DeviceKey, PrimaryEpoch, PublicKey};
 use aa4c_state::{ContactRecord, DiscoverySecret, LocalIdentityRecord};
@@ -144,6 +145,8 @@ pub struct Engine {
     commands: BTreeMap<String, Box<dyn Command>>,
     session: Session,
     dispatcher: Option<Arc<CommandDispatcher>>,
+    /// 独占持有底层 tokio Runtime，保证只在同步线程安全关闭并回收全部后台任务后释放状态库锁。
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -157,9 +160,7 @@ impl std::fmt::Debug for Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(live) = &self.session.live {
-            live.shutdown();
-        }
+        self.shutdown();
     }
 }
 
@@ -174,8 +175,8 @@ impl Engine {
     /// 启动带持久化状态库、身份密钥、QUIC 监听与收发运行时的完整引擎。
     pub fn start(options: EngineOptions) -> Result<Self, CommandError> {
         let events = Arc::new(EventBus::default());
-        let live = LiveRuntime::start(options, None, Arc::clone(&events))?;
-        Ok(Self::finish_live_start(events, live))
+        let (live, runtime) = LiveRuntime::start(options, None, Arc::clone(&events))?;
+        Ok(Self::finish_live_start(events, live, runtime))
     }
 
     /// 以已有身份签发的设备证书（例如普通设备 NAS，无身份根私钥）启动节点。
@@ -187,15 +188,19 @@ impl Engine {
         device_key: DeviceKey,
     ) -> Result<Self, CommandError> {
         let events = Arc::new(EventBus::default());
-        let live = LiveRuntime::start(
+        let (live, runtime) = LiveRuntime::start(
             options,
             Some((person, epoch_chain, device_cert, device_key)),
             Arc::clone(&events),
         )?;
-        Ok(Self::finish_live_start(events, live))
+        Ok(Self::finish_live_start(events, live, runtime))
     }
 
-    fn finish_live_start(events: Arc<EventBus>, live: Arc<LiveRuntime>) -> Self {
+    fn finish_live_start(
+        events: Arc<EventBus>,
+        live: Arc<LiveRuntime>,
+        runtime: tokio::runtime::Runtime,
+    ) -> Self {
         let session = Session {
             events,
             live: Some(Arc::clone(&live)),
@@ -212,6 +217,7 @@ impl Engine {
             commands: BTreeMap::new(),
             session,
             dispatcher: Some(dispatcher),
+            runtime: Mutex::new(Some(runtime)),
         }
     }
 
@@ -263,6 +269,10 @@ impl Engine {
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.session.live.as_ref().map(|l| l.local_addr())
+    }
+
+    pub fn advertise_addr(&self) -> Option<SocketAddr> {
+        self.session.live.as_ref().and_then(|l| l.advertise_addr())
     }
 
     pub fn save_dir(&self) -> Option<PathBuf> {
@@ -349,10 +359,25 @@ impl Engine {
         live.connect_stdio(peer_key, peer_addr, service.to_string())
     }
 
-    /// 优雅关停底层 QUIC 端点与后台任务，释放端口与线程。
+    /// 优雅关停底层 QUIC 端点、中转站与全部后台异步任务，确保释放端口与状态库文件锁。
     pub fn shutdown(&self) {
         if let Some(live) = &self.session.live {
             live.shutdown();
+        }
+        let runtime = self
+            .runtime
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(rt) = runtime {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let _ = std::thread::spawn(move || {
+                    rt.shutdown_timeout(Duration::from_secs(5));
+                })
+                .join();
+            } else {
+                rt.shutdown_timeout(Duration::from_secs(5));
+            }
         }
     }
 

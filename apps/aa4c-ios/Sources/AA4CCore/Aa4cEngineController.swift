@@ -18,8 +18,8 @@ private final class EventListenerAdapter: MobileEventListener, @unchecked Sendab
 /// 全部业务逻辑与授权决策 100% 委托给 Rust 引擎命令注册表（`MobileEngine.runCommand`）；
 /// 本类只负责：
 /// 1. 以 `MobileEngine.startIos` 启动引擎（强制 `remote_target_enabled = false`，只作前台远程发起端）；
-/// 2. 将 `IosProximityBridge` 探测到的实时网络能力上报给引擎；
-/// 3. 对接 iOS 前后台生命周期（切后台调用 `enterBackground()` 释放临时本地端口转发，回前台自动重投队列）。
+/// 2. 将 `IosProximityBridge` 探测到的实时网络能力上报给引擎（由引擎去重避免自触发循环）；
+/// 3. 对接 iOS 前后台生命周期与 `BGProcessingTask` 空间同步。
 public final class Aa4cEngineController: @unchecked Sendable {
     public let engine: MobileEngine
     public let proximityBridge: IosProximityBridge
@@ -101,11 +101,42 @@ public final class Aa4cEngineController: @unchecked Sendable {
         return engine.enterForeground()
     }
 
-    /// 打开邀请链接或一次性发送链接（由用户点「粘贴链接」或 Universal Links 人工确认后调用）。
+    /// 打开邀请链接或一次性发送链接（严格校验完整前缀，绝不靠模糊子串猜测）。
     public func openConfirmedLink(_ rawLink: String) throws -> String {
         let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cmd = trimmed.contains("/s/#") ? "share.accept" : "contacts.invite.accept"
-        return try runCommand(cmd, params: ["link": trimmed], humanPresent: true)
+        if trimmed.hasPrefix("https://aa4c.com/s/#"), trimmed.count > "https://aa4c.com/s/#".count {
+            return try runCommand("share.accept", params: ["link": trimmed], humanPresent: true)
+        }
+        if trimmed.hasPrefix("https://aa4c.com/i/#"), trimmed.count > "https://aa4c.com/i/#".count {
+            return try runCommand("contacts.invite.accept", params: ["link": trimmed], humanPresent: true)
+        }
+        throw MobileError.CommandFailed(
+            code: "invalid_params",
+            detail: "链接必须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头且包含完整片段",
+            hint: "请从原消息完整复制包含 # 及之后内容的网址",
+            retryable: false
+        )
+    }
+
+    /// 供 `BGProcessingTask` 与前台补传调用：遍历全部未退出的活跃空间并执行 `folders.sync`。
+    /// 任一活跃空间同步失败时返回 `false`，绝不吞错报成功。
+    public func syncActiveSpaces() -> Bool {
+        guard let raw = try? runCommand("spaces.list", params: [:], humanPresent: false),
+              let data = raw.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let spaces = obj["spaces"] as? [[String: Any]]
+        else {
+            return false
+        }
+        var allOk = true
+        for sp in spaces {
+            if (sp["left"] as? Bool) == true { continue }
+            guard let spaceId = sp["space_id"] as? String, !spaceId.isEmpty else { continue }
+            if (try? runCommand("folders.sync", params: ["space_id": spaceId], humanPresent: false)) == nil {
+                allOk = false
+            }
+        }
+        return allOk
     }
 
     /// 在 iOS 前台为「我的设备」打开只监听 `127.0.0.1` 的远程服务端口转发（供 SSH / SubnetDesk 使用）。

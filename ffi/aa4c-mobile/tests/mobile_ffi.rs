@@ -82,8 +82,8 @@ fn mobile_ffi_runs_commands_streams_events_and_bridges_android_proximity() {
         events: Arc::clone(&received_events),
     }));
 
-    // 薄壳上报运行时近场能力（触发 proximity.routes_changed 事件）。
-    engine.report_proximity_capabilities(MobileProximityCapabilities {
+    // 重复上报 3 次完全相同的近场能力，只应产生 1 次 proximity.routes_changed 事件（防止自刷新循环）。
+    let same_caps = MobileProximityCapabilities {
         lan_available: true,
         wifi_direct_available: true,
         wifi_direct_reason: None,
@@ -92,7 +92,10 @@ fn mobile_ffi_runs_commands_streams_events_and_bridges_android_proximity() {
         system_handoff_available: true,
         system_handoff_label: Some("系统分享（Quick Share / 蓝牙）".to_string()),
         system_handoff_reason: None,
-    });
+    };
+    engine.report_proximity_capabilities(same_caps.clone());
+    engine.report_proximity_capabilities(same_caps.clone());
+    engine.report_proximity_capabilities(same_caps);
 
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(2) {
@@ -106,12 +109,16 @@ fn mobile_ffi_runs_commands_streams_events_and_bridges_android_proximity() {
         }
         thread::sleep(Duration::from_millis(20));
     }
-    assert!(
-        received_events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == "proximity.routes_changed")
+    thread::sleep(Duration::from_millis(120));
+    let route_event_count = received_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == "proximity.routes_changed")
+        .count();
+    assert_eq!(
+        route_event_count, 1,
+        "identical proximity capabilities must not repeatedly emit proximity.routes_changed"
     );
 
     // 命令列表与引擎真源一致。

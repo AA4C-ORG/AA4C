@@ -28,9 +28,11 @@ use aa4c_wire::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
-use crate::runtime::{InboxItem, LiveRuntime, TransferRecord};
+use crate::runtime::{
+    InboxItem, LiveRuntime, PendingContactRequest, PendingContactRequestSummary, TransferRecord,
+};
 
 pub const INVITE_URL_PREFIX: &str = "https://aa4c.com/i/#";
 pub const SHARE_URL_PREFIX: &str = "https://aa4c.com/s/#";
@@ -194,14 +196,17 @@ impl LiveRuntime {
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
         };
         let stats = self.relay_server.stats();
-        let reachable_externally = settings.public_addr.is_some()
-            || (!self.local_addr.ip().is_loopback() && !self.local_addr.ip().is_unspecified());
+        let has_public_addr = settings.public_addr.is_some();
+        let non_loopback_listen = !self.local_addr.ip().is_loopback();
+        let reachable_externally = has_public_addr;
         let reachability_note = if !settings.enabled {
             "中转站未开启"
-        } else if reachable_externally {
-            "中转站已开启并配置对外可达地址"
+        } else if has_public_addr {
+            "中转站已开启并配置公网地址（尚未执行外部探针实测，请确认防火墙/路由器已放行控制面、UDP 数据面与 TCP 回退端口）"
+        } else if non_loopback_listen {
+            "中转站已开启并监听本地网卡，但尚未配置公网地址/DDNS，当前仅保证同局域网可达"
         } else {
-            "它暂时只能在局域网/回环内被访问，暂帮不了外面的设备（可配置公网 IPv6、DDNS 或路由器端口映射）"
+            "它暂时只能在回环/本机内被访问，暂帮不了外面的设备（请绑定非回环地址并配置公网 IPv6、DDNS 或路由器端口映射）"
         };
 
         Ok(json!({
@@ -997,6 +1002,31 @@ impl LiveRuntime {
         let (relay_control_addr, relay_device) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
+        let direct_addrs = if include_direct_addr {
+            match self.advertise_addr() {
+                Some(addr) => vec![addr.to_string()],
+                None if relay_control_addr.is_none() => {
+                    return Err(CommandError::new(
+                        ErrorCode::Unreachable,
+                        "当前无可用局域网直连地址，且未连接任何自建中转站，无法生成可达的邀请链接",
+                    )
+                    .with_hint("请先连接局域网，或开启/接入自建中转站后再生成邀请链接"));
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let reachability_warning = if relay_control_addr.is_none()
+            && direct_addrs
+                .iter()
+                .all(|s| s.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback()))
+        {
+            Some("当前链接仅含本机回环地址且无自建中转站担保，其他设备无法直接访问")
+        } else {
+            None
+        };
+
         let local = self.local_identity();
         let payload = InviteLinkPayload {
             v: 1,
@@ -1004,11 +1034,7 @@ impl LiveRuntime {
             device: local.device.to_hex(),
             name: self.config().me.device_name,
             token,
-            addrs: if include_direct_addr {
-                vec![self.local_addr.to_string()]
-            } else {
-                Vec::new()
-            },
+            addrs: direct_addrs,
             relay_control_addr: relay_control_addr.clone(),
             relay_device: relay_device.clone(),
             expires_at,
@@ -1042,6 +1068,7 @@ impl LiveRuntime {
             "link": link,
             "expires_at": expires_at,
             "has_relay_voucher": relay_control_addr.is_some(),
+            "reachability_warning": reachability_warning,
         }))
     }
 
@@ -1072,7 +1099,71 @@ impl LiveRuntime {
         Ok(found)
     }
 
-    /// 接受远程邀请链接：沿连接阶梯连向邀请方、出示口令、交换发现密钥并返回核对码提示。
+    /// 只读离线预览邀请链接元数据（不发网络请求、不消耗口令，供 UI 先展示邀请人与核对码再由人确认）。
+    pub(crate) fn preview_invite_link(&self, link: &str) -> Result<Value, CommandError> {
+        let Some(encoded) = link.strip_prefix(INVITE_URL_PREFIX) else {
+            return Err(CommandError::invalid_params(
+                "invite link must start with https://aa4c.com/i/#",
+            ));
+        };
+        let raw = base64url_decode(encoded)?;
+        let payload: InviteLinkPayload = serde_json::from_slice(&raw)
+            .map_err(|e| CommandError::invalid_params(format!("invalid invite payload: {e}")))?;
+        let peer_person = PublicKey::from_hex(&payload.person)
+            .map_err(|_| CommandError::invalid_params("invalid inviter person key"))?;
+        let my_person = self.local_identity().person;
+        let code = derive_safety_code(&my_person, &peer_person, payload.token.as_bytes());
+        Ok(json!({
+            "inviter_name": payload.name,
+            "inviter_fingerprint": peer_person.fingerprint().short_hex(),
+            "expires_at": payload.expires_at,
+            "expired": payload.expires_at <= now_secs(),
+            "has_relay_voucher": payload.relay_control_addr.is_some(),
+            "safety_code": {
+                "digits": code.digits,
+                "symbols": code.symbols,
+            },
+        }))
+    }
+
+    /// 列出正在等待邀请方人工审批的入站联系人请求（P0-4 / flows.md）。
+    pub(crate) fn list_pending_contact_requests(&self) -> Vec<PendingContactRequestSummary> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .pending_contact_requests
+            .values()
+            .map(|r| r.summary.clone())
+            .collect()
+    }
+
+    /// 邀请方人工批准或拒绝入站联系人邀请请求（`contacts.invite.approve`）。
+    pub(crate) fn approve_contact_invite(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        remark: Option<String>,
+    ) -> Result<Value, CommandError> {
+        let entry = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending_contact_requests.remove(approval_id)
+        };
+        let Some(mut pending) = entry else {
+            return Err(CommandError::not_found(format!(
+                "no pending contact invite request `{approval_id}`"
+            )));
+        };
+        let Some(tx) = pending.decision_tx.take() else {
+            return Err(CommandError::internal("contact request already decided"));
+        };
+        let _ = tx.send((approve, remark));
+        Ok(json!({
+            "approval_id": pending.summary.approval_id,
+            "approved": approve,
+            "peer_person_fingerprint": pending.summary.peer_person_fingerprint,
+        }))
+    }
+
+    /// 接受远程邀请链接：沿连接阶梯连向邀请方、出示口令、等待邀请方人工确认并交换发现密钥。
     pub(crate) fn accept_invite_link(
         &self,
         link: &str,
@@ -1141,9 +1232,11 @@ impl LiveRuntime {
             )
             .await
             .map_err(map_redeem_io_err)?;
-            let reply = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut recv))
+            let reply = tokio::time::timeout(Duration::from_secs(35), read_frame(&mut recv))
                 .await
-                .map_err(|_| CommandError::new(ErrorCode::Unreachable, "invite reply timed out"))?
+                .map_err(|_| {
+                    CommandError::new(ErrorCode::Unreachable, "invite approval timed out")
+                })?
                 .map_err(map_redeem_io_err)?;
             finish_gracefully(&mut send, &mut recv).await;
             conn.peer.close(b"done");
@@ -1214,6 +1307,31 @@ impl LiveRuntime {
         let (relay_control_addr, relay_device) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
+        let direct_addrs = if include_direct_addr {
+            match self.advertise_addr() {
+                Some(addr) => vec![addr.to_string()],
+                None if relay_control_addr.is_none() => {
+                    return Err(CommandError::new(
+                        ErrorCode::Unreachable,
+                        "当前无可用局域网直连地址，且未连接任何自建中转站，无法生成可达的一次性发送链接",
+                    )
+                    .with_hint("请先连接局域网，或开启/接入自建中转站后再生成发送链接"));
+                }
+                None => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let reachability_warning = if relay_control_addr.is_none()
+            && direct_addrs
+                .iter()
+                .all(|s| s.parse::<SocketAddr>().is_ok_and(|a| a.ip().is_loopback()))
+        {
+            Some("当前链接仅含本机回环地址且无自建中转站担保，其他设备无法直接访问")
+        } else {
+            None
+        };
+
         let local = self.local_identity();
         let payload = ShareLinkPayload {
             v: 1,
@@ -1222,11 +1340,7 @@ impl LiveRuntime {
             token,
             entries_count: paths.len(),
             total_bytes,
-            addrs: if include_direct_addr {
-                vec![self.local_addr.to_string()]
-            } else {
-                Vec::new()
-            },
+            addrs: direct_addrs,
             relay_control_addr: relay_control_addr.clone(),
             relay_device: relay_device.clone(),
             expires_at,
@@ -1264,6 +1378,7 @@ impl LiveRuntime {
             "expires_at": expires_at,
             "total_bytes": total_bytes,
             "has_relay_voucher": relay_control_addr.is_some(),
+            "reachability_warning": reachability_warning,
             "warning": "一次性发送链接拿到即可取件（默认 1 次有效），请勿公开转发；发送设备须保持在线。",
         }))
     }
@@ -1293,6 +1408,30 @@ impl LiveRuntime {
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         }
         Ok(found)
+    }
+
+    /// 只读离线预览一次性发送链接信息（不发网络请求、绝不消耗口令，供接收方先确认发送人与大小）。
+    pub(crate) fn preview_share_link(&self, link: &str) -> Result<Value, CommandError> {
+        let Some(encoded) = link.strip_prefix(SHARE_URL_PREFIX) else {
+            return Err(CommandError::invalid_params(
+                "share link must start with https://aa4c.com/s/#",
+            ));
+        };
+        let raw = base64url_decode(encoded)?;
+        let payload: ShareLinkPayload = serde_json::from_slice(&raw)
+            .map_err(|e| CommandError::invalid_params(format!("invalid share payload: {e}")))?;
+        let sender_device = PublicKey::from_hex(&payload.device)
+            .map_err(|_| CommandError::invalid_params("invalid sender device key"))?;
+        Ok(json!({
+            "sender_name": payload.name,
+            "sender_device_fingerprint": sender_device.fingerprint().short_hex(),
+            "entries_count": payload.entries_count,
+            "total_bytes": payload.total_bytes,
+            "expires_at": payload.expires_at,
+            "expired": payload.expires_at <= now_secs(),
+            "has_relay_voucher": payload.relay_control_addr.is_some(),
+            "notice": "文件未上传到服务器；确认来源可信且发送设备在线后再执行 share.accept 加密取回。",
+        }))
     }
 
     /// 兑现一次性发送链接：连向发送设备、验证口令、复用 S5 流收下文件/文字，且绝不建立联系人关系。
@@ -1622,7 +1761,8 @@ pub(crate) async fn handle_inbound_relay_message(
     }
 }
 
-/// 处理入站邀请链接兑现：`contact.invite` → 校验一次性口令 → 交换发现密钥并建立联系人。
+/// 处理入站邀请链接兑现：`contact.invite` → 校验一次性口令 → 发出 `contact.request` 等待邀请方人工批准
+/// （`contacts.invite.approve`）→ 批准后才标记已用、落库联系人并交换发现密钥（P0-4 / flows.md）。
 pub(crate) async fn handle_inbound_contact_invite(
     live: Arc<LiveRuntime>,
     peer: &PeerConnection,
@@ -1656,25 +1796,20 @@ pub(crate) async fn handle_inbound_contact_invite(
         }
     };
 
-    let matched = {
+    // 1. 校验邀请有效并做排他并发预留（尚不标为 used，避免审批失败/超时时白白作废）。
+    let invite_id: Option<String> = {
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut list = store.list_invites().unwrap_or_default();
-        let mut found = false;
-        for rec in &mut list {
-            if rec.token_hash_hex == token_hash && !rec.used && !rec.revoked && rec.expires_at > now
-            {
-                rec.used = true;
-                found = true;
-                break;
-            }
-        }
-        if found {
-            let _ = store.save_invites(&list);
-        }
-        found
+        let list = store.list_invites().unwrap_or_default();
+        list.into_iter()
+            .find(|rec| {
+                rec.token_hash_hex == token_hash
+                    && !rec.used
+                    && !rec.revoked
+                    && rec.expires_at > now
+            })
+            .map(|r| r.id)
     };
-
-    if !matched {
+    let Some(invite_id) = invite_id else {
         let _ = write_frame(
             &mut send,
             &WireMessage::ContactInviteAck(ContactInviteAck {
@@ -1689,8 +1824,111 @@ pub(crate) async fn handle_inbound_contact_invite(
         .await;
         finish_gracefully(&mut send, &mut recv).await;
         return;
+    };
+
+    let reserved = {
+        let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight_invites.insert(invite_id.clone())
+    };
+    if !reserved {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ContactInviteAck(ContactInviteAck {
+                accepted: false,
+                discovery_secret_hex: None,
+                remark: None,
+                reason: Some("invite is already awaiting inviter approval".to_string()),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
     }
 
+    // 2. 派发 `contact.request` 事件（携带对方名字与核对码），挂起等待邀请方人工调用 `contacts.invite.approve`。
+    let my_person = live.local_identity().person;
+    let safety = derive_safety_code(&my_person, &peer_person, invite.token.as_bytes());
+    let peer_name = invite
+        .display_name
+        .unwrap_or_else(|| peer_person.fingerprint().short_hex());
+    let approval_id = format!("creq-{}", live.next_seq());
+    let (decision_tx, decision_rx) = oneshot::channel();
+    let summary = PendingContactRequestSummary {
+        approval_id: approval_id.clone(),
+        invite_id: invite_id.clone(),
+        peer_person_fingerprint: peer_person.fingerprint().short_hex(),
+        peer_name: peer_name.clone(),
+        safety_digits: safety.digits.clone(),
+        safety_symbols: safety.symbols.join(" "),
+        received_at: now,
+    };
+    {
+        let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending_contact_requests.insert(
+            approval_id.clone(),
+            PendingContactRequest {
+                summary: summary.clone(),
+                decision_tx: Some(decision_tx),
+            },
+        );
+    }
+    live.events.publish(
+        "contact.request",
+        json!({
+            "approval_id": summary.approval_id,
+            "invite_id": summary.invite_id,
+            "peer_name": summary.peer_name,
+            "peer_person_fingerprint": summary.peer_person_fingerprint,
+            "safety_code": {
+                "digits": summary.safety_digits,
+                "symbols": summary.safety_symbols,
+            },
+        }),
+    );
+
+    let decision = tokio::time::timeout(Duration::from_secs(30), decision_rx).await;
+
+    // 释放并发预留与待处理槽位。
+    {
+        let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending_contact_requests.remove(&approval_id);
+        state.in_flight_invites.remove(&invite_id);
+    }
+
+    let (approved, custom_remark) = match decision {
+        Ok(Ok(d)) => d,
+        Ok(Err(_)) | Err(_) => {
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::ContactInviteAck(ContactInviteAck {
+                    accepted: false,
+                    discovery_secret_hex: None,
+                    remark: None,
+                    reason: Some("inviter did not confirm in time".to_string()),
+                }),
+            )
+            .await;
+            finish_gracefully(&mut send, &mut recv).await;
+            return;
+        }
+    };
+
+    if !approved {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ContactInviteAck(ContactInviteAck {
+                accepted: false,
+                discovery_secret_hex: None,
+                remark: None,
+                reason: Some("invite rejected by inviter".to_string()),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    // 3. 人工已批准：生成发现密钥、持久化联系人与核销一次性邀请（任何写盘失败立即拒返，绝不假成功）。
     let mut secret_bytes = [0u8; 32];
     if getrandom::fill(&mut secret_bytes).is_err() {
         let _ = write_frame(
@@ -1707,10 +1945,8 @@ pub(crate) async fn handle_inbound_contact_invite(
         return;
     }
 
-    let remark = invite
-        .display_name
-        .unwrap_or_else(|| peer_person.fingerprint().short_hex());
-    let _ = live.add_contact(
+    let remark = custom_remark.unwrap_or(peer_name);
+    if let Err(err) = live.add_contact(
         &ContactRecord {
             person: peer_person,
             remark: remark.clone(),
@@ -1719,7 +1955,45 @@ pub(crate) async fn handle_inbound_contact_invite(
             added_at: now,
         },
         &DiscoverySecret::from_bytes(secret_bytes),
-    );
+    ) {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ContactInviteAck(ContactInviteAck {
+                accepted: false,
+                discovery_secret_hex: None,
+                remark: None,
+                reason: Some(format!("failed to save contact: {}", err.message)),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    let save_err = {
+        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut list = store.list_invites().unwrap_or_default();
+        for rec in &mut list {
+            if rec.id == invite_id {
+                rec.used = true;
+            }
+        }
+        store.save_invites(&list).err()
+    };
+    if let Some(err) = save_err {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ContactInviteAck(ContactInviteAck {
+                accepted: false,
+                discovery_secret_hex: None,
+                remark: None,
+                reason: Some(format!("failed to persist invite state: {err}")),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
 
     let _ = write_frame(
         &mut send,
@@ -1734,7 +2008,7 @@ pub(crate) async fn handle_inbound_contact_invite(
     finish_gracefully(&mut send, &mut recv).await;
 
     live.events.publish(
-        "contacts.added",
+        "contact.added",
         json!({
             "person_fingerprint": peer_person.fingerprint().short_hex(),
             "remark": remark,
@@ -1743,7 +2017,7 @@ pub(crate) async fn handle_inbound_contact_invite(
     );
 }
 
-/// 处理入站一次性发送链接兑现：`share.redeem` → 校验并消费口令 → 在同连接上发文件/文字。
+/// 处理入站一次性发送链接兑现：`share.redeem` → 校验并排他预留 → 构造计划并完成传输 → 成功后才核销口令（P0-4）。
 pub(crate) async fn handle_inbound_share_redeem(
     live: Arc<LiveRuntime>,
     peer: &PeerConnection,
@@ -1754,22 +2028,13 @@ pub(crate) async fn handle_inbound_share_redeem(
     let now = now_secs();
     let token_hash = hash_token_hex(&redeem.token);
 
+    // 1. 只读查有效记录，绝不在构造计划和传输完成前提前标 used=true。
     let matched: Option<ShareRecord> = {
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut list = store.list_shares().unwrap_or_default();
-        let mut found = None;
-        for rec in &mut list {
-            if rec.token_hash_hex == token_hash && !rec.used && !rec.revoked && rec.expires_at > now
-            {
-                rec.used = true;
-                found = Some(rec.clone());
-                break;
-            }
-        }
-        if found.is_some() {
-            let _ = store.save_shares(&list);
-        }
-        found
+        let list = store.list_shares().unwrap_or_default();
+        list.into_iter().find(|rec| {
+            rec.token_hash_hex == token_hash && !rec.used && !rec.revoked && rec.expires_at > now
+        })
     };
 
     let Some(record) = matched else {
@@ -1790,6 +2055,29 @@ pub(crate) async fn handle_inbound_share_redeem(
         return;
     };
 
+    // 2. 排他预留防并发双兑；任何中途失败都会释放预留允许重试。
+    let reserved = {
+        let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight_shares.insert(record.id.clone())
+    };
+    if !reserved {
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ShareRedeemAck(ShareRedeemAck {
+                ok: false,
+                sender_name: None,
+                entries: Vec::new(),
+                text_preview_bytes: None,
+                reason: Some(
+                    "share link is currently being redeemed by another connection".to_string(),
+                ),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
     let transfer_id = live.next_transfer_id();
     let plan = if !record.paths.is_empty() {
         let path_bufs: Vec<PathBuf> = record.paths.iter().map(PathBuf::from).collect();
@@ -1801,6 +2089,11 @@ pub(crate) async fn handle_inbound_share_redeem(
     };
 
     let Some(plan) = plan else {
+        live.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight_shares
+            .remove(&record.id);
         let _ = write_frame(
             &mut send,
             &WireMessage::ShareRedeemAck(ShareRedeemAck {
@@ -1832,7 +2125,25 @@ pub(crate) async fn handle_inbound_share_redeem(
     finish_gracefully(&mut send, &mut recv).await;
 
     let (_cancel_tx, cancel_rx) = cancel_channel();
-    let _ = send_transfer(peer, &plan, &cancel_rx, |_| {}).await;
+    let transfer_res = send_transfer(peer, &plan, &cancel_rx, |_| {}).await;
+
+    // 3. 只有传输完整校验成功后才正式核销一次性链接；中途失败释放预留允许重试。
+    if transfer_res.is_ok() {
+        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Ok(mut list) = store.list_shares() {
+            for rec in &mut list {
+                if rec.id == record.id {
+                    rec.used = true;
+                }
+            }
+            let _ = store.save_shares(&list);
+        }
+    }
+    live.state
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .in_flight_shares
+        .remove(&record.id);
 }
 
 fn map_redeem_io_err(err: aa4c_net::NetError) -> CommandError {

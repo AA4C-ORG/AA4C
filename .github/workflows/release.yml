@@ -6,7 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,7 +36,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
-        run: cargo build --release -p aa4c -p aa4c-desktop
+        run: cargo build --release --locked -p aa4c -p aa4c-desktop
       - name: Package archives (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -44,31 +44,67 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           STAGE="aa4c-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}"
+          mkdir -p "${STAGE}" dist
           cp "target/release/aa4c" "${STAGE}/"
           cp "target/release/aa4c-desktop" "${STAGE}/"
           cp LICENSE README.md CHANGELOG.md "${STAGE}/"
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
       - name: Package archives (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
           $stage = "aa4c-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
           Copy-Item "target/release/aa4c.exe" "$stage/"
           Copy-Item "target/release/aa4c-desktop.exe" "$stage/"
           Copy-Item "LICENSE", "README.md", "CHANGELOG.md" "$stage/"
-          Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
-          $hash = (Get-FileHash "$stage.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $stage.zip" | Out-File -Encoding ascii "$stage.zip.sha256"
-      - name: Upload release assets
+          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
+          $hash = (Get-FileHash "dist/$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          # 统一输出 LF 行尾（无 BOM），保证 macOS/Linux `shasum -a 256 -c` 直接通过。
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$stage.zip.sha256"), "$hash  $stage.zip`n", $utf8NoBom)
+      - name: Upload staging artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Verify all 6 assets and SHA-256 checksums (LF)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -la
+          for sum in *.sha256; do
+            shasum -a 256 -c "$sum"
+          done
+      - name: Create or update GitHub Release atomically
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release create "${GITHUB_REF_NAME}" --prerelease --title "AA4C ${GITHUB_REF_NAME}" --generate-notes
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
+              gh release create "$TAG" --prerelease --title "AA4C $TAG" --generate-notes artifacts/*
+            else
+              gh release create "$TAG" --title "AA4C $TAG" --generate-notes artifacts/*
+            fi
+          else
+            gh release upload "$TAG" artifacts/* --clobber
           fi
-          gh release upload "${GITHUB_REF_NAME}" aa4c-${GITHUB_REF_NAME}-${{ matrix.target }}.* --clobber

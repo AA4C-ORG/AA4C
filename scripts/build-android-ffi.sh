@@ -22,15 +22,23 @@ API_LEVEL="${AA4C_ANDROID_API:-26}"
 
 OUT_JNI="$ROOT_DIR/apps/aa4c-android/app/src/main/jniLibs"
 OUT_KT="$ROOT_DIR/apps/aa4c-android/app/src/main/java"
-mkdir -p "$OUT_JNI/arm64-v8a" "$OUT_KT"
+mkdir -p "$OUT_JNI/arm64-v8a" "$OUT_JNI/x86_64" "$OUT_KT"
 
-# 1. 交叉编译 arm64-v8a 动态库
+# 1. 交叉编译 arm64-v8a 与 x86_64 动态库（与 build.gradle.kts abiFilters 保持一致）
 export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
 export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android${API_LEVEL}-clang"
 
 cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p aa4c-mobile --release --target aarch64-linux-android
 cp "$ROOT_DIR/target/aarch64-linux-android/release/libaa4c_mobile.so" "$OUT_JNI/arm64-v8a/libaa4c_mobile.so"
+
+if rustup target list --installed | grep -qx "x86_64-linux-android"; then
+  export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android${API_LEVEL}-clang"
+  export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+  export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android${API_LEVEL}-clang"
+  cargo build --manifest-path "$ROOT_DIR/Cargo.toml" -p aa4c-mobile --release --target x86_64-linux-android
+  cp "$ROOT_DIR/target/x86_64-linux-android/release/libaa4c_mobile.so" "$OUT_JNI/x86_64/libaa4c_mobile.so"
+fi
 
 # 2. 用同版本内置 uniffi-bindgen 生成 Kotlin 绑定
 cargo run --manifest-path "$ROOT_DIR/Cargo.toml" -p aa4c-mobile --features bindgen-cli --bin uniffi-bindgen -- \
@@ -39,5 +47,8 @@ cargo run --manifest-path "$ROOT_DIR/Cargo.toml" -p aa4c-mobile --features bindg
   --out-dir "$OUT_KT"
 
 echo "Android FFI build complete:"
-echo "  so: $OUT_JNI/arm64-v8a/libaa4c_mobile.so"
-echo "  kt: $OUT_KT/uniffi/aa4c_mobile/aa4c_mobile.kt"
+echo "  arm64:  $OUT_JNI/arm64-v8a/libaa4c_mobile.so"
+if [[ -f "$OUT_JNI/x86_64/libaa4c_mobile.so" ]]; then
+  echo "  x86_64: $OUT_JNI/x86_64/libaa4c_mobile.so"
+fi
+echo "  kt:     $OUT_KT/uniffi/aa4c_mobile/aa4c_mobile.kt"

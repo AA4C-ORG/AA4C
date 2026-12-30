@@ -27,20 +27,24 @@ class CameraUploadWorker(
         val spaces = runCatching { JSONObject(spacesRaw).optJSONArray("spaces") }.getOrNull()
             ?: return Result.success()
 
+        var failedCount = 0
         for (i in 0 until spaces.length()) {
             val sp = spaces.optJSONObject(i) ?: continue
             val spaceId = sp.optString("space_id", "")
             if (spaceId.isNotEmpty() && !sp.optBoolean("left", false)) {
-                runCatching {
+                val res = runCatching {
                     engine.runCommand(
                         "folders.sync",
                         JSONObject(mapOf("space_id" to spaceId)).toString(),
                         false,
                     )
                 }
+                if (res.isFailure) {
+                    failedCount += 1
+                }
             }
         }
-        return Result.success()
+        return if (failedCount > 0) Result.retry() else Result.success()
     }
 
     companion object {

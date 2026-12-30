@@ -186,6 +186,28 @@ impl Command for ShareAccept {
     }
 }
 
+struct SharePreview(CommandDescriptor);
+
+impl Command for SharePreview {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = ShareAcceptParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.preview_share_link(&parsed.link)
+    }
+}
+
 pub(super) fn register(engine: &mut Engine) {
     let mut create = describe(
         "share.create",
@@ -214,6 +236,19 @@ pub(super) fn register(engine: &mut Engine) {
         Tier::Read,
         empty_object_schema(),
         json!({"type": "object", "required": ["shares"]}),
+    ))));
+
+    engine.register(Box::new(SharePreview(describe(
+        "share.preview",
+        "Preview a one-time share link offline (sender, file count, size) without consuming it.",
+        Tier::Read,
+        json!({
+            "type": "object",
+            "required": ["link"],
+            "additionalProperties": false,
+            "properties": {"link": {"type": "string"}}
+        }),
+        json!({"type": "object", "required": ["sender_name", "entries_count", "total_bytes"]}),
     ))));
 
     let mut revoke = describe(

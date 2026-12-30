@@ -59,11 +59,11 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 | `devices` | `devices.list` | `devices.run` | `devices.join.start`、`devices.join.accept`、`devices.revoke` |
 | `nearby` | `nearby.list` | — | `nearby.receive_mode.set` |
 | `proximity` | `proximity.routes` | `proximity.send`、`proximity.handoff` | — |
-| `contacts` | `contacts.list` | `contacts.rename` | `contacts.add.qr`、`contacts.invite.create`、`contacts.invite.accept`、`contacts.invite.approve`、`contacts.remove`、`contacts.settings.set` |
+| `contacts` | `contacts.list`、`contacts.invite.list`、`contacts.invite.pending`、`contacts.invite.preview` | `contacts.rename` | `contacts.add.qr`、`contacts.invite.create`、`contacts.invite.revoke`、`contacts.invite.accept`、`contacts.invite.approve`、`contacts.remove`、`contacts.settings.set` |
 | `send` | `send.queue.list` | `send.files`、`send.text`、`send.cancel`、`send.queue`、`send.queue.flush`、`send.queue.cancel` | — |
 | `inbox` | `inbox.list` | `inbox.accept`（已有关系）、`inbox.reject`、`inbox.open` | `inbox.accept_stranger` |
 | `transfers` | `transfers.list`、`transfers.show` | — | — |
-| `share` | `share.list` | `share.create`、`share.revoke` | `share.accept` |
+| `share` | `share.list`、`share.preview` | `share.create`、`share.revoke` | `share.accept` |
 | `webdrop` | `webdrop.list` | `webdrop.stop` | `webdrop.start` |
 | `spaces` | `spaces.list` | `spaces.create` | `spaces.invite.accept`、`spaces.member.add`、`spaces.member.remove`、`spaces.member.role`、`spaces.leave` |
 | `folders` | `folders.list`、`folders.browse` | `folders.create`、`folders.fetch`、`folders.sync`、`folders.camera_upload.set` | — |
@@ -77,8 +77,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
 👤 = 信任级，MCP 默认不暴露。插件声明的命令 `plugin.<id>.<name>` 只能是 `read` 或 `act`。
 
 - `devices.run` 在我的另一台设备上执行一个 `read` 或 `act` 命令；内层命令是 `trust` 时直接拒绝。
-- `contacts.invite.accept` 是 B 打开邀请后的确认，`contacts.invite.approve` 是 A 看到对方名字与核对码后的确认；
-  `spaces.invite.accept` 是受邀者接受空间邀请。
+- `contacts.invite.preview` 与 `share.preview` 离线解析链接摘要（发起方名称、指纹、核对码或文件统计），不连网、不核销一次性口令；`contacts.invite.accept` 是 B 预览后发起兑现，`contacts.invite.pending` 列出待确认的入站邀请请求，`contacts.invite.approve` 是 A 核对对方名字与核对码后的最终同意或拒绝；`spaces.invite.accept` 是受邀者接受空间邀请。
 - `contacts.settings.set` 管免确认与能否经我的中转站中转，所以是 `trust`；只改备注名用 `contacts.rename`。
 - `share.accept` 收的是没有关系的人发来的内容，与 `inbox.accept_stranger` 同级。
 - `services.publish` 把本机服务开放给我的其他设备，所以是 `trust`；`tunnel.open` 只能连我的设备上已开放的服务

@@ -12,17 +12,12 @@ use aa4c_desktop::{DesktopApp, DesktopController, OffscreenRenderer};
 use aa4c_engine::{Engine, EngineOptions};
 
 fn default_home() -> PathBuf {
-    if let Ok(home) = std::env::var("AA4C_HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home);
-    }
-    std::env::temp_dir().join("aa4c-desktop-home")
+    aa4c_engine::default_data_dir()
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut home = default_home();
+    let mut home_override: Option<PathBuf> = None;
     let mut device_name: Option<String> = None;
     let mut screenshot_dir: Option<PathBuf> = None;
 
@@ -34,7 +29,7 @@ fn main() -> ExitCode {
                     eprintln!("--home requires a directory path");
                     return ExitCode::from(2);
                 };
-                home = PathBuf::from(val);
+                home_override = Some(PathBuf::from(val));
                 idx += 2;
             }
             Some("--name") => {
@@ -61,7 +56,21 @@ fn main() -> ExitCode {
         }
     }
 
-    let mut options = EngineOptions::new(home);
+    let is_screenshot = screenshot_dir.is_some();
+    let home = home_override.unwrap_or_else(|| {
+        if is_screenshot {
+            std::env::temp_dir().join("aa4c-desktop-screenshot")
+        } else {
+            default_home()
+        }
+    });
+
+    // 真实桌面模式使用非回环监听与局域网信标自动发现；离屏截图模式保持回环避免干扰真实网络。
+    let mut options = if is_screenshot {
+        EngineOptions::new(home)
+    } else {
+        EngineOptions::for_shell(home)
+    };
     if let Some(name) = device_name {
         options = options.with_device_name(name);
     }

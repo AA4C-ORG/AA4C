@@ -268,6 +268,81 @@ impl Command for ContactsInviteAccept {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InvitePreviewParams {
+    link: String,
+}
+
+struct ContactsInvitePreview(CommandDescriptor);
+
+impl Command for ContactsInvitePreview {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = InvitePreviewParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.preview_invite_link(&parsed.link)
+    }
+}
+
+struct ContactsInvitePending(CommandDescriptor);
+
+impl Command for ContactsInvitePending {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(&self, session: &Session, _: &CallerContext, _: &Value) -> Result<Value, CommandError> {
+        let Some(live) = session.live() else {
+            return Ok(json!({"requests": []}));
+        };
+        Ok(json!({"requests": live.list_pending_contact_requests()}))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InviteApproveParams {
+    approval_id: String,
+    #[serde(default = "default_true")]
+    approve: bool,
+    #[serde(default)]
+    remark: Option<String>,
+}
+
+struct ContactsInviteApprove(CommandDescriptor);
+
+impl Command for ContactsInviteApprove {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = InviteApproveParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.approve_contact_invite(&parsed.approval_id, parsed.approve, parsed.remark)
+    }
+}
+
 pub(super) fn register(engine: &mut Engine) {
     engine.register(Box::new(ContactsList(describe(
         "contacts.list",
@@ -357,6 +432,48 @@ pub(super) fn register(engine: &mut Engine) {
         empty_object_schema(),
         json!({"type": "object", "required": ["invites"]}),
     ))));
+
+    engine.register(Box::new(ContactsInvitePending(describe(
+        "contacts.invite.pending",
+        "List incoming contact invite requests awaiting inviter confirmation with safety codes.",
+        Tier::Read,
+        empty_object_schema(),
+        json!({"type": "object", "required": ["requests"]}),
+    ))));
+
+    engine.register(Box::new(ContactsInvitePreview(describe(
+        "contacts.invite.preview",
+        "Preview a contact invite link offline (inviter name, fingerprint, safety code) without redeeming it.",
+        Tier::Read,
+        json!({
+            "type": "object",
+            "required": ["link"],
+            "additionalProperties": false,
+            "properties": {"link": {"type": "string"}}
+        }),
+        json!({"type": "object", "required": ["inviter_name", "inviter_fingerprint", "safety_code"]}),
+    ))));
+
+    let mut inv_approve = describe(
+        "contacts.invite.approve",
+        "Approve or reject an incoming contact invite request after verifying name and safety code (human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "required": ["approval_id"],
+            "additionalProperties": false,
+            "properties": {
+                "approval_id": {"type": "string"},
+                "approve": {"type": "boolean"},
+                "remark": {"type": "string"}
+            }
+        }),
+        json!({"type": "object", "required": ["approval_id", "approved"]}),
+    );
+    inv_approve.effects = vec![Effect::Trust, Effect::LocalWrite, Effect::Network];
+    inv_approve.human_step = true;
+    inv_approve.idempotent = false;
+    engine.register(Box::new(ContactsInviteApprove(inv_approve)));
 
     let mut inv_revoke = describe(
         "contacts.invite.revoke",

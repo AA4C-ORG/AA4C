@@ -13,9 +13,10 @@ mod session;
 mod tunnel;
 
 pub use beacon::{
-    BEACON_VERSION, BeaconReceiver, ConnectionCard, DATAGRAM_LEN, MAX_ENTRIES, OsRandom,
+    BEACON_VERSION, BeaconReceiver, ConnectionCard, DATAGRAM_LEN, DEFAULT_BEACON_MULTICAST_V4,
+    DEFAULT_BEACON_PORT, LanBeaconSocket, MAX_ENTRIES, OsRandom, PUBLIC_BEACON_MAGIC,
     PublicBeaconCard, Random, RandomError, Reject, SLOTS_PER_DATAGRAM, TIERS, WINDOW_SECS,
-    build_cycle,
+    build_cycle, detect_local_lan_ip,
 };
 pub use error::NetError;
 pub use ladder::{
