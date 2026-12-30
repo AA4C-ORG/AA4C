@@ -1,4 +1,4 @@
-//! 连接握手、证书链验签、关系判定与帧收发会话（wire.md / lessons.md）。
+//! 连接握手、证书链验签、关系判定与帧收发会话（wire.md）。
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -57,7 +57,7 @@ impl LocalHandshakeContext {
     }
 }
 
-/// 显式关系判定结果（lessons.md：绝不在代码里隐含假设对端是已知设备）。
+/// 显式关系判定结果：绝不在代码里隐含假设对端是已知设备。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerRelation {
     /// 我的其他未被吊销的设备。
@@ -314,7 +314,7 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<WireMessage, NetError> 
     Ok(decode_frame_body(&body)?)
 }
 
-/// 半关闭写端并等待对端确认收尾（吸取第一代「写完最后一条消息就丢连接导致丢包」的教训）。
+/// 半关闭写端并等待对端确认收尾，防止写完最后一条消息即丢弃连接导致末尾丢包。
 pub async fn finish_gracefully(send: &mut SendStream, recv: &mut RecvStream) {
     let _ = send.finish();
     let _ = send.stopped().await;

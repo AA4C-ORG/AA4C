@@ -50,7 +50,3 @@
 | **S16 Wasm 插件与容器化交付**（核心已完成）| `aa4c-plugins`（`wasmi 2.0.6` `portable-dispatch` 零导入沙箱、ABI v1、归档规则示例与 8 类恶意插件回归）、`plugin.list/install/remove` 与动态命令注册、`skills/aa4c` 完整校验、`Dockerfile` / `docker-compose.relay.yml` 一键常开中转站、`website/` 纯静态 `aa4c.com` 落地页（应用商店上架待 S13/S15 移动端与 #17 备案调研后补齐）| 恶意插件（宿主导入/死循环/吃内存/深递归/除零与畸形 Wasm/乱码越界/通用意图/路径穿越）与越权意图全被拒；`aa4c` 外部依赖 `91 / 130`；NAS 一个容器跑起中转站 |
 
 每个步骤开工前，[待细化的问题](open-questions.md)里期限是它的条目必须已有结论（改了对应章节或写了 ADR）。
-
-## 第一代的状态
-
-第一代停在 v0.8.x，不再开发新功能，安装包仍可下载；第二代不与它互通（[ADR 0014](../../docs/adr/0014-clean-break-from-v1.md)）。

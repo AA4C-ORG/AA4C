@@ -5,7 +5,7 @@ AA4C 是一个让人与人之间、设备与设备之间直接传文件，并让
 （[ADR 0018](docs/adr/0018-agents-act-directly-across-my-devices.md)）。
 一个 Rust 引擎，配桌面版、手机版、无界面版 `aa4c`、扫码收发页四个外壳。
 
-**当前阶段：阶段一、阶段二（S0–S10）及阶段三核心模块（S11 扫码收发页、S12 中转站 TLS/TCP 回退、S14 共享空间与常开设备备份、S16 Wasm 插件沙箱与容器化交付）已完成并发布 `v0.0.2` 预览版；接下来按 [book/src/roadmap.md](book/src/roadmap.md) 推进移动端原生薄壳（S13 Android / S15 iOS）。**
+**当前阶段：路线图阶段一、阶段二与阶段三（S0–S16，含近场平台适配、UniFFI、Android Kotlin/Compose 薄壳、iOS SwiftUI 薄壳与离线发送排队自动重投）全部核心模块已完成并发布 `v0.0.3` 预览版；后续围绕 [book/src/roadmap.md](book/src/roadmap.md) 推进跨平台真机联调验收、国内应用商店备案调研（#17）与 `v1.0` 发布准备。**
 每步只落地当前模块的纵向切片与自动化测试，不越界堆功能。
 
 ## 先读

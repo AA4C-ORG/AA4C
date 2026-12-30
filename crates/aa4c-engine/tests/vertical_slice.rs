@@ -15,7 +15,7 @@ use aa4c_state::{ContactRecord, DiscoverySecret, GrantedRoot};
 use aa4c_types::{ErrorCode, Event};
 use serde_json::json;
 
-/// 用墙钟预算等待满足条件的事件（lessons.md：绝不用固定循环次数）。
+/// 用墙钟预算等待满足条件的事件（绝不用固定循环次数）。
 fn wait_event<F>(rx: &Receiver<Event>, budget: Duration, mut pred: F) -> Event
 where
     F: FnMut(&Event) -> bool,

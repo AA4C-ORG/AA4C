@@ -57,7 +57,7 @@ where
                 read_res = local_read.read(&mut buf) => {
                     match read_res {
                         Ok(0) => {
-                            // 本端读完 EOF：半关闭 QUIC 写端，并等待对端确认收完在途数据（防 lessons.md 末尾丢包）。
+                            // 本端读完 EOF：半关闭 QUIC 写端，并等待对端确认收完在途数据（防止末尾丢包）。
                             let _ = quic_send.finish();
                             tokio::select! {
                                 _ = wait_cancelled(&mut cancel_a) => {

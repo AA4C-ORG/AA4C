@@ -1,4 +1,4 @@
-//! 基于 QUIC 的文件、文件夹与内联文字传输实现（wire.md / lessons.md）。
+//! 基于 QUIC 的文件、文件夹与内联文字传输实现（wire.md）。
 //!
 //! 关键语义：
 //! - 控制流承载 `send.offer` / `send.answer` / `send.done` / `cancel`；
@@ -424,7 +424,7 @@ where
         }),
     )
     .await?;
-    // 关键：半关闭写端并等待对端确认关闭，防止末尾帧丢失（lessons.md）。
+    // 关键：半关闭写端并等待对端确认关闭，防止末尾帧丢失（wire.md）。
     finish_gracefully(&mut ctrl_send, &mut ctrl_recv).await;
 
     Ok(SendOutcome {
