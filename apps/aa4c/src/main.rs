@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use aa4c_engine::{CallerContext, Engine, EngineOptions};
+use aa4c_engine::{CallerContext, Engine, EngineClient, EngineOptions, IpcSessionConfig};
 use aa4c_types::{CommandError, ErrorCode};
 use serde_json::{Value, json};
 
@@ -115,15 +115,17 @@ fn run_single_command(args: &[&str]) -> ExitCode {
         None => json!({}),
     };
 
-    let engine = match home {
-        Some(dir) => match Engine::start(EngineOptions::new(dir)) {
-            Ok(e) => e,
+    let data_dir = home.unwrap_or_else(default_home);
+    let client =
+        match EngineClient::connect_or_start(EngineOptions::new(data_dir), IpcSessionConfig::cli())
+        {
+            Ok(c) => c,
             Err(err) => return print_error(&err, as_json),
-        },
-        None => Engine::new(),
-    };
+        };
 
-    match engine.run(&CallerContext::cli(), cmd_id, params) {
+    let result = client.run(cmd_id, params);
+    client.shutdown();
+    match result {
         Ok(value) => {
             if let Ok(text) = serde_json::to_string_pretty(&value) {
                 println!("{text}");
@@ -132,6 +134,94 @@ fn run_single_command(args: &[&str]) -> ExitCode {
         }
         Err(err) => print_error(&err, as_json),
     }
+}
+
+fn run_simple_read(cmd_id: &str, args: &[&str]) -> ExitCode {
+    let mut home = default_home();
+    let mut as_json = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(val);
+                idx += 2;
+            }
+            Some("--json") => {
+                as_json = true;
+                idx += 1;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+    let client =
+        match EngineClient::connect_or_start(EngineOptions::new(home), IpcSessionConfig::cli()) {
+            Ok(c) => c,
+            Err(err) => return print_error(&err, as_json),
+        };
+    let result = client.run(cmd_id, json!({}));
+    client.shutdown();
+    match result {
+        Ok(value) => {
+            if let Ok(text) = serde_json::to_string_pretty(&value) {
+                println!("{text}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => print_error(&err, as_json),
+    }
+}
+
+fn run_events(args: &[&str]) -> ExitCode {
+    let mut home = default_home();
+    let mut idx = 0;
+    while idx < args.len() {
+        match args.get(idx).copied() {
+            Some("--home") => {
+                let Some(&val) = args.get(idx + 1) else {
+                    eprintln!("--home requires a directory path");
+                    return ExitCode::from(2);
+                };
+                home = PathBuf::from(val);
+                idx += 2;
+            }
+            Some(other) => {
+                eprintln!("unknown option: {other}");
+                return ExitCode::from(2);
+            }
+            None => break,
+        }
+    }
+    let client = match EngineClient::connect(&home, IpcSessionConfig::cli()) {
+        Ok(c) => c,
+        Err(err) => {
+            return print_error(
+                &err.with_hint("start a resident engine with `aa4c up` or open the desktop app"),
+                false,
+            );
+        }
+    };
+    let events = match client.subscribe() {
+        Ok(rx) => rx,
+        Err(err) => {
+            client.shutdown();
+            return print_error(&err, false);
+        }
+    };
+    for ev in events {
+        if let Ok(text) = serde_json::to_string(&ev) {
+            println!("{text}");
+        }
+    }
+    client.shutdown();
+    ExitCode::SUCCESS
 }
 
 fn run_send(args: &[&str]) -> ExitCode {
@@ -199,37 +289,40 @@ fn run_send(args: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let engine = match Engine::start(EngineOptions::new(home)) {
-        Ok(e) => e,
-        Err(err) => return print_error(&err, as_json),
+    let client =
+        match EngineClient::connect_or_start(EngineOptions::new(home), IpcSessionConfig::cli()) {
+            Ok(c) => c,
+            Err(err) => return print_error(&err, as_json),
+        };
+    let events = match client.subscribe() {
+        Ok(rx) => rx,
+        Err(err) => {
+            client.shutdown();
+            return print_error(&err, as_json);
+        }
     };
-    let events = engine.subscribe();
 
     let started = if let Some(msg) = text {
-        engine.run(
-            &CallerContext::cli(),
-            "send.text",
-            json!({"text": msg, "to": target}),
-        )
+        client.run("send.text", json!({"text": msg, "to": target}))
     } else {
-        engine.run(
-            &CallerContext::cli(),
-            "send.files",
-            json!({"paths": files, "to": target}),
-        )
+        client.run("send.files", json!({"paths": files, "to": target}))
     };
 
     let tx_id = match started {
         Ok(val) => match val.get("transfer").and_then(Value::as_str) {
             Some(id) => id.to_string(),
             None => {
+                client.shutdown();
                 return print_error(
                     &CommandError::internal("missing transfer id in response"),
                     as_json,
                 );
             }
         },
-        Err(err) => return print_error(&err, as_json),
+        Err(err) => {
+            client.shutdown();
+            return print_error(&err, as_json);
+        }
     };
 
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -245,7 +338,7 @@ fn run_send(args: &[&str]) -> ExitCode {
             if let Ok(line) = serde_json::to_string(&ev.data) {
                 println!("{line}");
             }
-            engine.shutdown();
+            client.shutdown();
             return ExitCode::SUCCESS;
         }
         if ev.kind == "transfer.failed" {
@@ -254,12 +347,12 @@ fn run_send(args: &[&str]) -> ExitCode {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("transfer failed");
-            engine.shutdown();
+            client.shutdown();
             return print_error(&CommandError::new(ErrorCode::Unreachable, msg), as_json);
         }
     }
 
-    engine.shutdown();
+    client.shutdown();
     print_error(
         &CommandError::new(ErrorCode::Unreachable, "timed out waiting for transfer"),
         as_json,
@@ -352,9 +445,24 @@ fn run_up(args: &[&str]) -> ExitCode {
         }
     }
 
+    // 若同一数据目录已有常驻引擎在运行，给出明确提示而非落入原始数据库锁报错。
+    if EngineClient::connect(&home, IpcSessionConfig::cli()).is_ok() {
+        return print_error(
+            &CommandError::new(
+                ErrorCode::Busy,
+                format!("an AA4C resident engine is already running for {}", home.display()),
+            )
+            .with_hint(
+                "use `aa4c status`, `aa4c events`, `aa4c run`, or `aa4c mcp` to share the running engine",
+            ),
+            true,
+        );
+    }
+
     let mut opts = EngineOptions::new(home)
         .with_bind_addr(bind)
-        .with_lan_discovery(!bind.ip().is_loopback());
+        .with_lan_discovery(!bind.ip().is_loopback())
+        .with_ipc(true);
     if let Some(addr) = relay_udp_bind {
         opts = opts.with_relay_udp_bind(addr);
     }
@@ -403,13 +511,14 @@ fn run_up(args: &[&str]) -> ExitCode {
 
     let events = engine.subscribe();
     if let (Some(id), Some(addr)) = (engine.local_identity(), engine.local_addr()) {
-        // 按 security.md 日志规范仅输出指纹与监听/可达地址，不向 stdout 倾倒完整原始公钥。
+        // 按 security.md 日志规范仅输出指纹与监听/可达地址，不向 stdout 倾倒完整原始公钥与 IPC 令牌。
         let ready = json!({
             "type": "engine.ready",
             "person_fingerprint": id.person.fingerprint().short_hex(),
             "device_fingerprint": id.device.fingerprint().short_hex(),
             "local_addr": addr.to_string(),
             "advertise_addr": engine.advertise_addr().map(|a| a.to_string()),
+            "ipc": engine.ipc_active(),
             "relay": relay_info,
         });
         if let Ok(text) = serde_json::to_string(&ready) {
@@ -454,12 +563,13 @@ fn run_connect(args: &[&str]) -> ExitCode {
         eprintln!("usage: aa4c connect <device> <service> [--home <dir>]");
         return ExitCode::from(2);
     };
-    let engine = match Engine::start(EngineOptions::new(home)) {
-        Ok(e) => e,
-        Err(err) => return print_error(&err, false),
-    };
-    let res = engine.connect_stdio(device, service);
-    engine.shutdown();
+    let client =
+        match EngineClient::connect_or_start(EngineOptions::new(home), IpcSessionConfig::cli()) {
+            Ok(c) => c,
+            Err(err) => return print_error(&err, false),
+        };
+    let res = client.connect_stdio(device, service);
+    client.shutdown();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => print_error(&err, false),
@@ -486,12 +596,13 @@ fn run_ssh_config(args: &[&str]) -> ExitCode {
             None => break,
         }
     }
-    let engine = match Engine::start(EngineOptions::new(home)) {
-        Ok(e) => e,
-        Err(err) => return print_error(&err, false),
-    };
-    let res = engine.run(&CallerContext::cli(), "devices.list", json!({}));
-    engine.shutdown();
+    let client =
+        match EngineClient::connect_or_start(EngineOptions::new(home), IpcSessionConfig::cli()) {
+            Ok(c) => c,
+            Err(err) => return print_error(&err, false),
+        };
+    let res = client.run("devices.list", json!({}));
+    client.shutdown();
     match res {
         Ok(val) => {
             if let Some(devices) = val.get("devices").and_then(Value::as_array) {
@@ -587,8 +698,14 @@ fn run_relay(args: &[&str]) -> ExitCode {
         }
     }
 
-    let engine = match Engine::start(EngineOptions::new(home)) {
-        Ok(e) => e,
+    let session = if cmd_id == "relay.status" {
+        IpcSessionConfig::cli()
+    } else {
+        // `aa4c relay enable/disable` 是本地终端人工显式启停中转站命令。
+        IpcSessionConfig::ui(true)
+    };
+    let client = match EngineClient::connect_or_start(EngineOptions::new(home), session) {
+        Ok(c) => c,
         Err(err) => return print_error(&err, as_json),
     };
     let mut params = serde_json::Map::new();
@@ -600,14 +717,8 @@ fn run_relay(args: &[&str]) -> ExitCode {
             params.insert("max_bandwidth_mbps".to_string(), Value::from(bw));
         }
     }
-    let ctx = if cmd_id == "relay.status" {
-        CallerContext::cli()
-    } else {
-        // `aa4c relay enable/disable` 是本地终端人工显式启停中转站命令。
-        CallerContext::ui(true)
-    };
-    let res = engine.run(&ctx, cmd_id, Value::Object(params));
-    engine.shutdown();
+    let res = client.run(cmd_id, Value::Object(params));
+    client.shutdown();
     match res {
         Ok(val) => {
             if let Ok(text) = serde_json::to_string_pretty(&val) {
@@ -637,6 +748,10 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        ["status", rest @ ..] => run_simple_read("status.show", rest),
+        ["me", rest @ ..] => run_simple_read("me.show", rest),
+        ["nearby", rest @ ..] => run_simple_read("nearby.list", rest),
+        ["events", rest @ ..] => run_events(rest),
         ["run", rest @ ..] => run_single_command(rest),
         ["send", rest @ ..] => run_send(rest),
         ["up", rest @ ..] => run_up(rest),
@@ -646,7 +761,7 @@ fn main() -> ExitCode {
         ["mcp", rest @ ..] => mcp::run_mcp(rest),
         _ => {
             eprintln!(
-                "usage: aa4c <commands [--json] | run <id> ... | send ... | up ... | connect ... | ssh-config | relay ... | mcp ...>"
+                "usage: aa4c <commands [--json] | status | me | nearby | events | run <id> ... | send ... | up ... | connect ... | ssh-config | relay ... | mcp ...>"
             );
             ExitCode::from(2)
         }

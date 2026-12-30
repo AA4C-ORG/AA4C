@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use aa4c_desktop::{DesktopApp, DesktopController, OffscreenRenderer};
-use aa4c_engine::{Engine, EngineOptions};
+use aa4c_engine::{Engine, EngineClient, EngineOptions, IpcSessionConfig};
 
 fn default_home() -> PathBuf {
     aa4c_engine::default_data_dir()
@@ -65,24 +65,19 @@ fn main() -> ExitCode {
         }
     });
 
-    // 真实桌面模式使用非回环监听与局域网信标自动发现；离屏截图模式保持回环避免干扰真实网络。
-    let mut options = if is_screenshot {
-        EngineOptions::new(home)
-    } else {
-        EngineOptions::for_shell(home)
-    };
-    if let Some(name) = device_name {
-        options = options.with_device_name(name);
-    }
-    let engine = match Engine::start(options) {
-        Ok(e) => Arc::new(e),
-        Err(err) => {
-            eprintln!("failed to start AA4C engine: {}", err.message);
-            return ExitCode::FAILURE;
-        }
-    };
-
     if let Some(out_dir) = screenshot_dir {
+        // 离屏截图模式保持进程内回环隔离，不开启本地 IPC 也不干扰真实网络。
+        let mut options = EngineOptions::new(home);
+        if let Some(name) = device_name {
+            options = options.with_device_name(name);
+        }
+        let engine = match Engine::start(options) {
+            Ok(e) => Arc::new(e),
+            Err(err) => {
+                eprintln!("failed to start AA4C engine: {}", err.message);
+                return ExitCode::FAILURE;
+            }
+        };
         let ctx = egui::Context::default();
         let controller = DesktopController::new(Arc::clone(&engine));
         let mut app = DesktopApp::new(controller, &ctx);
@@ -103,6 +98,19 @@ fn main() -> ExitCode {
         };
     }
 
+    // 真实桌面模式优先连接同一数据目录上已运行的常驻引擎（如 `aa4c up`），否则作为宿主启动并开放本地 IPC。
+    let mut options = EngineOptions::for_shell(home);
+    if let Some(name) = device_name {
+        options = options.with_device_name(name);
+    }
+    let client = match EngineClient::connect_or_start(options, IpcSessionConfig::ui(true)) {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            eprintln!("failed to start AA4C engine: {}", err.message);
+            return ExitCode::FAILURE;
+        }
+    };
+
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("AA4C")
@@ -112,16 +120,16 @@ fn main() -> ExitCode {
         ..eframe::NativeOptions::default()
     };
 
-    let run_engine = Arc::clone(&engine);
+    let run_client = Arc::clone(&client);
     let run_res = eframe::run_native(
         "AA4C",
         native_options,
         Box::new(move |cc| {
-            let controller = DesktopController::new(Arc::clone(&run_engine));
+            let controller = DesktopController::from_client(Arc::clone(&run_client));
             Ok(Box::new(DesktopApp::new(controller, &cc.egui_ctx)))
         }),
     );
-    engine.shutdown();
+    client.shutdown();
 
     match run_res {
         Ok(()) => ExitCode::SUCCESS,

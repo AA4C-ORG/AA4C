@@ -1,11 +1,11 @@
 //! `aa4c mcp`：基于命令注册表的标准 JSON-RPC 2.0 over stdio MCP 服务（ADR 0011 / ADR 0018 / ADR 0020）。
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use aa4c_engine::{CallerContext, Engine, EngineOptions};
+use aa4c_engine::{EngineClient, EngineOptions, IpcSessionConfig};
 use aa4c_state::GrantedRoot;
 use serde_json::{Value, json};
 
@@ -14,9 +14,15 @@ const MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
     let mut home: Option<PathBuf> = None;
-    let mut ctx = CallerContext::mcp();
-    let mut seen_read_ids = BTreeSet::new();
-    let mut seen_write_ids = BTreeSet::new();
+    let mut read_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut write_roots: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut allow_my_devices = true;
+    let mut allowed_contacts: BTreeSet<String> = BTreeSet::new();
+    let mut allow_share = false;
+    let mut allow_tunnel = false;
+    let mut allow_trust = false;
+    let mut max_send_bytes: Option<u64> = None;
+    let mut max_session_send_bytes: Option<u64> = None;
     let mut idx = 0;
 
     while idx < args.len() {
@@ -41,18 +47,15 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                if !seen_read_ids.insert(id.clone()) {
+                if read_roots.contains_key(&id) {
                     eprintln!("duplicate --read-root id `{id}`; disambiguate with id=path");
                     return ExitCode::from(2);
                 }
-                let handle = match GrantedRoot::open_ambient(&path) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        eprintln!("cannot open --read-root `{id}`: {e}");
-                        return ExitCode::from(1);
-                    }
-                };
-                ctx = ctx.with_read_root(id, handle);
+                if let Err(e) = GrantedRoot::open_ambient(&path) {
+                    eprintln!("cannot open --read-root `{id}`: {e}");
+                    return ExitCode::from(1);
+                }
+                read_roots.insert(id, path);
                 idx += 2;
             }
             Some("--write-root") => {
@@ -67,18 +70,15 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                         return ExitCode::from(2);
                     }
                 };
-                if !seen_write_ids.insert(id.clone()) {
+                if write_roots.contains_key(&id) {
                     eprintln!("duplicate --write-root id `{id}`; disambiguate with id=path");
                     return ExitCode::from(2);
                 }
-                let handle = match GrantedRoot::open_ambient(&path) {
-                    Ok(h) => h,
-                    Err(e) => {
-                        eprintln!("cannot open --write-root `{id}`: {e}");
-                        return ExitCode::from(1);
-                    }
-                };
-                ctx = ctx.with_write_root(id, handle);
+                if let Err(e) = GrantedRoot::open_ambient(&path) {
+                    eprintln!("cannot open --write-root `{id}`: {e}");
+                    return ExitCode::from(1);
+                }
+                write_roots.insert(id, path);
                 idx += 2;
             }
             Some("--allow-to") => {
@@ -86,11 +86,11 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                     eprintln!("--allow-to requires a contact name or fingerprint");
                     return ExitCode::from(2);
                 };
-                ctx = ctx.with_allowed_target(v);
+                allowed_contacts.insert(v.to_string());
                 idx += 2;
             }
             Some("--no-my-devices") => {
-                ctx = ctx.with_no_my_devices();
+                allow_my_devices = false;
                 idx += 1;
             }
             Some("--max-send-bytes") => {
@@ -99,7 +99,7 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                     return ExitCode::from(2);
                 };
                 match v.parse::<u64>() {
-                    Ok(n) => ctx = ctx.with_max_send_bytes(n),
+                    Ok(n) => max_send_bytes = Some(n),
                     Err(e) => {
                         eprintln!("invalid --max-send-bytes: {e}");
                         return ExitCode::from(2);
@@ -107,16 +107,30 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                 }
                 idx += 2;
             }
+            Some("--max-session-send-bytes") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--max-session-send-bytes requires an integer");
+                    return ExitCode::from(2);
+                };
+                match v.parse::<u64>() {
+                    Ok(n) => max_session_send_bytes = Some(n),
+                    Err(e) => {
+                        eprintln!("invalid --max-session-send-bytes: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
             Some("--allow-share") => {
-                ctx = ctx.with_allow_share(true);
+                allow_share = true;
                 idx += 1;
             }
             Some("--allow-tunnel") => {
-                ctx = ctx.with_allow_tunnel(true);
+                allow_tunnel = true;
                 idx += 1;
             }
             Some("--allow-trust") => {
-                ctx = ctx.allow_trust();
+                allow_trust = true;
                 idx += 1;
             }
             Some(other) => {
@@ -127,15 +141,27 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
         }
     }
 
-    let engine = match home {
-        Some(dir) => match Engine::start(EngineOptions::new(dir)) {
-            Ok(e) => e,
-            Err(e) => {
-                eprintln!("failed to start engine: {}", e.message);
-                return ExitCode::from(1);
-            }
-        },
-        None => Engine::new(),
+    let data_dir = home.unwrap_or_else(aa4c_engine::default_data_dir);
+    let session = IpcSessionConfig::Mcp {
+        read_roots,
+        write_roots,
+        allow_my_devices,
+        allowed_contacts,
+        allow_share,
+        allow_tunnel,
+        allow_trust,
+        max_send_bytes,
+        max_session_send_bytes,
+    };
+
+    // 优先通过本地 IPC 连接同一数据目录上已运行的常驻引擎（桌面版或 `aa4c up`），
+    // 若尚无常驻引擎则按该目录启动本地在线引擎（避免省略 `--home` 时退回无状态离线空壳）。
+    let client = match EngineClient::connect_or_start(EngineOptions::new(data_dir), session) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed to connect or start engine: {}", e.message);
+            return ExitCode::from(1);
+        }
     };
 
     let stdin = io::stdin();
@@ -151,7 +177,7 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
             Ok(n) => n,
             Err(e) => {
                 eprintln!("mcp stdin read error: {e}");
-                engine.shutdown();
+                client.shutdown();
                 return ExitCode::from(1);
             }
         };
@@ -164,18 +190,18 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(response) = handle_jsonrpc_line(&engine, &ctx, trimmed)
+        if let Some(response) = handle_jsonrpc_line(&client, trimmed)
             && write_json_line(&mut writer, &response).is_err()
         {
             break;
         }
     }
 
-    engine.shutdown();
+    client.shutdown();
     ExitCode::SUCCESS
 }
 
-fn handle_jsonrpc_line(engine: &Engine, ctx: &CallerContext, line: &str) -> Option<Value> {
+fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
     let req: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -215,11 +241,15 @@ fn handle_jsonrpc_line(engine: &Engine, ctx: &CallerContext, line: &str) -> Opti
         ),
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => {
-            let tools: Vec<Value> = engine
-                .visible_descriptors(ctx)
+            let allow_tunnel = client.allow_tunnel();
+            let descriptors = match client.visible_descriptors() {
+                Ok(d) => d,
+                Err(err) => return Some(jsonrpc_error(id, -32000, &err.message)),
+            };
+            let tools: Vec<Value> = descriptors
                 .into_iter()
                 .filter(|d| {
-                    ctx.allow_tunnel || !matches!(d.id.as_str(), "tunnel.open" | "tunnel.close")
+                    allow_tunnel || !matches!(d.id.as_str(), "tunnel.open" | "tunnel.close")
                 })
                 .map(|d| {
                     json!({
@@ -239,7 +269,7 @@ fn handle_jsonrpc_line(engine: &Engine, ctx: &CallerContext, line: &str) -> Opti
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match engine.run(ctx, name, arguments) {
+            match client.run(name, arguments) {
                 Ok(result) => {
                     let text = serde_json::to_string(&result).unwrap_or_else(|_| "{}".to_string());
                     jsonrpc_ok(
@@ -301,7 +331,7 @@ fn handle_jsonrpc_line(engine: &Engine, ctx: &CallerContext, line: &str) -> Opti
                     ));
                 }
             };
-            match engine.run(ctx, cmd, json!({})) {
+            match client.run(cmd, json!({})) {
                 Ok(val) => {
                     let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
                     jsonrpc_ok(
