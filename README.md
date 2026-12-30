@@ -14,7 +14,7 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> **v0.0.4 预览版已发布（全量 6 项联调 P0 闭环修复，73 条内置命令）**：支持真实局域网组播信标自动发现、本地 IPC 多入口共享同一常驻引擎（桌面/`aa4c up`/CLI/MCP 共用无锁冲突）、自建中转站 UDP + TLS/TCP 回退、双向人工确认邀请与传输后核销一次性取件链接、设备与发送队列跨重启持久化、`egui` 桌面版、纯 HTML 零 JS 扫码收发页、共享空间、`wasmi` Wasm 插件沙箱及 UniFFI Android/iOS 原生薄壳。官网与文档见 [aa4c.com](https://aa4c.com)（独立仓 [AA4C-ORG/aa4c.com](https://github.com/AA4C-ORG/aa4c.com)），详见 [CHANGELOG.md](CHANGELOG.md)。
+> **v0.0.4 开发者预览版（73 条内置命令）**：桌面与命令行预览版已支持局域网组播发现、本地 IPC 多入口共用常驻引擎、自建中转站 UDP + TLS/TCP 回退、双向确认联系人邀请、一次性取件链接与设备/队列持久化。预览期间请使用可丢弃的测试文件并保留原件；跨主机公网中转、真机跨平台联调与移动端正式签名仍在推进中。Agent 只能在当前会话授权范围内操作（`trust` 级信任变更默认隐藏且仅允许人确认）。详见 [CHANGELOG.md](CHANGELOG.md) 与 [aa4c.com](https://aa4c.com)。
 
 ## 目录
 
@@ -55,8 +55,13 @@ AA4C_DEVICE_NAME="家里 NAS" cargo run -p aa4c -- up --home ./my-node --bind 0.
 # 或在 NAS / 服务器用 Docker 一个容器跑起常开中转站
 docker compose -f docker-compose.relay.yml up -d
 
-# 启动 MCP 服务（默认对我的设备可用；越界操作需显式授予，trust 命令自动隐藏）
-cargo run -p aa4c -- mcp --home ./my-node --read-root docs=~/Documents
+# 常用只读查询（通过通用命令入口调用任意已注册命令）
+cargo run -p aa4c -- run inbox.list --params '{}' --json
+cargo run -p aa4c -- run contacts.list --params '{}' --json
+cargo run -p aa4c -- run devices.list --params '{}' --json
+
+# 启动 MCP 服务（使用 $HOME 避免 zsh 下等号后 ~ 不展开；优先先使用独立测试目录，trust 命令默认隐藏）
+cargo run -p aa4c -- mcp --home ./my-node --read-root "docs=$HOME/Documents"
 
 # 启动 egui 桌面版外壳（支持无窗口离屏导出四页 PNG：--screenshot <dir>）
 cargo run -p aa4c-desktop -- --home ./my-desktop --name "我的电脑"
@@ -98,7 +103,7 @@ v1.0 计划提供以下功能，范围以[核心功能与范围](book/src/produc
 计划中的接入方式：
 
 ```bash
-claude mcp add aa4c -- aa4c mcp --read-root ~/Documents --write-root ~/Downloads/AA4C
+claude mcp add aa4c -- aa4c mcp --read-root "docs=$HOME/Documents" --write-root "inbox=$HOME/Downloads/AA4C"
 ```
 
 之后对 agent 说「把这份报告发到我手机上」即可。详见 [MCP 与 AI agent](book/src/surfaces/agents.md)。

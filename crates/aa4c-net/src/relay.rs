@@ -218,6 +218,8 @@ struct RelayState {
     owner_bw: BandwidthWindow,
     social_bw: BandwidthWindow,
     stats: RelayStats,
+    /// 对外通告的数据面地址（如配置了公网地址/LAN IP，避免容器 0.0.0.0 通配地址泄露给客户端）。
+    advertised_data_addr: Option<String>,
     /// 测试审计抓包样本（默认关闭，仅在显式开启时收集，上限 128 条）。
     capture_enabled: bool,
     captured_payloads: Vec<Vec<u8>>,
@@ -260,6 +262,7 @@ impl RelayServer {
             owner_bw: BandwidthWindow::new(),
             social_bw: BandwidthWindow::new(),
             stats: RelayStats::default(),
+            advertised_data_addr: None,
             capture_enabled: false,
             captured_payloads: Vec::new(),
         }));
@@ -281,6 +284,22 @@ impl RelayServer {
 
     pub fn data_addr(&self) -> SocketAddr {
         self.data_addr
+    }
+
+    /// 设置对外通告的数据面地址（例如公网映射地址或局域网非通配地址），避免向远端发 `0.0.0.0`。
+    pub fn set_advertised_data_addr(&self, addr: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.advertised_data_addr = addr;
+        }
+    }
+
+    /// 返回当前对外通告的数据面地址（若未显式设置则回退到实际绑定地址）。
+    pub fn advertised_data_addr(&self) -> String {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|g| g.advertised_data_addr.clone())
+            .unwrap_or_else(|| self.data_addr.to_string())
     }
 
     pub fn shutdown(&self) {
@@ -474,9 +493,13 @@ impl RelayServer {
         );
         refresh_counts(&mut guard);
 
+        let relay_data_addr = guard
+            .advertised_data_addr
+            .clone()
+            .unwrap_or_else(|| self.data_addr.to_string());
         Ok(RelayRegisterAck {
             observed_addr: observed_addr.to_string(),
-            relay_data_addr: self.data_addr.to_string(),
+            relay_data_addr,
             expires_at,
         })
     }
@@ -529,9 +552,13 @@ impl RelayServer {
                 used: false,
             },
         );
+        let relay_data_addr = guard
+            .advertised_data_addr
+            .clone()
+            .unwrap_or_else(|| self.data_addr.to_string());
         Ok(RelayVoucherAck {
             ok: true,
-            relay_data_addr: self.data_addr.to_string(),
+            relay_data_addr,
         })
     }
 
@@ -801,9 +828,13 @@ impl RelayServer {
             guard.stats.total_circuits_created += 1;
             refresh_counts(&mut guard);
 
+            let advertised_data_addr = guard
+                .advertised_data_addr
+                .clone()
+                .unwrap_or_else(|| self.data_addr.to_string());
             let initiator = RelayCircuitReady {
                 circuit_id: circuit_hex.clone(),
-                relay_data_addr: self.data_addr.to_string(),
+                relay_data_addr: advertised_data_addr.clone(),
                 peer_device: target_device.to_hex(),
                 expires_at,
                 max_bytes,
@@ -811,7 +842,7 @@ impl RelayServer {
             };
             let responder = RelayCircuitReady {
                 circuit_id: circuit_hex,
-                relay_data_addr: self.data_addr.to_string(),
+                relay_data_addr: advertised_data_addr,
                 peer_device: caller_device.to_hex(),
                 expires_at,
                 max_bytes,
@@ -1184,8 +1215,8 @@ impl RelayClientBridge {
     ) -> Result<Self, NetError> {
         let local_sock =
             Arc::new(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?);
-        let relay_sock =
-            Arc::new(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?);
+        // P0-07：面向中转站的出站套接字按目标地址族与是否回环绑定，跨主机时用通配地址交由路由表选出口。
+        let relay_sock = Arc::new(UdpSocket::bind(bind_addr_for_remote(relay_data_addr)).await?);
         let local_entry_addr = local_sock.local_addr()?;
         let relay_facing_addr = relay_sock.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1225,8 +1256,8 @@ impl RelayClientBridge {
             IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0),
         };
         let local_sock = Arc::new(UdpSocket::bind(local_bind).await?);
-        let relay_sock =
-            Arc::new(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?);
+        // P0-07：面向中转站的出站套接字按目标地址族与是否回环绑定，支持跨主机 IPv4/IPv6。
+        let relay_sock = Arc::new(UdpSocket::bind(bind_addr_for_remote(relay_data_addr)).await?);
         let local_entry_addr = local_sock.local_addr()?;
         let relay_facing_addr = relay_sock.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1251,6 +1282,21 @@ impl RelayClientBridge {
             relay_facing_addr,
             shutdown_tx,
         })
+    }
+}
+
+/// P0-07：根据目标中转地址决定出站 UDP 套接字绑定地址——回环目标用对应族 loopback，
+/// 跨主机目标用对应族通配地址让内核路由选择出口网卡。
+fn bind_addr_for_remote(remote: SocketAddr) -> SocketAddr {
+    match remote {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)
+        }
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
+        }
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0),
     }
 }
 

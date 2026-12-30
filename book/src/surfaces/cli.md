@@ -3,34 +3,49 @@
 一个程序 `aa4c`，四种用途：**常驻服务**（NAS、服务器上无界面运行）、**命令行客户端**、**中转站**、**MCP 服务**。
 单个静态二进制，另有 Docker 镜像（`FROM scratch`）。
 
-## 子命令
+## 当前已实现的快捷子命令与通用入口
+
+所有 73 条引擎命令都可以通过通用入口 `aa4c run <命令 id> --params '{…}' --json` 直接调用（这也是给脚本与 AI agent 的唯一稳定真相来源）。
+常用只读查询示例（均可直接运行）：
+
+```sh
+aa4c run inbox.list --params '{}' --json
+aa4c run contacts.list --params '{}' --json
+aa4c run devices.list --params '{}' --json
+```
+
+当前版本已实现的顶层快捷子命令：
 
 ```text
-aa4c up [--foreground]               启动常驻引擎（无界面）；down 停止
-aa4c status [--json]                 本机状态 + 每台设备的可达性与档位 + 连不上的原因
-aa4c me                              我的名字与指纹
-aa4c nearby                          附近的人与设备
-aa4c proximity [routes|send|handoff] 当面可用路径；send 走 AA4C 或扫码，handoff 交给系统分享
-aa4c send <路径>... --to <人或设备> [--wait]
-aa4c send --text "…" --to <人或设备>
-aa4c inbox [list|accept|reject]
-aa4c contacts [list|invite|remove]
-aa4c devices [list|join|revoke]      join/revoke 需要人操作，见下
-aa4c spaces [list|create|members]
-aa4c folders [list|browse|fetch]
-aa4c share [create|list|revoke|accept]
-aa4c webdrop [start|stop]
-aa4c relay [status|enable|disable]
-aa4c services [list|publish|unpublish] 本机开放给我的其他设备的服务（远程访问）
-aa4c tunnel <设备> <服务> [--local-port <端口>]   在 127.0.0.1 上开端口转发
-aa4c connect <设备> <服务>            标准输入输出接到服务，给 ssh 的 ProxyCommand 用
-aa4c ssh-config                      打印开放了 SSH 的我的设备的 ssh 配置段
-aa4c config [get|set]
-aa4c events                          NDJSON 事件流
-aa4c commands [--json]               全部命令及参数/结果 Schema、能力级别、副作用、路径访问
-aa4c run <命令 id> --params '{…}' [--on <我的设备>]   通用入口：任何命令（含插件命令），可在我的另一台设备上执行
-aa4c mcp [--read-root <目录>] [--write-root <目录>] [--allow-to <联系人>] [--no-my-devices] [--max-send-bytes <数>] [--allow-share] [--allow-tunnel] [--allow-trust]
-aa4c plugin [list|install|remove]
+aa4c up [--home <目录>] [--bind <地址>] [--name <名>] [--relay]   启动常驻引擎（开放本地 0600 令牌 IPC）
+aa4c status [--json]                                               本机状态
+aa4c me [--json]                                                   我的名字与指纹
+aa4c send --to <人或设备指纹> [--file <路径>] [--text "…"]         快捷发送（相对路径按调用方工作目录解析）
+aa4c relay [status|enable|disable]                                 本机中转站状态与开关
+aa4c commands [--json]                                             全部命令及参数/结果 Schema、能力级别、副作用、路径访问
+aa4c run <命令 id> --params '{…}' [--on <我的设备>] [--json]        通用入口：任意已注册命令（含插件命令）
+aa4c mcp [--read-root <名=目录>] [--write-root <名=目录>] [--allow-to <联系人>] [--no-my-devices] [--max-send-bytes <数>] [--max-session-send-bytes <数>] [--allow-share] [--allow-tunnel] [--allow-trust]
+```
+
+> 注：在 zsh 等 shell 下，`--read-root docs=~/Documents` 中的 `~` 不会在 `=` 后自动展开，请写作 `--read-root "docs=$HOME/Documents"`。
+
+### 规划中的更多快捷子命令别名（当前请用 `aa4c run <命令 id>`）
+
+```text
+aa4c nearby                          -> aa4c run nearby.list --params '{}' --json
+aa4c proximity [routes|send|handoff] -> aa4c run proximity.routes / proximity.send / proximity.handoff
+aa4c inbox [list|accept|reject]      -> aa4c run inbox.list / inbox.accept / inbox.reject
+aa4c contacts [list|invite|remove]   -> aa4c run contacts.list / contacts.invite.create / contacts.remove
+aa4c devices [list|join|revoke]      -> aa4c run devices.list / devices.join / devices.revoke
+aa4c spaces [list|create|members]    -> aa4c run spaces.list / spaces.create
+aa4c folders [list|browse|fetch]     -> aa4c run folders.list / folders.browse / folders.fetch
+aa4c share [create|list|revoke|accept] -> aa4c run share.create / share.list / share.revoke / share.accept
+aa4c webdrop [start|stop]            -> aa4c run webdrop.start / webdrop.stop
+aa4c services [list|publish|unpublish] -> aa4c run services.list / services.publish / services.unpublish
+aa4c tunnel / connect / ssh-config   -> aa4c run tunnel.open / tunnel.close / services.list
+aa4c config [get|set]                -> aa4c run config.get / config.set
+aa4c events                          -> aa4c run events.tail（或本地 IPC 订阅）
+aa4c plugin [list|install|remove]    -> aa4c run plugin.list / plugin.install / plugin.remove
 ```
 
 每个子命令都是一个命令 id 的薄映射；`aa4c run` 可以调用任何命令。`connect` 是 `tunnel.open` 接到标准输入输出的形式，

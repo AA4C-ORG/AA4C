@@ -35,10 +35,14 @@ pub enum DesktopAction {
     CreateInviteLink,
     ListInvites,
     RevokeInviteLink,
+    PreviewInviteLink,
+    ListPendingContactRequests,
+    ApproveContactInvite,
     AcceptInviteLink,
     CreateShareLink,
     ListShares,
     RevokeShareLink,
+    PreviewShareLink,
     AcceptShareLink,
     PublishService,
     UnpublishService,
@@ -194,9 +198,24 @@ pub const ALL_DESKTOP_ACTIONS: &[DesktopActionSpec] = &[
         label_zh: "撤销邀请链接",
     },
     DesktopActionSpec {
+        action: DesktopAction::PreviewInviteLink,
+        command_id: "contacts.invite.preview",
+        label_zh: "离线预览邀请链接",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::ListPendingContactRequests,
+        command_id: "contacts.invite.pending",
+        label_zh: "查看待审批的联系人邀请",
+    },
+    DesktopActionSpec {
+        action: DesktopAction::ApproveContactInvite,
+        command_id: "contacts.invite.approve",
+        label_zh: "批准或拒绝联系人邀请",
+    },
+    DesktopActionSpec {
         action: DesktopAction::AcceptInviteLink,
         command_id: "contacts.invite.accept",
-        label_zh: "粘贴接受邀请链接",
+        label_zh: "申请添加邀请方为联系人",
     },
     DesktopActionSpec {
         action: DesktopAction::CreateShareLink,
@@ -214,9 +233,14 @@ pub const ALL_DESKTOP_ACTIONS: &[DesktopActionSpec] = &[
         label_zh: "撤销一次性发送链接",
     },
     DesktopActionSpec {
+        action: DesktopAction::PreviewShareLink,
+        command_id: "share.preview",
+        label_zh: "离线预览一次性取件链接",
+    },
+    DesktopActionSpec {
         action: DesktopAction::AcceptShareLink,
         command_id: "share.accept",
-        label_zh: "通过链接取件",
+        label_zh: "确认通过链接取件",
     },
     DesktopActionSpec {
         action: DesktopAction::PublishService,

@@ -3,7 +3,7 @@
 mod mcp;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,82 @@ fn commands(json_out: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// 需要进程在单次 CLI 返回后继续常驻在线提供连接/取件的命令。
+fn requires_resident_engine(cmd_id: &str) -> bool {
+    matches!(
+        cmd_id,
+        "share.create"
+            | "webdrop.start"
+            | "contacts.invite.create"
+            | "tunnel.open"
+            | "services.publish"
+    )
+}
+
+/// 以调用方 CLI 进程的当前工作目录将相对路径解析为绝对路径（P0-01）。
+/// 绝不退回常驻进程的工作目录猜测。
+fn resolve_relative_to_cwd(raw: &str) -> Result<String, CommandError> {
+    if raw.is_empty() {
+        return Ok(String::new());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Ok(raw.to_string());
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        CommandError::new(
+            ErrorCode::Io,
+            format!(
+                "cannot resolve relative path `{raw}`: current working directory unavailable ({e})"
+            ),
+        )
+    })?;
+    Ok(cwd.join(path).to_string_lossy().into_owned())
+}
+
+/// 仅对命令契约中明确接受本机原始路径的字段执行客户端工作目录规范化，
+/// 不对 `{root, path}` 句柄对象、任意 JSON 字符串或 `devices.run` 远端内层参数做替换。
+fn resolve_cli_local_paths(cmd_id: &str, params: &mut Value) -> Result<(), CommandError> {
+    let Some(obj) = params.as_object_mut() else {
+        return Ok(());
+    };
+    match cmd_id {
+        "send.files" | "send.queue" | "share.create" | "proximity.send" | "proximity.handoff"
+        | "webdrop.start" => {
+            if let Some(Value::Array(items)) = obj.get_mut("paths") {
+                for item in items {
+                    if let Value::String(s) = item {
+                        *s = resolve_relative_to_cwd(s)?;
+                    }
+                }
+            }
+        }
+        "folders.create" => {
+            if let Some(Value::String(s)) = obj.get_mut("local_path") {
+                *s = resolve_relative_to_cwd(s)?;
+            }
+        }
+        "plugin.install" => {
+            for field in ["wasm_path", "manifest_path"] {
+                if let Some(Value::String(s)) = obj.get_mut(field) {
+                    *s = resolve_relative_to_cwd(s)?;
+                }
+            }
+        }
+        "config.set" => {
+            let is_path_key = obj.get("key").and_then(Value::as_str) == Some("receive.save_to");
+            if is_path_key
+                && let Some(Value::String(s)) = obj.get_mut("value")
+                && !s.starts_with('~')
+            {
+                *s = resolve_relative_to_cwd(s)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn run_single_command(args: &[&str]) -> ExitCode {
     let Some(&cmd_id) = args.first() else {
         eprintln!("usage: aa4c run <command-id> [--params '<json>'] [--home <dir>] [--json]");
@@ -102,7 +178,7 @@ fn run_single_command(args: &[&str]) -> ExitCode {
         }
     }
 
-    let params: Value = match params_str {
+    let mut params: Value = match params_str {
         Some(raw) => match serde_json::from_str(raw) {
             Ok(v) => v,
             Err(e) => {
@@ -115,6 +191,10 @@ fn run_single_command(args: &[&str]) -> ExitCode {
         None => json!({}),
     };
 
+    if let Err(err) = resolve_cli_local_paths(cmd_id, &mut params) {
+        return print_error(&err, as_json);
+    }
+
     let data_dir = home.unwrap_or_else(default_home);
     let client =
         match EngineClient::connect_or_start(EngineOptions::new(data_dir), IpcSessionConfig::cli())
@@ -122,6 +202,23 @@ fn run_single_command(args: &[&str]) -> ExitCode {
             Ok(c) => c,
             Err(err) => return print_error(&err, as_json),
         };
+
+    // P0-06：需要持续在线提供取件/邀请/转发的命令不得在单次短命 CLI 进程上假成功。
+    if !client.is_remote() && requires_resident_engine(cmd_id) {
+        client.shutdown();
+        return print_error(
+            &CommandError::new(
+                ErrorCode::Unreachable,
+                format!(
+                    "{cmd_id} requires a running resident engine so peers can connect after this command exits"
+                ),
+            )
+            .with_hint(
+                "start `aa4c up` or open the AA4C desktop app on the same data directory first",
+            ),
+            as_json,
+        );
+    }
 
     let result = client.run(cmd_id, params);
     client.shutdown();
@@ -289,6 +386,14 @@ fn run_send(args: &[&str]) -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let mut resolved_files = Vec::with_capacity(files.len());
+    for raw in &files {
+        match resolve_relative_to_cwd(raw) {
+            Ok(abs) => resolved_files.push(abs),
+            Err(err) => return print_error(&err, as_json),
+        }
+    }
+
     let client =
         match EngineClient::connect_or_start(EngineOptions::new(home), IpcSessionConfig::cli()) {
             Ok(c) => c,
@@ -305,7 +410,7 @@ fn run_send(args: &[&str]) -> ExitCode {
     let started = if let Some(msg) = text {
         client.run("send.text", json!({"text": msg, "to": target}))
     } else {
-        client.run("send.files", json!({"paths": files, "to": target}))
+        client.run("send.files", json!({"paths": resolved_files, "to": target}))
     };
 
     let tx_id = match started {

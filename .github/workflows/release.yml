@@ -93,7 +93,7 @@ jobs:
           for sum in *.sha256; do
             shasum -a 256 -c "$sum"
           done
-      - name: Create or update GitHub Release atomically
+      - name: Publish GitHub Release immutably (draft -> verify -> publish)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -101,12 +101,73 @@ jobs:
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           REPO="${GITHUB_REPOSITORY}"
-          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
-              gh release create "$TAG" --repo "$REPO" --prerelease --title "AA4C $TAG" --generate-notes artifacts/*
-            else
-              gh release create "$TAG" --repo "$REPO" --title "AA4C $TAG" --generate-notes artifacts/*
-            fi
-          else
-            gh release upload "$TAG" --repo "$REPO" artifacts/* --clobber
+
+          # 1. 计算本地 6 件资产的预期名称、大小与 sha256 摘要，杜绝静默缺件或漂移。
+          python3 - <<'PY' > /tmp/expected_assets.json
+          import hashlib, json
+          from pathlib import Path
+          items = {}
+          for p in sorted(Path("artifacts").iterdir()):
+              if p.is_file():
+                  h = hashlib.sha256(p.read_bytes()).hexdigest()
+                  items[p.name] = {"size": p.stat().st_size, "digest": f"sha256:{h}"}
+          assert len(items) == 6, f"expected 6 assets, got {len(items)}"
+          print(json.dumps(items, sort_keys=True))
+          PY
+
+          # 2. 精确区分 Release 不存在（404）与网络/权限故障（非 404 立刻失败）。
+          set +e
+          VIEW_OUT=$(gh api "repos/${REPO}/releases/tags/${TAG}" 2>&1)
+          VIEW_RC=$?
+          set -e
+
+          if [[ $VIEW_RC -eq 0 ]]; then
+            # 已存在同标签公开 Release：严禁使用 --clobber 覆盖！逐件校验摘要，完全一致幂等退出，任何差异立即报错。
+            echo "$VIEW_OUT" > /tmp/existing_release.json
+            python3 - <<'PY'
+          import json, sys
+          expected = json.loads(open("/tmp/expected_assets.json").read())
+          rel = json.loads(open("/tmp/existing_release.json").read())
+          if rel.get("draft"):
+              sys.exit(2)
+          actual = {a["name"]: {"size": a["size"], "digest": a.get("digest")} for a in rel.get("assets", [])}
+          if len(actual) != len(expected):
+              print(f"ERROR: published release already exists with {len(actual)} assets != expected {len(expected)}; bump version instead of mutating tag", file=sys.stderr)
+              sys.exit(1)
+          for name, exp in expected.items():
+              got = actual.get(name)
+              if not got or got["size"] != exp["size"] or (got["digest"] and got["digest"] != exp["digest"]):
+                  print(f"ERROR: published asset {name} differs from current build ({got} != {exp}); bump version instead of clobbering", file=sys.stderr)
+                  sys.exit(1)
+          print("Published release already exists with identical assets; exiting idempotently.")
+          PY
+            exit 0
+          elif ! echo "$VIEW_OUT" | grep -q "HTTP 404"; then
+            echo "ERROR: failed to query existing release (non-404): $VIEW_OUT" >&2
+            exit 1
           fi
+
+          # 3. 先以草稿创建 Release 并上传全部 6 件资产，核对通过后再原子公开（绝不半途暴露残缺资产）。
+          PRERELEASE_FLAG=()
+          if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG+=(--prerelease)
+          fi
+          gh release create "$TAG" --repo "$REPO" --draft "${PRERELEASE_FLAG[@]}" --title "AA4C $TAG" --generate-notes artifacts/*
+
+          # 4. 校验草稿上的 6 件资产名称、大小与摘要全部匹配后再公开。
+          gh release view "$TAG" --repo "$REPO" --json assets > /tmp/draft_release.json
+          python3 - <<'PY'
+          import json, sys
+          expected = json.loads(open("/tmp/expected_assets.json").read())
+          rel = json.loads(open("/tmp/draft_release.json").read())
+          actual = {a["name"]: {"size": a["size"], "digest": a.get("digest")} for a in rel.get("assets", [])}
+          assert set(actual.keys()) == set(expected.keys()), f"asset set mismatch: {actual.keys()} vs {expected.keys()}"
+          for name, exp in expected.items():
+              got = actual[name]
+              assert got["size"] == exp["size"], f"size mismatch for {name}: {got} vs {exp}"
+              if got["digest"]:
+                  assert got["digest"] == exp["digest"], f"digest mismatch for {name}: {got} vs {exp}"
+          print("Draft release verified (6/6 assets match expected size & digest).")
+          PY
+
+          gh release edit "$TAG" --repo "$REPO" --draft=false

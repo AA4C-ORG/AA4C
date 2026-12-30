@@ -60,6 +60,25 @@ impl FileSource {
             } => Ok(Box::new(root.open_read(root_rel_path)?)),
         }
     }
+
+    /// 流式计算当前源文件的精确字节数与 BLAKE3 十六进制摘要（用于重投与一次性取件版本锁定）。
+    pub fn compute_fingerprint(&self) -> Result<(u64, String), FilesError> {
+        let mut reader = self.open_read()?;
+        let mut hasher = blake3::Hasher::new();
+        let mut buf = vec![0u8; IO_CHUNK_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if let Some(chunk) = buf.get(..n) {
+                hasher.update(chunk);
+                total = total.saturating_add(n as u64);
+            }
+        }
+        Ok((total, hasher.finalize().to_hex().to_string()))
+    }
 }
 
 /// 发送计划中的一个文件或目录条目。
@@ -67,6 +86,8 @@ impl FileSource {
 pub struct PlannedEntry {
     pub entry: SendEntry,
     pub source: Option<FileSource>,
+    /// 可选的已确认版本 BLAKE3 十六进制摘要；发送流读完文件后若不匹配则中止并清理对端暂存文件（P0-02）。
+    pub expected_blake3: Option<String>,
 }
 
 /// 一次 `Send` 的完整传输计划。
@@ -119,6 +140,7 @@ impl SendPlan {
                         size: meta.len(),
                     },
                     source: Some(FileSource::HostPath(path.clone())),
+                    expected_blake3: None,
                 });
             } else if meta.is_dir() {
                 collect_host_dir(path, base_name, &mut entries)?;
@@ -161,6 +183,7 @@ impl SendPlan {
                     root,
                     root_rel_path: rel_path,
                 }),
+                expected_blake3: None,
             });
         }
         Ok(Self {
@@ -191,6 +214,7 @@ fn collect_host_dir(
             size: 0,
         },
         source: None,
+        expected_blake3: None,
     });
     let mut children: Vec<PathBuf> = Vec::new();
     for item in fs::read_dir(dir)? {
@@ -219,6 +243,7 @@ fn collect_host_dir(
                     size: meta.len(),
                 },
                 source: Some(FileSource::HostPath(child)),
+                expected_blake3: None,
             });
         } else if meta.is_dir() {
             collect_host_dir(&child, &rel, out)?;
@@ -377,6 +402,7 @@ where
                 planned.entry.size,
                 offset,
                 source,
+                planned.expected_blake3.as_deref(),
                 cancel,
                 &mut on_progress,
             )
@@ -398,6 +424,20 @@ where
                     }
                     // 校验失败重传时从偏移 0 全量重发，排除旧 .aa4c-part 损坏。
                     offset = 0;
+                }
+                SingleFileSend::SourceChanged => {
+                    let _ = write_frame(
+                        &mut ctrl_send,
+                        &WireMessage::Cancel(Cancel {
+                            transfer_id: plan.transfer_id.clone(),
+                            reason: Some("source file changed during transfer".to_string()),
+                        }),
+                    )
+                    .await;
+                    finish_gracefully(&mut ctrl_send, &mut ctrl_recv).await;
+                    return Err(FilesError::SourceChanged {
+                        path: planned.entry.path.clone(),
+                    });
                 }
                 SingleFileSend::Cancelled => {
                     let _ = write_frame(
@@ -438,6 +478,7 @@ where
 enum SingleFileSend {
     Accepted(u64),
     RetryRequested,
+    SourceChanged,
     Cancelled,
 }
 
@@ -450,6 +491,7 @@ async fn send_single_file<F>(
     size: u64,
     offset: u64,
     source: &FileSource,
+    expected_blake3: Option<&str>,
     cancel: &CancelToken,
     on_progress: &mut F,
 ) -> Result<(SingleFileSend, u64), FilesError>
@@ -489,9 +531,8 @@ where
         };
         let n = reader.read(slice)?;
         if n == 0 {
-            return Err(FilesError::InvalidPlan(
-                "file shrank while reading during transfer",
-            ));
+            let _ = send.reset(0u32.into());
+            return Ok((SingleFileSend::SourceChanged, offset));
         }
         let Some(chunk) = slice.get(..n) else {
             return Err(FilesError::Protocol("read chunk out of range"));
@@ -521,7 +562,21 @@ where
         }
     }
 
+    // 确认文件在读取完毕后没有被追加变长，并核对已锁定的 BLAKE3 版本摘要（防传输窗口内 TOCTOU）。
+    let mut extra = [0u8; 1];
+    if reader.read(&mut extra)? > 0 {
+        let _ = send.reset(0u32.into());
+        return Ok((SingleFileSend::SourceChanged, offset));
+    }
+
     let blake3_hex = hasher.finalize().to_hex().to_string();
+    if let Some(expected) = expected_blake3
+        && blake3_hex != expected
+    {
+        let _ = send.reset(0u32.into());
+        return Ok((SingleFileSend::SourceChanged, offset));
+    }
+
     write_frame(
         &mut send,
         &WireMessage::FileEnd(FileEnd {

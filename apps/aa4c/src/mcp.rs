@@ -51,11 +51,18 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                     eprintln!("duplicate --read-root id `{id}`; disambiguate with id=path");
                     return ExitCode::from(2);
                 }
-                if let Err(e) = GrantedRoot::open_ambient(&path) {
+                let abs_path = match resolve_root_path(&path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("cannot resolve --read-root `{id}`: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(e) = GrantedRoot::open_ambient(&abs_path) {
                     eprintln!("cannot open --read-root `{id}`: {e}");
                     return ExitCode::from(1);
                 }
-                read_roots.insert(id, path);
+                read_roots.insert(id, abs_path);
                 idx += 2;
             }
             Some("--write-root") => {
@@ -74,11 +81,18 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
                     eprintln!("duplicate --write-root id `{id}`; disambiguate with id=path");
                     return ExitCode::from(2);
                 }
-                if let Err(e) = GrantedRoot::open_ambient(&path) {
+                let abs_path = match resolve_root_path(&path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("cannot resolve --write-root `{id}`: {e}");
+                        return ExitCode::from(1);
+                    }
+                };
+                if let Err(e) = GrantedRoot::open_ambient(&abs_path) {
                     eprintln!("cannot open --write-root `{id}`: {e}");
                     return ExitCode::from(1);
                 }
-                write_roots.insert(id, path);
+                write_roots.insert(id, abs_path);
                 idx += 2;
             }
             Some("--allow-to") => {
@@ -154,9 +168,13 @@ pub(crate) fn run_mcp(args: &[&str]) -> ExitCode {
         max_session_send_bytes,
     };
 
-    // 优先通过本地 IPC 连接同一数据目录上已运行的常驻引擎（桌面版或 `aa4c up`），
-    // 若尚无常驻引擎则按该目录启动本地在线引擎（避免省略 `--home` 时退回无状态离线空壳）。
-    let client = match EngineClient::connect_or_start(EngineOptions::new(data_dir), session) {
+    // 优先通过本地 IPC 连接同一数据目录上已运行的常驻引擎（桌面版或 `aa4c up`）。
+    // 若 MCP 先启动并作为本地引擎宿主，仅在本机回环开放受 0600 令牌保护的本地 IPC（不静默扩大对外网络监听），
+    // 使后续同一数据目录的 CLI / 桌面入口能共享身份而不再报数据库锁占用（P0-06）。
+    let client = match EngineClient::connect_or_start(
+        EngineOptions::new(data_dir).with_ipc(true),
+        session,
+    ) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed to connect or start engine: {}", e.message);
@@ -376,6 +394,14 @@ fn write_json_line(writer: &mut impl Write, val: &Value) -> io::Result<()> {
     let text = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
     writeln!(writer, "{text}")?;
     writer.flush()
+}
+
+fn resolve_root_path(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
 }
 
 fn parse_root_arg(raw: &str) -> Result<(String, PathBuf), String> {

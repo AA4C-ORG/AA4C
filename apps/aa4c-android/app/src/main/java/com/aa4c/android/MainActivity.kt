@@ -191,6 +191,22 @@ private data class PendingInboxRow(
     val summary: String,
 )
 
+private data class PendingContactInviteRow(
+    val approvalId: String,
+    val peerName: String,
+    val peerFingerprint: String,
+    val safetyDigits: String,
+    val safetySymbols: String,
+)
+
+private data class LinkPreviewState(
+    val link: String,
+    val isShare: Boolean,
+    val title: String,
+    val detail: String,
+    val expired: Boolean,
+)
+
 @Composable
 private fun Aa4cMobileApp(
     engine: MobileEngine,
@@ -208,10 +224,13 @@ private fun Aa4cMobileApp(
     var nearbyJson by remember { mutableStateOf("{\"peers\":[]}") }
     var devicesJson by remember { mutableStateOf("{\"devices\":[]}") }
     var inboxJson by remember { mutableStateOf("{\"pending\":[],\"received\":[]}") }
+    var pendingContactInvitesJson by remember { mutableStateOf("{\"requests\":[]}") }
     var spacesJson by remember { mutableStateOf("{\"spaces\":[]}") }
     var statusJson by remember { mutableStateOf("{}") }
     var selectedTarget by remember { mutableStateOf("") }
     var linkDraft by remember(incomingLink) { mutableStateOf(incomingLink) }
+    var linkPreview by remember { mutableStateOf<LinkPreviewState?>(null) }
+    var linkBusy by remember { mutableStateOf(false) }
     var newSpaceName by remember { mutableStateOf("") }
 
     // 纯只读刷新：绝不反调 refreshProximityCapabilities()，彻底杜绝自触发刷新死循环。
@@ -221,6 +240,7 @@ private fun Aa4cMobileApp(
             val n = runCatching { engine.runCommand("nearby.list", "{}", true) }.getOrNull()
             val d = runCatching { engine.runCommand("devices.list", "{}", true) }.getOrNull()
             val i = runCatching { engine.runCommand("inbox.list", "{}", true) }.getOrNull()
+            val ci = runCatching { engine.runCommand("contacts.invite.pending", "{}", true) }.getOrNull()
             val s = runCatching { engine.runCommand("spaces.list", "{}", true) }.getOrNull()
             val st = runCatching { engine.runCommand("status.show", "{}", true) }.getOrNull()
             withContext(Dispatchers.Main) {
@@ -228,6 +248,7 @@ private fun Aa4cMobileApp(
                 if (n != null) nearbyJson = n
                 if (d != null) devicesJson = d
                 if (i != null) inboxJson = i
+                if (ci != null) pendingContactInvitesJson = ci
                 if (s != null) spacesJson = s
                 if (st != null) statusJson = st
             }
@@ -288,6 +309,28 @@ private fun Aa4cMobileApp(
                 "文件数：${files?.length() ?: 0}"
             }
             out.add(PendingInboxRow(tid, from, rel, desc))
+        }
+        out
+    }
+
+    val pendingContactInvites = remember(pendingContactInvitesJson) {
+        val out = mutableListOf<PendingContactInviteRow>()
+        val arr = runCatching {
+            JSONObject(pendingContactInvitesJson).optJSONArray("requests") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val aid = item.optString("approval_id", "")
+            if (aid.isEmpty()) continue
+            out.add(
+                PendingContactInviteRow(
+                    approvalId = aid,
+                    peerName = item.optString("peer_name", "对方设备"),
+                    peerFingerprint = item.optString("peer_person_fingerprint", ""),
+                    safetyDigits = item.optString("safety_digits", ""),
+                    safetySymbols = item.optString("safety_symbols", ""),
+                )
+            )
         }
         out
     }
@@ -420,6 +463,68 @@ private fun Aa4cMobileApp(
 
                 1 -> {
                     Text("收到的", style = MaterialTheme.typography.titleLarge)
+                    if (pendingContactInvites.isNotEmpty()) {
+                        Text("待确认的联系人邀请", style = MaterialTheme.typography.titleMedium)
+                        pendingContactInvites.forEach { req ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        "${req.peerName}（${req.peerFingerprint}）申请加你为联系人",
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        "核对码：${req.safetyDigits}  ${req.safetySymbols}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            "contacts.invite.approve",
+                                                            JSONObject(
+                                                                mapOf(
+                                                                    "approval_id" to req.approvalId,
+                                                                    "approve" to true,
+                                                                )
+                                                            ).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已同意添加「${req.peerName}」" }, { "同意失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("同意添加") }
+                                        OutlinedButton(onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            "contacts.invite.approve",
+                                                            JSONObject(
+                                                                mapOf(
+                                                                    "approval_id" to req.approvalId,
+                                                                    "approve" to false,
+                                                                )
+                                                            ).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已拒绝「${req.peerName}」的邀请" }, { "拒绝失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("拒绝") }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (pendingRows.isEmpty()) {
                         Text("当前没有待确认的发送请求。", style = MaterialTheme.typography.bodyMedium)
                     } else {
@@ -511,37 +616,139 @@ private fun Aa4cMobileApp(
                     Text("设置与粘贴链接", style = MaterialTheme.typography.titleLarge)
                     OutlinedTextField(
                         value = linkDraft,
-                        onValueChange = { linkDraft = it },
+                        onValueChange = {
+                            linkDraft = it
+                            linkPreview = null
+                        },
                         label = { Text("粘贴 https://aa4c.com/i/#... 或 /s/#...") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(onClick = onPasteClipboard) { Text("粘贴链接") }
-                        Button(onClick = {
-                            val link = linkDraft.trim()
-                            val cmd = when {
-                                link.startsWith("https://aa4c.com/s/#") -> "share.accept"
-                                link.startsWith("https://aa4c.com/i/#") -> "contacts.invite.accept"
-                                else -> null
-                            }
-                            if (cmd == null) {
-                                onStatus("链接格式无效：须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头")
-                            } else {
-                                scope.launch {
-                                    val res = withContext(Dispatchers.IO) {
-                                        runCatching {
-                                            engine.runCommand(
-                                                cmd,
-                                                JSONObject(mapOf("link" to link)).toString(),
-                                                true,
-                                            )
+                        OutlinedButton(
+                            enabled = !linkBusy,
+                            onClick = {
+                                linkPreview = null
+                                onPasteClipboard()
+                            },
+                        ) { Text("粘贴链接") }
+                        Button(
+                            enabled = !linkBusy,
+                            onClick = {
+                                val link = linkDraft.trim()
+                                val isShare = link.startsWith("https://aa4c.com/s/#")
+                                val isInvite = link.startsWith("https://aa4c.com/i/#")
+                                if (!isShare && !isInvite) {
+                                    onStatus("链接格式无效：须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头")
+                                } else {
+                                    val previewCmd = if (isShare) "share.preview" else "contacts.invite.preview"
+                                    scope.launch {
+                                        val res = withContext(Dispatchers.IO) {
+                                            runCatching {
+                                                engine.runCommand(
+                                                    previewCmd,
+                                                    JSONObject(mapOf("link" to link)).toString(),
+                                                    true,
+                                                )
+                                            }
                                         }
+                                        res.fold(
+                                            onSuccess = { raw ->
+                                                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                                                if (obj == null) {
+                                                    onStatus("预览返回格式异常")
+                                                } else if (isShare) {
+                                                    val sender = obj.optString("sender_name", "发送方")
+                                                    val fp = obj.optString("sender_device_fingerprint", "")
+                                                    val count = obj.optInt("entries_count", 0)
+                                                    val bytes = obj.optLong("total_bytes", 0L)
+                                                    val expired = obj.optBoolean("expired", false)
+                                                    linkPreview = LinkPreviewState(
+                                                        link = link,
+                                                        isShare = true,
+                                                        title = "一次性取件：来自 $sender（$fp）",
+                                                        detail = "预计 $count 个文件 · $bytes 字节（${if (expired) "已过期" else "未过期"}），不消耗链接，确认后开始加密取回。",
+                                                        expired = expired,
+                                                    )
+                                                    onStatus("离线预览完成，请核对后再确认取件")
+                                                } else {
+                                                    val inviter = obj.optString("inviter_name", "邀请人")
+                                                    val fp = obj.optString("inviter_fingerprint", "")
+                                                    val digits = obj.optJSONObject("safety_code")?.optString("digits", "").orEmpty()
+                                                    val expired = obj.optBoolean("expired", false)
+                                                    linkPreview = LinkPreviewState(
+                                                        link = link,
+                                                        isShare = false,
+                                                        title = "联系人邀请：来自 $inviter（$fp）",
+                                                        detail = "核对码：$digits（${if (expired) "已过期" else "有效"}），点击申请后需对方点击同意。",
+                                                        expired = expired,
+                                                    )
+                                                    onStatus("离线预览完成，请核对核对码后再申请添加")
+                                                }
+                                            },
+                                            onFailure = { onStatus("预览失败：${it.message}") },
+                                        )
                                     }
-                                    onStatus(res.fold({ "已提交链接：$it" }, { "打开失败：${it.message}" }))
-                                    refreshAllReadOnly()
+                                }
+                            },
+                        ) { Text("离线预览") }
+                    }
+                    val currentPreview = linkPreview
+                    if (currentPreview != null) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(currentPreview.title, style = MaterialTheme.typography.titleSmall)
+                                Text(currentPreview.detail, style = MaterialTheme.typography.bodySmall)
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = !linkBusy && !currentPreview.expired,
+                                        onClick = {
+                                            linkBusy = true
+                                            val cmd = if (currentPreview.isShare) "share.accept" else "contacts.invite.accept"
+                                            onStatus(if (currentPreview.isShare) "正在加密取回…" else "已发出申请，等待对方同意…")
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            cmd,
+                                                            JSONObject(mapOf("link" to currentPreview.link)).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                linkBusy = false
+                                                res.fold(
+                                                    onSuccess = {
+                                                        linkPreview = null
+                                                        linkDraft = ""
+                                                        onStatus(if (currentPreview.isShare) "取件完成" else "双方已确认，联系人添加成功")
+                                                    },
+                                                    onFailure = { onStatus("操作失败：${it.message}") },
+                                                )
+                                                refreshAllReadOnly()
+                                            }
+                                        },
+                                    ) {
+                                        Text(
+                                            when {
+                                                linkBusy -> "处理中…"
+                                                currentPreview.isShare -> "确认加密取回"
+                                                else -> "申请添加（需对方同意）"
+                                            }
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        enabled = !linkBusy,
+                                        onClick = {
+                                            linkPreview = null
+                                            onStatus("已取消，未消耗链接")
+                                        },
+                                    ) { Text("取消") }
                                 }
                             }
-                        }) { Text("确认打开") }
+                        }
                     }
                     Text("本机状态：$statusJson", style = MaterialTheme.typography.bodySmall)
                 }

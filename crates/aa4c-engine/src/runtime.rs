@@ -27,9 +27,9 @@ use aa4c_net::{
     write_frame,
 };
 use aa4c_state::{
-    AppConfig, ContactRecord, DiscoverySecret, FileSecretStore, GrantedRoot, LocalIdentityRecord,
-    PersistedMyDevice, PersistedQueuedSend, PublishedService, ReceiveMode, ReceivePolicy,
-    SecretStore, StateStore,
+    AppConfig, ContactRecord, DiscoverySecret, FileFingerprint, FileSecretStore, GrantedRoot,
+    LocalIdentityRecord, PersistedMyDevice, PersistedQueuedSend, PublishedService, ReceiveMode,
+    ReceivePolicy, SecretStore, StateStore,
 };
 use aa4c_types::{CommandError, ErrorCode};
 use aa4c_wire::{
@@ -332,6 +332,8 @@ struct QueuedSendEntry {
     plan: Option<SendPlan>,
     /// 非受限主机路径列表（`Some` 表示可跨重启恢复并重投前重新构建 `SendPlan`；受限会话为 `None` 不持久化）。
     persist_host_paths: Option<Vec<String>>,
+    /// 确认入队时锁定的源文件字节数与 BLAKE3 摘要（重投前严格复核，防静默改写 P0-02）。
+    file_fingerprints: Vec<FileFingerprint>,
 }
 
 impl fmt::Debug for QueuedSendEntry {
@@ -355,6 +357,8 @@ pub(crate) struct LiveState {
     pub(crate) pending_contact_requests: BTreeMap<String, PendingContactRequest>,
     pub(crate) in_flight_invites: BTreeSet<String>,
     pub(crate) in_flight_shares: BTreeSet<String>,
+    /// 已成功向对端传输但本地核销落盘失败的一次性取件链接集合（禁止回退为可取，防重复交付 P0-05）。
+    pub(crate) delivered_unfinalized_shares: BTreeSet<String>,
     pub(crate) inbox_history: Vec<InboxItem>,
     pub(crate) gate: InboxGate,
     inbound_tunnels: BTreeMap<u64, ActiveInboundTunnel>,
@@ -548,7 +552,8 @@ impl LiveRuntime {
                 revoked: false,
             },
         );
-        // 恢复跨重启持久化的非受限待发送队列（delivering 复位为 waiting_peer）。
+        // 恢复跨重启持久化的非受限待发送队列（delivering 复位为 waiting_peer；
+        // 若旧版记录含文件但缺少已验证文件指纹，强制置为 needs_reconfirm 绝不静默发送当前磁盘文件）。
         let mut max_queue_seq: u64 = 0;
         for item in store.list_send_queue().unwrap_or_default() {
             if let Some(num) = item
@@ -561,10 +566,22 @@ impl LiveRuntime {
             let Ok(peer_key) = PublicKey::from_hex(&item.peer_key_hex) else {
                 continue;
             };
-            let restored_status = if item.status == "delivering" {
-                "waiting_peer".to_string()
+            let lacks_file_fingerprint =
+                !item.files.is_empty() && item.file_fingerprints.is_empty();
+            let (restored_status, restored_err) = if lacks_file_fingerprint
+                && matches!(item.status.as_str(), "waiting_peer" | "delivering")
+            {
+                (
+                    "needs_reconfirm".to_string(),
+                    Some(
+                        "legacy queued task lacks verified source file fingerprint; please reconfirm before sending"
+                            .to_string(),
+                    ),
+                )
+            } else if item.status == "delivering" {
+                ("waiting_peer".to_string(), item.last_error)
             } else {
-                item.status.clone()
+                (item.status.clone(), item.last_error)
             };
             let persist_host_paths = Some(item.host_paths.clone());
             initial_state.send_queue.insert(
@@ -580,13 +597,14 @@ impl LiveRuntime {
                         text: item.text,
                         attempts: item.attempts,
                         transfer_id: item.transfer_id,
-                        last_error: item.last_error,
+                        last_error: restored_err,
                         created_at: item.created_at,
                         last_attempt_at: item.last_attempt_at,
                     },
                     peer_key,
                     plan: None,
                     persist_host_paths,
+                    file_fingerprints: item.file_fingerprints,
                 },
             );
         }
@@ -1285,6 +1303,7 @@ impl LiveRuntime {
                         status: e.summary.status.clone(),
                         files: e.summary.files.clone(),
                         host_paths,
+                        file_fingerprints: e.file_fingerprints.clone(),
                         text: e.summary.text.clone(),
                         attempts: e.summary.attempts,
                         transfer_id: e.summary.transfer_id.clone(),
@@ -1508,7 +1527,8 @@ impl LiveRuntime {
         self.trigger_queued_sends_for_peer(&peer_hex, peer_addr);
     }
 
-    /// 解析 `send.queue` 的目标：仅允许「我的设备」与「已知联系人」，严禁对陌生人静默排队。
+    /// 解析 `send.queue` 的目标：仅允许「我的设备」与「已知联系人」，严禁对陌生人静默排队；
+    /// 遇重名歧义或已吊销目标立即终止，绝不自动猜测第一台（P0-03）。
     pub(crate) fn resolve_queue_target(
         &self,
         to: &str,
@@ -1522,8 +1542,9 @@ impl LiveRuntime {
             (to, None)
         };
 
-        // 1. 先匹配「我的设备」（即便此刻 addr 为 None 也允许入队等待对方打开 AA4C）。
-        if let Ok((key, known_addr)) = self.resolve_my_device(needle) {
+        // 1. 显式 `my:` 作用域严格只在「我的设备」中解析：歧义/已吊销/未找到均直接返回，绝不越界回退。
+        if needle.starts_with("my:") {
+            let (key, known_addr) = self.resolve_my_device(needle)?;
             let nearby_addr = {
                 let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.nearby.get(&key.to_hex()).map(|p| p.addr)
@@ -1535,63 +1556,114 @@ impl LiveRuntime {
             ));
         }
 
-        // 2. 匹配附近表里已知关系的「我的设备」或「联系人」。
-        let stripped = needle.strip_prefix("my:").unwrap_or(needle);
-        {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(peer) = guard.nearby.values().find(|p| {
-                (p.device_hex == stripped
-                    || p.device_fingerprint == stripped
-                    || p.display_name == stripped)
-                    && matches!(p.relation.as_str(), "my_device" | "contact")
-            }) {
-                let key = PublicKey::from_hex(&peer.device_hex)
-                    .map_err(|_| CommandError::internal("corrupt nearby device key"))?;
+        // 2. 先查「我的设备」：只有 NotFound 才继续向下查，歧义或已吊销立即终止。
+        match self.resolve_my_device(needle) {
+            Ok((key, known_addr)) => {
+                let nearby_addr = {
+                    let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard.nearby.get(&key.to_hex()).map(|p| p.addr)
+                };
                 return Ok((
                     key,
-                    explicit_addr.or(Some(peer.addr)),
-                    peer.relation.clone(),
-                ));
-            }
-        }
-
-        // 3. 匹配联系人表（通过联系人公钥/指纹/备注，或通过已知成员设备反查）。
-        let contacts = self.list_contacts()?;
-        let matched_contact = contacts.iter().find(|c| {
-            c.person.to_hex() == stripped
-                || c.person.fingerprint().short_hex() == stripped
-                || c.remark == stripped
-        });
-        if let Some(contact) = matched_contact {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(devices) = guard.known_member_devices.get(&contact.person)
-                && let Some((dev_key, addr)) = devices.first()
-            {
-                return Ok((
-                    *dev_key,
-                    explicit_addr.or(Some(*addr)),
-                    "contact".to_string(),
-                ));
-            }
-            return Err(CommandError::not_found(format!(
-                "contact `{to}` has no known device address yet"
-            ))
-            .with_hint("pass the contact's device public key once discovered"));
-        }
-
-        // 4. 若直接传 64 位设备公钥，确认其属于「我的设备」或已知联系人设备，绝不放行陌生人。
-        if let Ok(key) = PublicKey::from_hex(stripped) {
-            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(dev) = guard.my_devices.get(&key.to_hex())
-                && !dev.is_self
-                && !dev.revoked
-            {
-                let nearby_addr = guard.nearby.get(&key.to_hex()).map(|p| p.addr);
-                return Ok((
-                    key,
-                    explicit_addr.or(nearby_addr).or(dev.addr),
+                    explicit_addr.or(nearby_addr).or(known_addr),
                     "my_device".to_string(),
                 ));
+            }
+            Err(err) if err.code != ErrorCode::NotFound => return Err(err),
+            Err(_) => {}
+        }
+
+        // 3. 查附近表里已知关系的「我的设备」或「联系人」：收集全部匹配，多于一个报歧义。
+        {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let matches: Vec<&NearbyPeer> = guard
+                .nearby
+                .values()
+                .filter(|p| {
+                    (p.device_hex == needle
+                        || p.device_fingerprint == needle
+                        || p.display_name == needle)
+                        && matches!(p.relation.as_str(), "my_device" | "contact")
+                })
+                .collect();
+            match matches.as_slice() {
+                [only] => {
+                    let key = PublicKey::from_hex(&only.device_hex)
+                        .map_err(|_| CommandError::internal("corrupt nearby device key"))?;
+                    return Ok((
+                        key,
+                        explicit_addr.or(Some(only.addr)),
+                        only.relation.clone(),
+                    ));
+                }
+                [] => {}
+                many => {
+                    let candidates: Vec<String> = many
+                        .iter()
+                        .map(|p| format!("{} ({})", p.display_name, p.device_fingerprint))
+                        .collect();
+                    return Err(CommandError::invalid_params(format!(
+                        "target `{to}` is ambiguous ({} matching devices)",
+                        many.len()
+                    ))
+                    .with_hint(format!(
+                        "specify a unique device fingerprint: {}",
+                        candidates.join(", ")
+                    )));
+                }
+            }
+        }
+
+        // 4. 查联系人表（支持个人公钥、短指纹或唯一备注名）；重名或联系人有多台设备均报歧义。
+        let contacts = self.list_contacts()?;
+        let matched_contacts: Vec<&ContactRecord> = contacts
+            .iter()
+            .filter(|c| {
+                c.person.to_hex() == needle
+                    || c.person.fingerprint().short_hex() == needle
+                    || c.remark == needle
+            })
+            .collect();
+        match matched_contacts.as_slice() {
+            [contact] => {
+                let (key, addr) = self.resolve_unique_contact_device(contact, to, explicit_addr)?;
+                return Ok((key, addr, "contact".to_string()));
+            }
+            [] => {}
+            many => {
+                let candidates: Vec<String> = many
+                    .iter()
+                    .map(|c| format!("{} ({})", c.remark, c.person.fingerprint().short_hex()))
+                    .collect();
+                return Err(CommandError::invalid_params(format!(
+                    "contact `{to}` is ambiguous ({} matching contacts)",
+                    many.len()
+                ))
+                .with_hint(format!(
+                    "specify a unique contact fingerprint: {}",
+                    candidates.join(", ")
+                )));
+            }
+        }
+
+        // 5. 若直接传 64 位设备公钥，确认其属于未吊销的「我的设备」或已知联系人设备，绝不放行陌生人。
+        if let Ok(key) = PublicKey::from_hex(needle) {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(dev) = guard.my_devices.get(&key.to_hex()) {
+                if dev.revoked {
+                    return Err(CommandError::permission_denied(format!(
+                        "my device `{}` has been revoked",
+                        dev.device_fingerprint
+                    )));
+                }
+                if !dev.is_self {
+                    let nearby_addr = guard.nearby.get(&key.to_hex()).map(|p| p.addr);
+                    return Ok((
+                        key,
+                        explicit_addr.or(nearby_addr).or(dev.addr),
+                        "my_device".to_string(),
+                    ));
+                }
             }
             for (person, devices) in &guard.known_member_devices {
                 if contacts.iter().any(|c| c.person == *person)
@@ -1610,15 +1682,65 @@ impl LiveRuntime {
         ))
     }
 
+    fn resolve_unique_contact_device(
+        &self,
+        contact: &ContactRecord,
+        query: &str,
+        explicit_addr: Option<SocketAddr>,
+    ) -> Result<(PublicKey, Option<SocketAddr>), CommandError> {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut candidates: BTreeMap<PublicKey, Option<SocketAddr>> = BTreeMap::new();
+        if let Some(devices) = guard.known_member_devices.get(&contact.person) {
+            for (dev_key, addr) in devices {
+                candidates.insert(*dev_key, Some(*addr));
+            }
+        }
+        for peer in guard.nearby.values() {
+            if peer.relation == "contact"
+                && (peer.display_name == contact.remark
+                    || peer.display_name == contact.person.fingerprint().short_hex())
+                && let Ok(pk) = PublicKey::from_hex(&peer.device_hex)
+            {
+                candidates.insert(pk, Some(peer.addr));
+            }
+        }
+        match candidates.len() {
+            0 => Err(CommandError::not_found(format!(
+                "contact `{query}` has no known device address yet"
+            ))
+            .with_hint("pass the contact's device public key once discovered")),
+            1 => {
+                let Some((dev_key, addr)) = candidates.into_iter().next() else {
+                    return Err(CommandError::not_found("contact device disappeared"));
+                };
+                Ok((dev_key, explicit_addr.or(addr)))
+            }
+            n => {
+                let fps: Vec<String> = candidates
+                    .keys()
+                    .map(|k| k.fingerprint().short_hex())
+                    .collect();
+                Err(CommandError::invalid_params(format!(
+                    "contact `{query}` has {n} devices; target is ambiguous"
+                ))
+                .with_hint(format!(
+                    "specify the exact device fingerprint: {}",
+                    fps.join(", ")
+                )))
+            }
+        }
+    }
+
     pub(crate) fn enqueue_send(
         self: &Arc<Self>,
         to: String,
         peer_key: PublicKey,
         relation: String,
         addr_hint: Option<SocketAddr>,
-        plan: SendPlan,
+        mut plan: SendPlan,
         persist_host_paths: Option<Vec<String>>,
     ) -> Result<QueuedSendSummary, CommandError> {
+        let file_fingerprints = compute_plan_fingerprints(&mut plan)?;
         let queue_id = format!("q-{}", self.next_seq());
         let files: Vec<String> = plan
             .entries
@@ -1649,6 +1771,7 @@ impl LiveRuntime {
                     peer_key,
                     plan: Some(plan),
                     persist_host_paths,
+                    file_fingerprints,
                 },
             );
         }
@@ -1801,7 +1924,7 @@ impl LiveRuntime {
     ) {
         let prepared = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (peer_key, cached_plan, host_paths, text, addr) = {
+            let (peer_key, cached_plan, host_paths, text, expected_fps, addr) = {
                 let Some(entry) = guard.send_queue.get(&queue_id) else {
                     return;
                 };
@@ -1825,6 +1948,7 @@ impl LiveRuntime {
                     entry.plan.clone(),
                     entry.persist_host_paths.clone(),
                     entry.summary.text.clone(),
+                    entry.file_fingerprints.clone(),
                     resolved_addr,
                 )
             };
@@ -1846,7 +1970,7 @@ impl LiveRuntime {
                         Ok(p) => p,
                         Err(err) => {
                             drop(guard);
-                            self.abort_queued_item(
+                            self.mark_queued_item_needs_reconfirm(
                                 &queue_id,
                                 &format!("source unavailable: {err}"),
                             );
@@ -1856,6 +1980,12 @@ impl LiveRuntime {
                 }
             };
             plan.transfer_id = transfer_id.clone();
+            // P0-02：重投前强制复核源文件版本指纹（字节数 + BLAKE3），任何改写均停止并要求重新确认。
+            if let Err(err) = verify_plan_fingerprints(&mut plan, &expected_fps) {
+                drop(guard);
+                self.mark_queued_item_needs_reconfirm(&queue_id, &err.message);
+                return;
+            }
             if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
                 entry.summary.status = "delivering".to_string();
                 entry.summary.attempts = entry.summary.attempts.saturating_add(1);
@@ -1983,6 +2113,12 @@ impl LiveRuntime {
                     drop(guard);
                     let _ = this.persist_send_queue();
                 }
+                Err(aa4c_files::FilesError::SourceChanged { path }) => {
+                    let msg = format!(
+                        "source file `{path}` changed during transfer; please retry after verifying the file"
+                    );
+                    this.finish_transfer_err(&tx_id, "cancelled", &msg);
+                }
                 Err(aa4c_files::FilesError::Cancelled(reason)) => {
                     let msg = reason.as_deref().unwrap_or("cancelled").to_string();
                     this.finish_transfer_err(&tx_id, "cancelled", &msg);
@@ -2019,6 +2155,25 @@ impl LiveRuntime {
             conn.peer.close(b"done");
             drop(conn.bridge);
         });
+    }
+
+    fn mark_queued_item_needs_reconfirm(&self, queue_id: &str, reason: &str) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(entry) = guard.send_queue.get_mut(queue_id) {
+                entry.summary.status = "needs_reconfirm".to_string();
+                entry.summary.last_error = Some(reason.to_string());
+            }
+        }
+        let _ = self.persist_send_queue();
+        self.events.publish(
+            "send.queue_needs_reconfirm",
+            json!({
+                "queue_id": queue_id,
+                "reason": reason,
+                "notice_zh": "待发送的源文件已变更或不可用，已停止自动重投，请重新核对文件后再发送。",
+            }),
+        );
     }
 
     fn abort_queued_item(&self, queue_id: &str, reason: &str) {
@@ -2071,29 +2226,64 @@ impl LiveRuntime {
     ) -> Result<(PublicKey, Option<SocketAddr>), CommandError> {
         let needle = query.strip_prefix("my:").unwrap_or(query);
         let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let matches: Vec<&MyDeviceSummary> = guard
+
+        // 1. 优先精确匹配唯一设备公钥或短指纹（稳定身份优先于可变显示名）。
+        let id_matches: Vec<&MyDeviceSummary> = guard
             .my_devices
             .values()
-            .filter(|d| {
-                !d.is_self
-                    && !d.revoked
-                    && (d.device_hex == needle
-                        || d.device_fingerprint == needle
-                        || d.name == needle)
-            })
+            .filter(|d| !d.is_self && (d.device_hex == needle || d.device_fingerprint == needle))
             .collect();
-        match matches.as_slice() {
+        if let [only] = id_matches.as_slice() {
+            if only.revoked {
+                return Err(CommandError::permission_denied(format!(
+                    "my device `{}` has been revoked",
+                    only.device_fingerprint
+                )));
+            }
+            let key = PublicKey::from_hex(&only.device_hex)
+                .map_err(|_| CommandError::internal("corrupt my device public key"))?;
+            let addr = guard
+                .nearby
+                .get(&only.device_hex)
+                .map(|p| p.addr)
+                .or(only.addr);
+            return Ok((key, addr));
+        }
+
+        // 2. 按显示名匹配所有未吊销非本机设备：重名一律报歧义并给出可区分的指纹候选（P0-03）。
+        let name_matches: Vec<&MyDeviceSummary> = guard
+            .my_devices
+            .values()
+            .filter(|d| !d.is_self && !d.revoked && d.name == needle)
+            .collect();
+        match name_matches.as_slice() {
             [only] => {
                 let key = PublicKey::from_hex(&only.device_hex)
                     .map_err(|_| CommandError::internal("corrupt my device public key"))?;
-                Ok((key, only.addr))
+                let addr = guard
+                    .nearby
+                    .get(&only.device_hex)
+                    .map(|p| p.addr)
+                    .or(only.addr);
+                Ok((key, addr))
             }
             [] => Err(CommandError::not_found(format!(
                 "my device `{query}` not found"
             ))),
-            _ => Err(CommandError::invalid_params(format!(
-                "my device `{query}` is ambiguous"
-            ))),
+            many => {
+                let candidates: Vec<String> = many
+                    .iter()
+                    .map(|d| format!("{} (my:{})", d.name, d.device_fingerprint))
+                    .collect();
+                Err(CommandError::invalid_params(format!(
+                    "my device `{query}` is ambiguous ({} matching devices)",
+                    many.len()
+                ))
+                .with_hint(format!(
+                    "specify a unique device fingerprint: {}",
+                    candidates.join(", ")
+                )))
+            }
         }
     }
 
@@ -2110,22 +2300,26 @@ impl LiveRuntime {
             return Ok((key, Some(addr)));
         }
 
-        if to.starts_with("my:")
-            && let Ok(found) = self.resolve_my_device(to)
-        {
-            return Ok(found);
+        // 显式 `my:` 作用域严禁回退查附近陌生人或联系人，歧义/已吊销/未找到立即返回（P0-03）。
+        if to.starts_with("my:") {
+            return self.resolve_my_device(to);
         }
 
-        let needle = to.strip_prefix("my:").unwrap_or(to);
+        // 1. 先检查我的设备表（仅 NotFound 才继续向下查，歧义或已吊销立即终止）。
+        match self.resolve_my_device(to) {
+            Ok(found) => return Ok(found),
+            Err(err) if err.code != ErrorCode::NotFound => return Err(err),
+            Err(_) => {}
+        }
+
+        // 2. 查附近表：多于一个匹配直接报歧义并给出候选指纹。
         {
             let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             let matches: Vec<&NearbyPeer> = guard
                 .nearby
                 .values()
                 .filter(|p| {
-                    p.device_hex == needle
-                        || p.device_fingerprint == needle
-                        || p.display_name == needle
+                    p.device_hex == to || p.device_fingerprint == to || p.display_name == to
                 })
                 .collect();
             match matches.as_slice() {
@@ -2135,17 +2329,54 @@ impl LiveRuntime {
                     return Ok((key, Some(only.addr)));
                 }
                 [] => {}
-                _ => {
+                many => {
+                    let candidates: Vec<String> = many
+                        .iter()
+                        .map(|p| format!("{} ({})", p.display_name, p.device_fingerprint))
+                        .collect();
                     return Err(CommandError::invalid_params(format!(
-                        "target `{to}` is ambiguous"
+                        "target `{to}` is ambiguous ({} matching devices)",
+                        many.len()
                     ))
-                    .with_hint("specify the device fingerprint instead of the display name"));
+                    .with_hint(format!(
+                        "specify a unique device fingerprint: {}",
+                        candidates.join(", ")
+                    )));
                 }
             }
         }
 
-        // 支持直接传 64 位设备公钥走地址缓存 / 中转站连接阶梯（跨网发送场景）。
-        if let Ok(key) = PublicKey::from_hex(needle) {
+        // 3. 查联系人表（支持稳定 person_fingerprint、person_hex 或唯一备注名，供桌面稳定身份发送）。
+        let contacts = self.list_contacts()?;
+        let matched_contacts: Vec<&ContactRecord> = contacts
+            .iter()
+            .filter(|c| {
+                c.person.to_hex() == to
+                    || c.person.fingerprint().short_hex() == to
+                    || c.remark == to
+            })
+            .collect();
+        match matched_contacts.as_slice() {
+            [contact] => return self.resolve_unique_contact_device(contact, to, None),
+            [] => {}
+            many => {
+                let candidates: Vec<String> = many
+                    .iter()
+                    .map(|c| format!("{} ({})", c.remark, c.person.fingerprint().short_hex()))
+                    .collect();
+                return Err(CommandError::invalid_params(format!(
+                    "contact `{to}` is ambiguous ({} matching contacts)",
+                    many.len()
+                ))
+                .with_hint(format!(
+                    "specify a unique contact fingerprint: {}",
+                    candidates.join(", ")
+                )));
+            }
+        }
+
+        // 4. 支持直接传 64 位设备公钥走地址缓存 / 中转站连接阶梯（跨网发送场景）。
+        if let Ok(key) = PublicKey::from_hex(to) {
             return Ok((key, None));
         }
 
@@ -2330,6 +2561,12 @@ impl LiveRuntime {
                         "rejected",
                         reason.as_deref().unwrap_or("rejected by peer"),
                     );
+                }
+                Err(aa4c_files::FilesError::SourceChanged { path }) => {
+                    let msg = format!(
+                        "source file `{path}` changed during transfer; please retry after verifying the file"
+                    );
+                    this.finish_transfer_err(&tx_id, "cancelled", &msg);
                 }
                 Err(aa4c_files::FilesError::Cancelled(reason)) => {
                     this.finish_transfer_err(
@@ -3748,4 +3985,131 @@ pub(crate) fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// P0-02：在用户确认排队或创建一次性分享时，为计划内所有文件锁定内容版本指纹（字节数 + BLAKE3），
+/// 同时写入 `PlannedEntry.expected_blake3` 以在流式发送时做二次防改写复验。
+pub(crate) fn compute_plan_fingerprints(
+    plan: &mut SendPlan,
+) -> Result<Vec<FileFingerprint>, CommandError> {
+    let mut out = Vec::new();
+    for item in &mut plan.entries {
+        if item.entry.kind != aa4c_wire::EntryKind::File {
+            continue;
+        }
+        let Some(ref src) = item.source else {
+            return Err(CommandError::internal(format!(
+                "file entry `{}` missing readable source",
+                item.entry.path
+            )));
+        };
+        let (size, blake3_hex) = src
+            .compute_fingerprint()
+            .map_err(|e| CommandError::new(ErrorCode::Io, format!("hash source file: {e}")))?;
+        if size != item.entry.size {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!(
+                    "source file `{}` changed while preparing transfer",
+                    item.entry.path
+                ),
+            ));
+        }
+        item.expected_blake3 = Some(blake3_hex.clone());
+        out.push(FileFingerprint {
+            path: item.entry.path.clone(),
+            size,
+            blake3_hex,
+        });
+    }
+    Ok(out)
+}
+
+/// P0-02：在重投或取件兑现前复核计划内全部文件的大小与 BLAKE3 摘要是否仍与确认版本完全一致，
+/// 并将期望摘要注入 `PlannedEntry.expected_blake3`，阻止传输中途的 TOCTOU 静默替换。
+pub(crate) fn verify_plan_fingerprints(
+    plan: &mut SendPlan,
+    expected: &[FileFingerprint],
+) -> Result<(), CommandError> {
+    let file_count = plan
+        .entries
+        .iter()
+        .filter(|item| item.entry.kind == aa4c_wire::EntryKind::File)
+        .count();
+
+    if file_count == 0 {
+        if !expected.is_empty() {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                "source files missing compared to confirmed version; reconfirmation required",
+            ));
+        }
+        return Ok(());
+    }
+
+    if expected.is_empty() {
+        return Err(CommandError::new(
+            ErrorCode::Io,
+            "missing source version fingerprints; reconfirmation required",
+        ));
+    }
+
+    if file_count != expected.len() {
+        return Err(CommandError::new(
+            ErrorCode::Io,
+            format!(
+                "source file count changed (expected {}, found {}); reconfirmation required",
+                expected.len(),
+                file_count
+            ),
+        ));
+    }
+
+    let expected_map: BTreeMap<&str, &FileFingerprint> =
+        expected.iter().map(|f| (f.path.as_str(), f)).collect();
+
+    for item in &mut plan.entries {
+        if item.entry.kind != aa4c_wire::EntryKind::File {
+            continue;
+        }
+        let Some(exp) = expected_map.get(item.entry.path.as_str()) else {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!(
+                    "source entry `{}` does not match confirmed version; reconfirmation required",
+                    item.entry.path
+                ),
+            ));
+        };
+        let Some(ref src) = item.source else {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!(
+                    "source file `{}` missing readable source; reconfirmation required",
+                    item.entry.path
+                ),
+            ));
+        };
+        let (size, blake3_hex) = src.compute_fingerprint().map_err(|e| {
+            CommandError::new(
+                ErrorCode::Io,
+                format!(
+                    "source file `{}` unavailable ({e}); reconfirmation required",
+                    item.entry.path
+                ),
+            )
+        })?;
+        if size != exp.size || item.entry.size != exp.size || blake3_hex != exp.blake3_hex {
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!(
+                    "source file `{}` content changed since confirmation; reconfirmation required",
+                    item.entry.path
+                ),
+            ));
+        }
+        item.expected_blake3 = Some(exp.blake3_hex.clone());
+    }
+
+    Ok(())
 }

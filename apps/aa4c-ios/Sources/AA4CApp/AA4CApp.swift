@@ -19,6 +19,7 @@ final class Aa4cAppModel: ObservableObject {
     @Published var routesJson: String = "{\"routes\":[]}"
     @Published var nearbyJson: String = "{\"peers\":[]}"
     @Published var inboxJson: String = "{\"pending\":[],\"received\":[]}"
+    @Published var pendingContactInvitesJson: String = "{\"requests\":[]}"
     @Published var spacesJson: String = "{\"spaces\":[]}"
     @Published var devicesJson: String = "{\"devices\":[]}"
     @Published var tunnelsJson: String = "{\"tunnels\":[]}"
@@ -86,6 +87,7 @@ final class Aa4cAppModel: ObservableObject {
         if let v = try? controller.runCommand("proximity.routes") { routesJson = v }
         if let v = try? controller.runCommand("nearby.list") { nearbyJson = v }
         if let v = try? controller.runCommand("inbox.list") { inboxJson = v }
+        if let v = try? controller.runCommand("contacts.invite.pending") { pendingContactInvitesJson = v }
         if let v = try? controller.runCommand("spaces.list") { spacesJson = v }
         if let v = try? controller.runCommand("devices.list") { devicesJson = v }
         if let v = try? controller.runCommand("tunnel.list") { tunnelsJson = v }
@@ -162,6 +164,10 @@ final class Aa4cAppModel: ObservableObject {
             isInBackground = true
         } else if event.kind == "lifecycle.foreground" {
             isInBackground = false
+        } else if event.kind == "contact.request" {
+            statusBanner = "收到新的联系人邀请申请，请到「收到的」页核对核对码并决定同意或拒绝。"
+        } else if event.kind == "send.queue_needs_reconfirm" {
+            statusBanner = "待发文件在确认后发生变化，已暂停发送，请重新确认。"
         }
         refreshAllReadOnly()
     }
