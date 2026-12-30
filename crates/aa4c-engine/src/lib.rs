@@ -7,6 +7,7 @@ mod context;
 mod discovery;
 mod engine;
 mod events;
+mod ipc;
 mod plugin_runtime;
 mod policy;
 mod proximity;
@@ -17,6 +18,7 @@ mod space_runtime;
 pub use aa4c_state::default_data_dir;
 pub use context::{CallerContext, Origin, RootScope, Scope, TargetScope};
 pub use engine::{Command, Engine, Session};
+pub use ipc::{EngineClient, IpcSessionConfig};
 pub use proximity::{
     DefaultHeadlessProximityAdapter, HandoffOutcome, LocalLinkKind, PlatformProximityCapabilities,
     PreparedLocalLink, ProximityPlatformAdapter,

@@ -76,6 +76,8 @@ pub struct EngineOptions {
     pub relay_udp_bind: Option<SocketAddr>,
     /// 可选显式指定自建中转站 TLS 1.3/TCP 回退监听地址。
     pub relay_tcp_bind: Option<SocketAddr>,
+    /// 是否启动本地 IPC 监听（供同一数据目录的桌面 / CLI / MCP 共享此常驻引擎）。
+    pub ipc_enabled: bool,
 }
 
 impl EngineOptions {
@@ -91,14 +93,16 @@ impl EngineOptions {
             beacon_group: SocketAddrV4::new(DEFAULT_BEACON_MULTICAST_V4, DEFAULT_BEACON_PORT),
             relay_udp_bind: None,
             relay_tcp_bind: None,
+            ipc_enabled: false,
         }
     }
 
-    /// 面向真实用户的桌面/移动端外壳配置：监听非回环网卡并开启局域网信标自动发现。
+    /// 面向真实用户的桌面/移动端外壳配置：监听非回环网卡、开启局域网信标自动发现与本地 IPC。
     pub fn for_shell(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             bind_addr: SocketAddr::from(([0, 0, 0, 0], 0)),
             lan_discovery: true,
+            ipc_enabled: true,
             ..Self::new(data_dir)
         }
     }
@@ -140,6 +144,11 @@ impl EngineOptions {
 
     pub fn with_relay_tcp_bind(mut self, addr: SocketAddr) -> Self {
         self.relay_tcp_bind = Some(addr);
+        self
+    }
+
+    pub fn with_ipc(mut self, enabled: bool) -> Self {
+        self.ipc_enabled = enabled;
         self
     }
 }
@@ -1112,13 +1121,25 @@ impl LiveRuntime {
         Ok(())
     }
 
-    /// 标准输入输出直连目标我的设备的指定服务（供 `aa4c connect` 作 SSH `ProxyCommand`）。
-    pub(crate) fn connect_stdio(
+    /// 将任意异步读写流连接到目标我的设备的指定服务（供本地 `aa4c connect` 与 IPC 透传共用）。
+    ///
+    /// 若提供 `ready_banner`，将在远端返回 `TunnelOk` 后先写出握手响应再开始原始字节双向桥接；
+    /// 握手失败时归还 `writer`，便于 IPC 服务端向客户端写出结构化错误帧。
+    pub(crate) async fn connect_service_over_io<R, W>(
         &self,
         peer_key: PublicKey,
         peer_addr: Option<SocketAddr>,
         service: String,
-    ) -> Result<(), CommandError> {
+        reader: R,
+        mut writer: W,
+        ready_banner: Option<&[u8]>,
+    ) -> Result<(), (CommandError, Option<W>)>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        use tokio::io::AsyncWriteExt;
+
         let cancel_rx = self.shutdown_tx.subscribe();
         let candidates = peer_addr
             .map(|addr| {
@@ -1128,50 +1149,95 @@ impl LiveRuntime {
                 }]
             })
             .unwrap_or_default();
-        self.runtime.block_on(async {
-            let conn = self
-                .dial_peer_via_ladder(peer_key, candidates, None, None)
-                .await?;
-            if !matches!(conn.peer.relation(), PeerRelation::MyDevice(_)) {
-                conn.peer.close(b"not my device");
-                return Err(CommandError::permission_denied(
+
+        let conn = match self
+            .dial_peer_via_ladder(peer_key, candidates, None, None)
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => return Err((err, Some(writer))),
+        };
+        if !matches!(conn.peer.relation(), PeerRelation::MyDevice(_)) {
+            conn.peer.close(b"not my device");
+            return Err((
+                CommandError::permission_denied(
                     "remote access is only allowed across my own devices",
+                ),
+                Some(writer),
+            ));
+        }
+        let (mut send, mut recv) = match conn.peer.open_bi().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return Err((
+                    CommandError::new(ErrorCode::Unreachable, e.to_string()),
+                    Some(writer),
                 ));
             }
-            let (mut send, mut recv) = conn
-                .peer
-                .open_bi()
-                .await
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
-            write_frame(&mut send, &WireMessage::TunnelOpen(TunnelOpen { service }))
-                .await
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?;
-            match read_frame(&mut recv)
-                .await
-                .map_err(|e| CommandError::new(ErrorCode::Unreachable, e.to_string()))?
-            {
-                WireMessage::TunnelOk(_) => {}
-                WireMessage::Error(err) => {
-                    conn.peer.close(b"rejected");
-                    return Err(CommandError::new(err.code, err.message));
-                }
-                _ => {
-                    conn.peer.close(b"bad reply");
-                    return Err(CommandError::internal("unexpected reply to tunnel.open"));
-                }
+        };
+        if let Err(e) =
+            write_frame(&mut send, &WireMessage::TunnelOpen(TunnelOpen { service })).await
+        {
+            return Err((
+                CommandError::new(ErrorCode::Unreachable, e.to_string()),
+                Some(writer),
+            ));
+        }
+        match read_frame(&mut recv).await {
+            Ok(WireMessage::TunnelOk(_)) => {}
+            Ok(WireMessage::Error(err)) => {
+                conn.peer.close(b"rejected");
+                return Err((CommandError::new(err.code, err.message), Some(writer)));
             }
-            let _ = bridge_quic_and_io(
-                send,
-                recv,
+            Ok(_) => {
+                conn.peer.close(b"bad reply");
+                return Err((
+                    CommandError::internal("unexpected reply to tunnel.open"),
+                    Some(writer),
+                ));
+            }
+            Err(e) => {
+                return Err((
+                    CommandError::new(ErrorCode::Unreachable, e.to_string()),
+                    Some(writer),
+                ));
+            }
+        }
+
+        if let Some(banner) = ready_banner {
+            if let Err(e) = writer.write_all(banner).await {
+                conn.peer.close(b"ipc write failed");
+                return Err((CommandError::new(ErrorCode::Io, e.to_string()), None));
+            }
+            if let Err(e) = writer.flush().await {
+                conn.peer.close(b"ipc flush failed");
+                return Err((CommandError::new(ErrorCode::Io, e.to_string()), None));
+            }
+        }
+
+        let _ = bridge_quic_and_io(send, recv, reader, writer, cancel_rx).await;
+        conn.peer.close(b"done");
+        drop(conn.bridge);
+        Ok(())
+    }
+
+    /// 标准输入输出直连目标我的设备的指定服务（供 `aa4c connect` 作 SSH `ProxyCommand`）。
+    pub(crate) fn connect_stdio(
+        &self,
+        peer_key: PublicKey,
+        peer_addr: Option<SocketAddr>,
+        service: String,
+    ) -> Result<(), CommandError> {
+        self.runtime
+            .block_on(self.connect_service_over_io(
+                peer_key,
+                peer_addr,
+                service,
                 tokio::io::stdin(),
                 tokio::io::stdout(),
-                cancel_rx,
-            )
-            .await;
-            conn.peer.close(b"done");
-            drop(conn.bridge);
-            Ok(())
-        })
+                None,
+            ))
+            .map_err(|(err, _)| err)
     }
 
     pub(crate) fn list_my_devices(&self) -> Vec<MyDeviceSummary> {

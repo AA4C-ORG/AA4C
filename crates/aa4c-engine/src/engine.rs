@@ -83,6 +83,26 @@ pub(crate) struct CommandDispatcher {
 }
 
 impl CommandDispatcher {
+    pub(crate) fn descriptors(&self) -> Vec<CommandDescriptor> {
+        let mut all: Vec<CommandDescriptor> = self
+            .commands
+            .values()
+            .map(|c| c.descriptor().clone())
+            .collect();
+        if let Some(live) = self.session.live() {
+            all.extend(live.plugin_command_descriptors());
+        }
+        all.sort_by(|a, b| a.id.cmp(&b.id));
+        all
+    }
+
+    pub(crate) fn visible_descriptors(&self, ctx: &CallerContext) -> Vec<CommandDescriptor> {
+        self.descriptors()
+            .into_iter()
+            .filter(|d| d.tier <= ctx.max_tier)
+            .collect()
+    }
+
     pub(crate) fn run(
         &self,
         ctx: &CallerContext,
@@ -147,6 +167,8 @@ pub struct Engine {
     dispatcher: Option<Arc<CommandDispatcher>>,
     /// 独占持有底层 tokio Runtime，保证只在同步线程安全关闭并回收全部后台任务后释放状态库锁。
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    /// 本地 IPC 监听清理守卫（仅在 `options.ipc_enabled` 时启用）。
+    ipc_guard: Mutex<Option<crate::ipc::IpcServerGuard>>,
 }
 
 impl std::fmt::Debug for Engine {
@@ -174,9 +196,10 @@ impl Engine {
 
     /// 启动带持久化状态库、身份密钥、QUIC 监听与收发运行时的完整引擎。
     pub fn start(options: EngineOptions) -> Result<Self, CommandError> {
+        let ipc_enabled = options.ipc_enabled;
         let events = Arc::new(EventBus::default());
         let (live, runtime) = LiveRuntime::start(options, None, Arc::clone(&events))?;
-        Ok(Self::finish_live_start(events, live, runtime))
+        Self::finish_live_start(events, live, runtime, ipc_enabled)
     }
 
     /// 以已有身份签发的设备证书（例如普通设备 NAS，无身份根私钥）启动节点。
@@ -187,22 +210,24 @@ impl Engine {
         device_cert: DeviceCert,
         device_key: DeviceKey,
     ) -> Result<Self, CommandError> {
+        let ipc_enabled = options.ipc_enabled;
         let events = Arc::new(EventBus::default());
         let (live, runtime) = LiveRuntime::start(
             options,
             Some((person, epoch_chain, device_cert, device_key)),
             Arc::clone(&events),
         )?;
-        Ok(Self::finish_live_start(events, live, runtime))
+        Self::finish_live_start(events, live, runtime, ipc_enabled)
     }
 
     fn finish_live_start(
         events: Arc<EventBus>,
         live: Arc<LiveRuntime>,
         runtime: tokio::runtime::Runtime,
-    ) -> Self {
+        ipc_enabled: bool,
+    ) -> Result<Self, CommandError> {
         let session = Session {
-            events,
+            events: Arc::clone(&events),
             live: Some(Arc::clone(&live)),
         };
         // 用无 live 的空壳收集注册命令，避免临时 Engine drop 时误触发 live.shutdown()。
@@ -213,12 +238,31 @@ impl Engine {
             session: session.clone(),
         });
         live.attach_dispatcher(Arc::downgrade(&dispatcher));
-        Self {
+        let ipc_guard = if ipc_enabled {
+            match crate::ipc::start_ipc_server(
+                live.data_dir_path(),
+                Arc::clone(&live),
+                Arc::clone(&dispatcher),
+                Arc::clone(&events),
+                live.shutdown_tx.subscribe(),
+            ) {
+                Ok(guard) => Some(guard),
+                Err(err) => {
+                    live.shutdown();
+                    runtime.shutdown_timeout(Duration::from_secs(5));
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        Ok(Self {
             commands: BTreeMap::new(),
             session,
             dispatcher: Some(dispatcher),
             runtime: Mutex::new(Some(runtime)),
-        }
+            ipc_guard: Mutex::new(ipc_guard),
+        })
     }
 
     pub fn empty() -> Self {
@@ -359,8 +403,24 @@ impl Engine {
         live.connect_stdio(peer_key, peer_addr, service.to_string())
     }
 
-    /// 优雅关停底层 QUIC 端点、中转站与全部后台异步任务，确保释放端口与状态库文件锁。
+    /// 当前引擎是否已开启本地 IPC 服务（可供本机 CLI / MCP / 桌面共享）。
+    pub fn ipc_active(&self) -> bool {
+        self.ipc_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// 优雅关停本地 IPC、底层 QUIC 端点、中转站与全部后台异步任务，确保释放端口与状态库文件锁。
     pub fn shutdown(&self) {
+        if let Some(guard) = self
+            .ipc_guard
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            guard.cleanup();
+        }
         if let Some(live) = &self.session.live {
             live.shutdown();
         }
