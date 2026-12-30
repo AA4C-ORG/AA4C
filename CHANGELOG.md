@@ -2,6 +2,38 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.3] - 2026-12-29（预览版）
+
+完成路线图**阶段三收官模块**：**S13（近场平台适配器 + 统一移动端 UniFFI + Android Kotlin/Compose 薄壳）**与 **S15（结项 #15 iOS 后台接收、发送排队自动重投 + iOS SwiftUI 原生薄壳）**。至此阶段一至阶段三（S0–S16）全部核心模块均已落地并合入 `main`。
+
+### 新增功能
+
+- **近场交付窄平台适配与统一移动端 FFI（S13，`aa4c-engine` + `ffi/aa4c-mobile`，[ADR 0001](docs/adr/0001-rust-engine-native-mobile-shells.md)）**
+  - 定义窄平台接缝 `ProximityPlatformAdapter` / `PlatformProximityCapabilities` / `PreparedLocalLink` / `HandoffOutcome`，补齐 `proximity.send`（拒绝 `"auto"`，严禁从加密 `aa4c_direct` 静默降级，路径在执行前消失返回 `unsupported`，支持无路由器 Wi-Fi Direct / 临时热点建链后复用 Web drop 扫码收发页）与 `proximity.handoff`（静态标记 `human_step = true`，MCP 返回 `needs_human`，只报告 `submitted` + `delivered_verified: false`）。
+  - 产出五平台（Android / iOS / macOS / Windows / Linux）近场能力矩阵与权限边界（[proximity.md](book/src/network/proximity.md)）。
+  - 在 L5 隔离层 `ffi/aa4c-mobile` 引入 `uniffi 0.29` 与内置 `uniffi-bindgen`，向 Android 与 iOS 暴露统一的 `MobileEngine`、`MobileEventListener` 与 `MobilePlatformBridge`，不进入 L0–L4，不影响无界面版依赖预算。
+- **Android 原生薄壳（S13，`apps/aa4c-android` + `scripts/build-android-ffi.sh`）**
+  - 交付 Kotlin + Jetpack Compose 四页主界面、`Aa4cEngineService`（持有 `WifiManager.MulticastLock` 与带「接收/拒绝」按钮的系统通知）、`AndroidProximityBridge`（运行时探测局域网/Wi-Fi Direct/系统分享面板，调起 Quick Share / 蓝牙）、`CameraUploadWorker`（`WorkManager` 周期相册补传）、系统分享菜单目标、`Photo Picker`、`App Links` 与主动点「粘贴链接」。
+  - 实测使用 Android NDK 27 交叉编译 `aarch64-linux-android` release `libaa4c_mobile.so` 并自动生成 Kotlin 绑定。
+- **结项 #15：零推送服务器的发送排队自动重投与 iOS 前台生命周期（S15，`aa4c-engine` + `ffi/aa4c-mobile`）**
+  - 恪守无官方服务器原则（不引入 APNs）：新增 `send.queue`、`send.queue.list`、`send.queue.flush`、`send.queue.cancel` 四条命令，仅允许面向「我的设备」与「已知联系人」排队（拒绝陌生人静默排队）；当接收端上线（如 iPhone 打开 AA4C）或发端回到前台时自动唤醒重投。
+  - `EngineOptions::with_remote_target_enabled(false)` 与 `MobileEngine::start_ios` 在命令层与入站 `TunnelOpen` 层双重禁用远程服务发布（`services.publish` 返回 `unsupported`），确保 iOS 仅在前台作远程访问发起端；新增 `enter_background()`（切后台主动关闭临时 `127.0.0.1` 转发隧道并发出 `lifecycle.background`）与 `enter_foreground()`（发出 `lifecycle.foreground` 并重投积压队列）。
+- **iOS 原生薄壳与共享扩展（S15，`apps/aa4c-ios` + `scripts/build-ios-ffi.sh`）**
+  - 交付 Swift 6 + SwiftUI 四页主界面、`AA4CShareExtension` 系统共享扩展、`IosProximityBridge`（`Network.framework` `NWPathMonitor` 实时探测 + `UIActivityViewController` / AirDrop 交付）、`PHPicker` 选图、`AVCaptureSession` 相机扫码、`BGProcessingTask` 相册补传、Universal Links、主动点「粘贴链接」与前台远程访问发起端。
+  - 实测自动生成 `aa4c_mobile.swift` 绑定、Swift 6 编译链接并跑通 Swift→UniFFI→Rust 端到端冒烟，并通过 iOS 16 Simulator SDK `-swift-version 6 -warnings-as-errors` 全量类型检查。
+
+### 工程与质量指标
+
+- `aa4c` 无界面版运行时外部依赖：**91 / 130** 个唯一 crate（S13 + S15 零新增无界面版外部依赖）
+- 注册表命令：**69 条**内置命令 + 动态 `plugin.<id>.<name>` 命令，全量通过 `panic_hunt` 与 `xtask commands`
+- 自动化测试：**91 项全绿**（含近场假适配器、离线发送排队自动重投、iOS 前台远程发起端/退后台断隧道、UniFFI Android/iOS 集成测试与本机 Swift 6 实编译冒烟）
+
+### 已知限制（迈向 v1.0 剩余事项）
+
+- 移动端与桌面/NAS 的跨平台真机互传联调、应用商店签名打包与国内应用商店备案调研（[open-questions.md #17](book/src/open-questions.md)）待真机验收阶段推进；联系人远程协助（#21）规划在 `v1.0` 之后。
+
+---
+
 ## [v0.0.2] - 2026-12-28（预览版）
 
 落地路线图阶段三核心后端、桌面联动与交付能力：**S11 扫码收发页**、**S12 中转站极窄 TLS/TCP 回退**、**S14 共享空间与常开设备备份**、**S16 `wasmi` Wasm 插件沙箱与容器化交付**。
