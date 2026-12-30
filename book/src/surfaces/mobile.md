@@ -40,7 +40,7 @@ iOS 不允许普通应用在后台长期驻留监听端口；AA4C 恪守「无�
 2. **iOS 前台完整接收 + 退后台短时收尾**：
    - App 在前台时完整运行 QUIC 监听、近场发现、扫码收发页、空间同步与远程访问发起端。
    - App 切入后台时，iOS 薄壳通过 `UIApplication.beginBackgroundTask` 尽量收尾已在途的传输，同时通知引擎 `enter_background()` 释放前台临时本地转发端口；界面与状态提示始终如实告知「**打开 AA4C 即可接收新文件**」，绝不伪造后台常驻。
-   - 相册自动上传通过 `BGProcessingTask` + 「回到前台时立即补传」双轨执行。
+   - 相册自动上传通过 `BGProcessingTask`（iOS）/ `WorkManager`（Android）+ 「回到前台时立即补传」双轨执行，并严格读取 Rust 引擎 `folders.sync` 返回的分层 `delivery_status`（`idle` / `confirmed` / `waiting_peer` / `partial` / `rejected`）：仅当全部活跃空间处于 `idle` 或已在目标设备经 BLAKE3 校验确认（`confirmed`）时才视为完成；目标离线或部分未确认时退避重试并向用户如实展示未确认项，绝不把本地调度或导入成功误报为备份完成。
 3. **iOS 远程访问边界**：
    - iOS 引擎启动时显式关闭远程服务发布（`remote_target_enabled = false`），`services.publish` 明确返回 `unsupported`，只在前台作为发起端打开 `127.0.0.1:<port>` 转发供 SSH / SubnetDesk 客户端使用。
 

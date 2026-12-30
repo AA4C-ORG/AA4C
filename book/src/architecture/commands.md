@@ -85,6 +85,7 @@ JSON 参数里出现同名字段一律忽略或拒绝。
   （[远程访问](../network/remote-access.md)）。
 - `config.set` 的 `path_access = write`：路径类配置键（如 `receive.save_to`）按调用者的可写根目录检查。
   接收模式等信任设置不在配置里，`config.set` 改不到。
+- `folders.sync` 支持按字节分页与断点续传同步，并显式区分分层 `delivery_status`（`idle` / `waiting_peer` / `partial` / `rejected` / `confirmed`）及可选 `required_peers` 目标确认核算；`send.files` / `send.text` / `send.queue` 受理时明确返回 `delivered: false`，`transfers.show` 在对端完成校验后返回 `delivered: true` 与 `delivery_evidence`。
 - `proximity.send` 只走 AA4C 直连或扫码收发，必须给出明确的路径 id，不接受「自动」；平台直传是单独的 `proximity.handoff`，
   描述里静态标记 `human_step = true`，设备选择、配对和系统确认不能由 MCP 代替。路径在执行前消失时返回 `unsupported`，
   不得静默换到安全语义更弱的路径。
