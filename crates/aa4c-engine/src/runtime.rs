@@ -1406,24 +1406,31 @@ impl LiveRuntime {
 
     pub(crate) fn classify_nearby_device_relation(&self, device: &PublicKey) -> String {
         let hex = device.to_hex();
-        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard
-            .my_devices
-            .get(&hex)
-            .is_some_and(|d| !d.is_self && !d.revoked)
-        {
-            return "my_device".to_string();
-        }
-        for (person, devs) in &guard.known_member_devices {
-            if devs.iter().any(|(dk, _)| dk == device) {
-                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                if store
-                    .list_contacts()
-                    .ok()
-                    .is_some_and(|list| list.iter().any(|c| c.person == *person))
-                {
-                    return "contact".to_string();
-                }
+        let candidate_persons: Vec<PublicKey> = {
+            let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if guard
+                .my_devices
+                .get(&hex)
+                .is_some_and(|d| !d.is_self && !d.revoked)
+            {
+                return "my_device".to_string();
+            }
+            guard
+                .known_member_devices
+                .iter()
+                .filter_map(|(person, devs)| {
+                    devs.iter().any(|(dk, _)| dk == device).then_some(*person)
+                })
+                .collect()
+        };
+        if !candidate_persons.is_empty() {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Ok(list) = store.list_contacts()
+                && candidate_persons
+                    .iter()
+                    .any(|person| list.iter().any(|c| c.person == *person))
+            {
+                return "contact".to_string();
             }
         }
         "stranger".to_string()
@@ -3174,6 +3181,15 @@ impl LiveRuntime {
 
     pub(crate) fn handshake_context(&self) -> Result<LocalHandshakeContext, CommandError> {
         let identity = self.local_identity();
+        let now = now_secs();
+        // 先独立读取 state 中的活跃加入码，再锁 store，避免与 state -> store 路径形成 AB-BA 嵌套锁。
+        let has_active_join = self
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .active_join_ticket
+            .as_ref()
+            .is_some_and(|t| t.expires_at > now);
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
         let policy = store
             .receive_policy()
@@ -3212,14 +3228,6 @@ impl LiveRuntime {
                 revocations.insert(*person, revs);
             }
         }
-        let now = now_secs();
-        let has_active_join = self
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .active_join_ticket
-            .as_ref()
-            .is_some_and(|t| t.expires_at > now);
         let has_active_token = has_active_join
             || store.relay_settings().map(|r| r.enabled).unwrap_or(false)
             || store

@@ -309,10 +309,17 @@ fn desktop_p0_04_two_step_preview_and_bidirectional_contact_invite_approval() {
     assert!(ctrl_b.vm.async_link_busy);
 
     // 4. Alice 收到待审批联系人邀请并核对核对码完全一致
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut approval_id = None;
     while Instant::now() < deadline {
         ctrl_a.poll_events();
+        ctrl_b.poll_events();
+        if !ctrl_b.vm.async_link_busy {
+            panic!(
+                "Bob invite submit finished before Alice approved: {:?}",
+                ctrl_b.vm.banner
+            );
+        }
         ctrl_a.refresh_all();
         if let Some(req) = ctrl_a.vm.pending_contact_requests.first() {
             assert_eq!(req.safety_digits, expected_digits);
@@ -330,7 +337,7 @@ fn desktop_p0_04_two_step_preview_and_bidirectional_contact_invite_approval() {
     ctrl_a.approve_contact_request(&approval_id, true).unwrap();
 
     // 6. Bob 后台任务完成，双方联系人列表更新且包含稳定指纹
-    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let deadline2 = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline2 {
         ctrl_b.poll_events();
         if !ctrl_b.vm.async_link_busy {
@@ -405,10 +412,17 @@ fn desktop_p1_01_two_fresh_desktops_complete_device_join_via_ui_controller() {
     assert!(ctrl_primary.vm.async_link_busy);
 
     // 4. 新设备在「收到的」页看到待确认入组请求，核对核对码一致后点击「同意加入」
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut req_id = None;
     while Instant::now() < deadline {
         ctrl_new.poll_events();
+        ctrl_primary.poll_events();
+        if !ctrl_primary.vm.async_link_busy {
+            panic!(
+                "Primary device join approve finished before new device confirmed: {:?}",
+                ctrl_primary.vm.banner
+            );
+        }
         ctrl_new.refresh_all();
         if let Some(req) = ctrl_new.vm.pending_device_joins.first() {
             assert_eq!(req.safety_digits, expected_digits);
@@ -421,7 +435,7 @@ fn desktop_p1_01_two_fresh_desktops_complete_device_join_via_ui_controller() {
     ctrl_new.confirm_device_join_request(&req_id, true).unwrap();
 
     // 5. 等待主设备后台任务收割完成并校验双方设备表均含彼此
-    let deadline2 = Instant::now() + Duration::from_secs(5);
+    let deadline2 = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline2 {
         ctrl_primary.poll_events();
         if !ctrl_primary.vm.async_link_busy {
