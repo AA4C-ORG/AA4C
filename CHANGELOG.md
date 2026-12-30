@@ -2,6 +2,46 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.4] - 2026-12-30（预览版）
+
+集中闭环修复 6 项真机联调与生产可用性 P0 阻断问题（局域网真实自动发现、自建中转站与 Docker 端口、本地 IPC 多入口共用常驻引擎、双向邀请确认与传输后核销一次性链接、移动端 Kotlin/Swift 编译与主流程、设备与离线队列跨重启持久化），并上线独立静态官网仓 `AA4C-ORG/aa4c.com`。
+
+### 修复与增强
+
+- **真实局域网组播信标发现与跨平台持久化目录（P0-1 / P1-3）**
+  - 新增后台 UDP 组播信标发收与 15 秒离线清扫循环（[discovery.rs](crates/aa4c-engine/src/discovery.rs)），在 `EngineOptions::for_shell` 默认非回环监听（`0.0.0.0:0`）并自动开启局域网发现；支持「我的设备」确定性发现密钥、联系人私密信标与临时「所有人」公开签名卡片。
+  - `detect_local_lan_ip()` 优先走 RFC 1918 私网路由并过滤 `198.18.0.0/15` 透明代理 TUN / Fake-IP 虚拟网卡段；`LanBeaconSocket` 增补仅限本机的 `127.0.0.1` 回环组播发送通道，兼顾 macOS 15+ 本地网络受限环境与局域网跨机发现；不再对外生成 `127.0.0.1` 假分享/扫码地址。
+  - `aa4c` 与 `aa4c-desktop` 统一改用平台持久化默认数据目录 `default_data_dir()`（不再落入系统临时目录）。
+- **自建中转站本地授权与 Docker 端口对齐（P0-2）**
+  - 修复 `aa4c up --relay` 与 `aa4c relay enable/disable` 本地显式启停中转站返回退出码 5 的授权问题（MCP 仍严格禁止 `trust` 命令）；清理 `engine.ready` 日志中的原始设备公钥，仅输出指纹与地址。
+  - 非回环显式绑定端口（如 `0.0.0.0:41234`）自动对齐控制面 `41234/udp`、UDP 数据面 `41235/udp`、TLS 1.3/TCP 回退面 `41234/tcp`（均可显式覆盖），重启同一数据目录自动恢复已开启的中转站与空间社交策略；对齐更新 `docker-compose.relay.yml`。
+- **本地 IPC 多入口共用同一常驻引擎（P0-3）**
+  - 新增经过 0600 权限一次性随机令牌（恒定时间校验）保护的本地 IPC 服务端与 `EngineClient`（Unix 优先 `engine.sock` 并在超长路径或 Windows 自动回退 `127.0.0.1:0` 回环 TCP）。
+  - 同一数据目录上的 `aa4c-desktop`、`aa4c up`、`aa4c run`/`send`/`relay`/`connect`/`ssh-config`/`status`/`me`/`nearby`/`events` 与 `aa4c mcp` 全部共享同一常驻引擎、同一指纹与实时事件流，彻底消除 `redb` 文件锁冲突；客户端退出不打断常驻引擎与已创建的取件链接。
+  - 连接握手阶段锁定不可变 `CallerContext`（MCP 预打开 `GrantedRoot` 句柄且 `human_present` 恒为 `false`），单次 RPC 请求无法提权或注入保留字；`aa4c mcp` 省略 `--home` 时默认连接或启动持久化数据目录。
+- **邀请双向确认、一次性分享传输后核销与跨重启持久化（P0-4 / P0-6）**
+  - 新增 4 条内置命令：`contacts.invite.preview`、`contacts.invite.pending`、`contacts.invite.approve`、`share.preview`（内置命令 69 → **73 条**）。
+  - 邀请兑现改为向邀请方派发 `contact.request`（附双方一致核对码），邀请方调用 `contacts.invite.approve` 显式确认后才写库并核销口令；一次性发送链接改为排他预留并在文件传输校验完成后才标记 `used`，源文件缺失或断线时释放预留允许重试。
+  - 在 `redb` 持久化已加入的「我的设备」列表（分离持久身份与临时 IP）及非受限待发送队列（受限 MCP 根不跨重启留存权限；重投前复核吊销与源文件存在）。
+  - 将 `tokio::runtime::Runtime` 所有权提升至外层 `Engine`（`LiveRuntime` 仅持 `Handle`），彻底消除快速关停重启时的后台任务 drop 竞态与 `redb` 锁延迟释放。
+- **移动端 UniFFI 与 Android/iOS 薄壳修复（P0-5）**
+  - `MobileError` 字段由 `message` 重命名为 `detail`，彻底解决 UniFFI 生成 Kotlin `MobileException` 与 `Throwable.message` 的 `Conflicting declarations` 编译冲突；`build-android-ffi.sh` 对齐 `arm64-v8a` + `x86_64` 双 ABI；近场能力上报去重杜绝事件自触发死循环。
+  - 修复 Android/iOS 后台线程执行、事件只读刷新、`aa4c_direct` 目标选择与收件箱页内接收/拒绝按钮、严格 `https://aa4c.com/i/#` 与 `/s/#` 链接校验、iOS 后台 `folders.sync` 与初始化错误恢复。
+- **原子化三平台 Release 与独立静态官网**
+  - `.github/workflows/release.yml` 升级为三平台只读构建上传 staging artifact，由单一 `publish` 任务统一校验全部 6 件资产与无 BOM UTF-8 LF `.sha256` 后原子发布。
+
+### 工程与质量指标
+
+- `aa4c` 无界面版运行时外部依赖：**91 / 130** 个唯一 crate（本次 6 项 P0 零新增外部依赖）
+- 注册表命令：**73 条**内置命令 + 动态 `plugin.<id>.<name>` 命令，全量通过 `panic_hunt` 与 `xtask commands`
+- 自动化测试：全量工作区测试与三平台 CI（Linux / macOS / Windows）全绿，新增局域网组播、中转端口对齐、邀请/分享闭环、跨重启持久化及本地 IPC 多进程并发端到端回归测试
+
+### 已知限制（迈向 v1.0 剩余事项）
+
+- 桌面联系人按稳定身份传参替代备注名、大空间索引分页增量同步、系统原生密钥链适配、移动端签名包分发与国内应用商店备案调研（[open-questions.md #17](book/src/open-questions.md)）待下一阶段推进。
+
+---
+
 ## [v0.0.3] - 2026-12-29（预览版）
 
 完成路线图**阶段三收官模块**：**S13（近场平台适配器 + 统一移动端 UniFFI + Android Kotlin/Compose 薄壳）**与 **S15（结项 #15 iOS 后台接收、发送排队自动重投 + iOS SwiftUI 原生薄壳）**。至此阶段一至阶段三（S0–S16）全部核心模块均已落地并合入 `main`。

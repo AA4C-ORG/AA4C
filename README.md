@@ -6,7 +6,7 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
 全部功能都通过命令行与 MCP 开放；在你信任的设备之间，agent 不用先配置就能收发文件、操作另一台设备。
 
-[![Release: v0.0.3 preview](https://img.shields.io/badge/release-v0.0.3--preview-blue)](CHANGELOG.md)
+[![Release: v0.0.4 preview](https://img.shields.io/badge/release-v0.0.4--preview-blue)](CHANGELOG.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
 [![Desktop: egui](https://img.shields.io/badge/desktop-egui-0ea5e9)](docs/adr/0023-egui-for-desktop-shell.md)
 [![Agents: CLI + MCP](https://img.shields.io/badge/agents-CLI%20%2B%20MCP-6f42c1)](book/src/surfaces/agents.md)
@@ -14,12 +14,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> **v0.0.3 预览版已发布（阶段一至阶段三 S0–S16 核心模块全部完成）**：纯 Rust 引擎、无界面版 `aa4c`（CLI / MCP / UDP 与 TLS-TCP 回退自建中转站 / 远程访问 / 离线发送排队）、`egui` 桌面版四页外壳、纯 HTML 零 JS 扫码收发页、共享空间与常开设备备份、`wasmi` 零导入 Wasm 插件沙箱、Docker 中转站、静态站以及基于 UniFFI 的 Android（Kotlin/Compose）与 iOS（Swift 6/SwiftUI）原生薄壳均已落地。详见 [CHANGELOG.md](CHANGELOG.md)。
+> **v0.0.4 预览版已发布（全量 6 项联调 P0 闭环修复，73 条内置命令）**：支持真实局域网组播信标自动发现、本地 IPC 多入口共享同一常驻引擎（桌面/`aa4c up`/CLI/MCP 共用无锁冲突）、自建中转站 UDP + TLS/TCP 回退、双向人工确认邀请与传输后核销一次性取件链接、设备与发送队列跨重启持久化、`egui` 桌面版、纯 HTML 零 JS 扫码收发页、共享空间、`wasmi` Wasm 插件沙箱及 UniFFI Android/iOS 原生薄壳。官网与文档见 [aa4c.com](https://aa4c.com)（独立仓 [AA4C-ORG/aa4c.com](https://github.com/AA4C-ORG/aa4c.com)），详见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 目录
 
 - [适用场景](#适用场景)
-- [快速开始（v0.0.3 预览版）](#快速开始v003-预览版)
+- [快速开始（v0.0.4 预览版）](#快速开始v004-预览版)
 - [功能](#功能)
 - [为 AI agent 设计](#为-ai-agent-设计)
 - [设计原则](#设计原则)
@@ -40,12 +40,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 - **自己的几台电脑和 NAS**：在单位或外面 SSH、远程桌面到家里的设备。
 - **AI agent**：让 agent 把报告发到你的手机、从 NAS 取回资料，或把文件交给另一台设备上的 agent 接着处理。
 
-## 快速开始（v0.0.3 预览版）
+## 快速开始（v0.0.4 预览版）
 
-需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.3` 预编译二进制，或用 Docker 一键跑起中转站）：
+需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.4` 预编译二进制，或用 Docker 一键跑起中转站）：
 
 ```bash
-# 查看全部已注册命令与完整参数 Schema（69 条命令）
+# 查看全部已注册命令与完整参数 Schema（73 条命令）
 cargo run -p aa4c -- commands
 cargo run -p aa4c -- commands --json
 
