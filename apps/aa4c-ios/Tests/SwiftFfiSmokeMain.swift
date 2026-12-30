@@ -61,7 +61,7 @@ struct SwiftFfiSmokeMain {
         let statusObj = try JSONSerialization.jsonObject(with: Data(statusJson.utf8)) as? [String: Any]
         precondition((statusObj?["remote_target_enabled"] as? Bool) == false, "iOS must disable remote_target_enabled")
 
-        // 3. services.publish 必须被拒绝为 unsupported。
+        // 3. services.publish 必须被拒绝为 unsupported（验证 MobileError.CommandFailed 使用 detail 字段）。
         var rejectedUnsupported = false
         do {
             _ = try controller.runCommand(
@@ -72,6 +72,31 @@ struct SwiftFfiSmokeMain {
             rejectedUnsupported = (code == "unsupported")
         }
         precondition(rejectedUnsupported, "iOS must reject services.publish with unsupported")
+
+        // 3b. 非标准前缀链接必须被严格拦截（不再靠子串模糊匹配）。
+        var rejectedBadLink = false
+        do {
+            _ = try controller.openConfirmedLink("https://evil.example/s/#fake")
+        } catch let MobileError.CommandFailed(code, _, _, _) {
+            rejectedBadLink = (code == "invalid_params")
+        }
+        precondition(rejectedBadLink, "must reject non-aa4c.com link prefixes")
+
+        // 3c. syncActiveSpaces 在零空间时应返回 true 且不调用不存在的命令。
+        precondition(controller.syncActiveSpaces(), "syncActiveSpaces should succeed when no spaces exist")
+
+        // 3d. 连续 3 次重复上报相同能力，不应触发任何额外 proximity.routes_changed 事件。
+        collector.lock.lock()
+        let beforeRoutes = collector.events.filter { $0 == "proximity.routes_changed" }.count
+        collector.lock.unlock()
+        controller.refreshCapabilities()
+        controller.refreshCapabilities()
+        controller.refreshCapabilities()
+        Thread.sleep(forTimeInterval: 0.15)
+        collector.lock.lock()
+        let afterRoutes = collector.events.filter { $0 == "proximity.routes_changed" }.count
+        collector.lock.unlock()
+        precondition(afterRoutes == beforeRoutes, "identical capability refresh must not emit duplicate events")
 
         // 4. proximity.handoff 经 Swift 桥回调且绝不伪造送达。
         let handoffJson = try controller.runCommand(

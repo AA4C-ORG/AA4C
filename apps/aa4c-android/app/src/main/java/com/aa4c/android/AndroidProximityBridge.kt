@@ -10,7 +10,7 @@ import android.net.NetworkCapabilities
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
-import android.os.Looper
+import android.os.HandlerThread
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import uniffi.aa4c_mobile.MobileHandoffOutcome
@@ -37,6 +37,8 @@ class AndroidProximityBridge(
 
     private var p2pManager: WifiP2pManager? = null
     private var p2pChannel: WifiP2pManager.Channel? = null
+    private val p2pThread = HandlerThread("aa4c-wifi-p2p").apply { start() }
+    private val activeLatch = AtomicReference<CountDownLatch?>()
 
     fun probeCapabilities(): MobileProximityCapabilities {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
@@ -116,11 +118,12 @@ class AndroidProximityBridge(
                 instructionsZh = "",
                 errorReason = "系统未提供 WifiP2pManager",
             )
-        val channel = manager.initialize(context, Looper.getMainLooper(), null)
+        val channel = manager.initialize(context, p2pThread.looper, null)
         p2pManager = manager
         p2pChannel = channel
 
         val latch = CountDownLatch(1)
+        activeLatch.set(latch)
         val resultRef = AtomicReference<MobilePreparedLocalLink>()
 
         manager.createGroup(channel, object : WifiP2pManager.ActionListener {
@@ -161,6 +164,7 @@ class AndroidProximityBridge(
         })
 
         val completed = latch.await(8, TimeUnit.SECONDS)
+        activeLatch.compareAndSet(latch, null)
         if (!completed) {
             return MobilePreparedLocalLink(
                 ok = false,
@@ -220,6 +224,7 @@ class AndroidProximityBridge(
 
     @SuppressLint("MissingPermission")
     override fun cancelProximity() {
+        activeLatch.getAndSet(null)?.countDown()
         val manager = p2pManager
         val channel = p2pChannel
         if (manager != null && channel != null && hasWifiDirectPermission()) {

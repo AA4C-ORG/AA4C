@@ -4,14 +4,20 @@ import SwiftUI
 import UIKit
 
 /// 主界面响应式视图状态：完全由 Rust 引擎命令查询与事件流驱动，不保存平行业务规则。
+///
+/// 关键守则：
+/// - 启动失败时记录 `initError` 并提供界面重试，绝不用 `fatalError` 崩溃退出；
+/// - `refreshAll()` 为纯只读查询，绝不反调 `refreshCapabilities()` 杜绝事件自触发循环。
 @MainActor
 final class Aa4cAppModel: ObservableObject {
-    let controller: Aa4cEngineController
+    @Published private(set) var controller: Aa4cEngineController?
+    @Published var initError: String?
 
     @Published var stagedPaths: [String] = []
     @Published var incomingLink: String = ""
     @Published var statusBanner: String = "AA4C 已在前台就绪：保持此页面在前台即可接收发往本机的文件。"
     @Published var routesJson: String = "{\"routes\":[]}"
+    @Published var nearbyJson: String = "{\"peers\":[]}"
     @Published var inboxJson: String = "{\"pending\":[],\"received\":[]}"
     @Published var spacesJson: String = "{\"spaces\":[]}"
     @Published var devicesJson: String = "{\"devices\":[]}"
@@ -21,9 +27,14 @@ final class Aa4cAppModel: ObservableObject {
     @Published var isInBackground: Bool = false
 
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var bgTaskRegistered = false
     private let appGroupId = "group.com.aa4c.ios"
 
     init() {
+        startEngine()
+    }
+
+    func startEngine() {
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
@@ -38,33 +49,42 @@ final class Aa4cAppModel: ObservableObject {
             }
         )
         do {
-            self.controller = try Aa4cEngineController(
+            let created = try Aa4cEngineController(
                 dataDir: dataDir,
                 saveDir: saveDir,
                 deviceName: deviceName,
                 proximityBridge: bridge
             )
-        } catch {
-            fatalError("Failed to initialize AA4C Rust engine: \(error)")
-        }
+            self.controller = created
+            self.initError = nil
 
-        self.controller.setEventObserver { [weak self] event in
-            Task { @MainActor in
-                self?.handleEngineEvent(event)
+            created.setEventObserver { [weak self] event in
+                Task { @MainActor in
+                    self?.handleEngineEvent(event)
+                }
             }
-        }
 
-        IosCameraUploadScheduler.register { [weak self] in
-            _ = try? self?.controller.runCommand("folders.camera_upload", params: [:], humanPresent: false)
+            if !bgTaskRegistered {
+                bgTaskRegistered = true
+                IosCameraUploadScheduler.register { [weak created] in
+                    created?.syncActiveSpaces() ?? false
+                }
+            }
+            IosCameraUploadScheduler.scheduleNext()
+            importShareExtensionStagedFiles()
+            refreshAllReadOnly()
+        } catch {
+            self.controller = nil
+            self.initError = "引擎启动失败：\(error.localizedDescription)"
+            self.statusBanner = "引擎启动失败，请检查存储空间后点击重试。"
         }
-        IosCameraUploadScheduler.scheduleNext()
-        importShareExtensionStagedFiles()
-        refreshAll()
     }
 
-    func refreshAll() {
-        controller.refreshCapabilities()
+    /// 纯只读刷新快照：不触发能力上报，避免引发 `proximity.routes_changed` 自触发刷新死循环。
+    func refreshAllReadOnly() {
+        guard let controller else { return }
         if let v = try? controller.runCommand("proximity.routes") { routesJson = v }
+        if let v = try? controller.runCommand("nearby.list") { nearbyJson = v }
         if let v = try? controller.runCommand("inbox.list") { inboxJson = v }
         if let v = try? controller.runCommand("spaces.list") { spacesJson = v }
         if let v = try? controller.runCommand("devices.list") { devicesJson = v }
@@ -74,6 +94,7 @@ final class Aa4cAppModel: ObservableObject {
     }
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard let controller else { return }
         switch phase {
         case .active:
             endBackgroundTaskIfNeeded()
@@ -85,10 +106,9 @@ final class Aa4cAppModel: ObservableObject {
             } else {
                 statusBanner = "AA4C 已在前台运行：打开 AA4C 即可接收新文件或发起远程转发。"
             }
-            refreshAll()
+            refreshAllReadOnly()
         case .background:
             isInBackground = true
-            // 申请短时后台任务尽量收尾已在途的传输，同时通知 Rust 引擎主动停止前台临时端口转发。
             bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "aa4c-graceful-finish") { [weak self] in
                 Task { @MainActor in
                     self?.endBackgroundTaskIfNeeded()
@@ -112,7 +132,7 @@ final class Aa4cAppModel: ObservableObject {
             return
         }
         incomingLink = url.absoluteString
-        statusBanner = "收到 AA4C 链接，请在「设置」页人工确认后打开。"
+        statusBanner = "收到 AA4C 链接，请在「设备与设置」页人工确认后打开。"
     }
 
     func importShareExtensionStagedFiles() {
@@ -143,7 +163,7 @@ final class Aa4cAppModel: ObservableObject {
         } else if event.kind == "lifecycle.foreground" {
             isInBackground = false
         }
-        refreshAll()
+        refreshAllReadOnly()
     }
 
     private func endBackgroundTaskIfNeeded() {

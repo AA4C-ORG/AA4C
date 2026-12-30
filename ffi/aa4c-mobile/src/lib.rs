@@ -23,28 +23,31 @@ use serde_json::Value;
 uniffi::setup_scaffolding!();
 
 /// 暴露给 Kotlin / Swift 的结构化错误（与 `aa4c-types::CommandError` 保持一致）。
+///
+/// 字段名故意使用 `detail` 而非 `message`，避免 UniFFI 在 Kotlin 生成的 `Exception` 子类中
+/// 与 `Throwable.message` 发生 `Conflicting declarations` 编译冲突。
 #[derive(Debug, Clone, uniffi::Error)]
 pub enum MobileError {
     CommandFailed {
         code: String,
-        message: String,
+        detail: String,
         hint: Option<String>,
         retryable: bool,
     },
     InvalidJson {
-        message: String,
+        detail: String,
     },
     EngineInit {
-        message: String,
+        detail: String,
     },
 }
 
 impl fmt::Display for MobileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::CommandFailed { code, message, .. } => write!(f, "{code}: {message}"),
-            Self::InvalidJson { message } => write!(f, "invalid json: {message}"),
-            Self::EngineInit { message } => write!(f, "engine init failed: {message}"),
+            Self::CommandFailed { code, detail, .. } => write!(f, "{code}: {detail}"),
+            Self::InvalidJson { detail } => write!(f, "invalid json: {detail}"),
+            Self::EngineInit { detail } => write!(f, "engine init failed: {detail}"),
         }
     }
 }
@@ -59,7 +62,7 @@ impl From<CommandError> for MobileError {
             .unwrap_or_else(|| "internal".to_string());
         Self::CommandFailed {
             code,
-            message: err.message,
+            detail: err.message,
             hint: err.hint,
             retryable: err.retryable,
         }
@@ -157,21 +160,26 @@ pub trait MobilePlatformBridge: Send + Sync {
 }
 
 struct BridgedProximityAdapter {
-    caps: Mutex<PlatformProximityCapabilities>,
+    caps: Mutex<Option<PlatformProximityCapabilities>>,
     bridge: Option<Box<dyn MobilePlatformBridge>>,
 }
 
 impl BridgedProximityAdapter {
     fn new(bridge: Option<Box<dyn MobilePlatformBridge>>) -> Self {
         Self {
-            caps: Mutex::new(PlatformProximityCapabilities::default()),
+            caps: Mutex::new(None),
             bridge,
         }
     }
 
-    fn update_caps(&self, caps: PlatformProximityCapabilities) {
+    /// 仅当新能力与上次上报不同时更新并返回 `true`，避免薄壳重复上报触发事件风暴/自刷新循环。
+    fn update_caps(&self, caps: PlatformProximityCapabilities) -> bool {
         let mut guard = self.caps.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = caps;
+        if guard.as_ref() == Some(&caps) {
+            return false;
+        }
+        *guard = Some(caps);
+        true
     }
 }
 
@@ -181,6 +189,7 @@ impl ProximityPlatformAdapter for BridgedProximityAdapter {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+            .unwrap_or_default()
     }
 
     fn prepare_local_ip_link(&self, kind: LocalLinkKind) -> Result<PreparedLocalLink, String> {
@@ -284,7 +293,7 @@ impl MobileEngine {
     /// 返回全部已注册命令描述的 JSON 数组（与 `aa4c commands --json` 同一份真源）。
     pub fn commands_json(&self) -> Result<String, MobileError> {
         serde_json::to_string(&self.engine.descriptors()).map_err(|e| MobileError::InvalidJson {
-            message: e.to_string(),
+            detail: e.to_string(),
         })
     }
 
@@ -299,13 +308,13 @@ impl MobileEngine {
             serde_json::json!({})
         } else {
             serde_json::from_str(&params_json).map_err(|e| MobileError::InvalidJson {
-                message: e.to_string(),
+                detail: e.to_string(),
             })?
         };
         let ctx = CallerContext::ui(human_present);
         let result = self.engine.run(&ctx, &command_id, params)?;
         serde_json::to_string(&result).map_err(|e| MobileError::InvalidJson {
-            message: e.to_string(),
+            detail: e.to_string(),
         })
     }
 
@@ -330,15 +339,19 @@ impl MobileEngine {
             });
     }
 
-    /// 由薄壳在权限、Wi-Fi Direct 或网络状态变化时上报最新近场能力。
+    /// 由薄壳在权限、Wi-Fi Direct 或网络状态变化时上报最新近场能力（相同快照自动去重，不重复触发事件）。
     pub fn report_proximity_capabilities(&self, caps: MobileProximityCapabilities) {
-        self.adapter.update_caps(caps.into());
-        self.engine.notify_proximity_routes_changed();
+        if self.adapter.update_caps(caps.into()) {
+            self.engine.notify_proximity_routes_changed();
+        }
     }
 
-    /// 返回当前引擎监听的本地地址字符串（用于扫码或状态展示）。
+    /// 返回当前引擎对外可达地址（若未探测到局域网地址则回退本地绑定地址）。
     pub fn local_addr(&self) -> Option<String> {
-        self.engine.local_addr().map(|a| a.to_string())
+        self.engine
+            .advertise_addr()
+            .or_else(|| self.engine.local_addr())
+            .map(|a| a.to_string())
     }
 
     /// 优雅关停引擎与事件转发线程。
@@ -356,7 +369,8 @@ impl MobileEngine {
         remote_target_enabled: bool,
         bridge: Option<Box<dyn MobilePlatformBridge>>,
     ) -> Result<Arc<Self>, MobileError> {
-        let mut opts = EngineOptions::new(PathBuf::from(data_dir))
+        // 移动端真实外壳默认使用非回环监听并启用局域网组播信标发现（P0-1）。
+        let mut opts = EngineOptions::for_shell(PathBuf::from(data_dir))
             .with_device_name(device_name)
             .with_remote_target_enabled(remote_target_enabled);
         if let Some(dir) = save_dir
@@ -365,11 +379,11 @@ impl MobileEngine {
             opts = opts.with_save_dir(PathBuf::from(dir));
         }
         let engine =
-            Engine::start(opts).map_err(|e| MobileError::EngineInit { message: e.message })?;
+            Engine::start(opts).map_err(|e| MobileError::EngineInit { detail: e.message })?;
         let adapter = Arc::new(BridgedProximityAdapter::new(bridge));
         engine
             .set_proximity_adapter(adapter.clone())
-            .map_err(|e| MobileError::EngineInit { message: e.message })?;
+            .map_err(|e| MobileError::EngineInit { detail: e.message })?;
         Ok(Arc::new(Self {
             engine,
             adapter,

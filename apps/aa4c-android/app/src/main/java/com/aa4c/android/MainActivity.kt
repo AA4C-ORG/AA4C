@@ -37,9 +37,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import uniffi.aa4c_mobile.MobileEngine
@@ -49,8 +53,9 @@ import java.io.File
  * AA4C Android 原生薄壳主界面（Kotlin + Jetpack Compose，ADR 0001）。
  *
  * 严格约束：
- * - 全部业务操作 100% 调用 Rust 引擎命令注册表（[MobileEngine.runCommand]）；
- * - 支持系统分享菜单（ACTION_SEND / ACTION_SEND_MULTIPLE）、Photo Picker 选图、
+ * - 全部业务操作 100% 在后台协程调用 Rust 引擎命令注册表（[MobileEngine.runCommand]），绝不阻塞 UI 主线程；
+ * - 事件驱动刷新纯只读，不反向重复上报能力防止事件自触发死循环；
+ * - 支持系统分享菜单、Photo Picker、页内待收件确认（通知关闭时也可操作）、
  *   App Links 与主动点击「粘贴链接」（兼容微信内置浏览器，绝不静默读剪贴板）。
  */
 class MainActivity : ComponentActivity() {
@@ -107,6 +112,12 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // 仅在前台恢复时主动探测一次近场能力（引擎侧去重，能力不变不发事件）。
+        Aa4cEngineService.refreshProximityCapabilities()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -168,6 +179,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private data class PeerOption(
+    val target: String,
+    val label: String,
+)
+
+private data class PendingInboxRow(
+    val transferId: String,
+    val fromDevice: String,
+    val relation: String,
+    val summary: String,
+)
+
 @Composable
 private fun Aa4cMobileApp(
     engine: MobileEngine,
@@ -179,25 +202,94 @@ private fun Aa4cMobileApp(
     onClearStaged: () -> Unit,
     onStatus: (String) -> Unit,
 ) {
+    val scope = rememberCoroutineScope()
     var tab by remember { mutableIntStateOf(0) }
     var routesJson by remember { mutableStateOf("{\"routes\":[]}") }
+    var nearbyJson by remember { mutableStateOf("{\"peers\":[]}") }
+    var devicesJson by remember { mutableStateOf("{\"devices\":[]}") }
     var inboxJson by remember { mutableStateOf("{\"pending\":[],\"received\":[]}") }
     var spacesJson by remember { mutableStateOf("{\"spaces\":[]}") }
     var statusJson by remember { mutableStateOf("{}") }
+    var selectedTarget by remember { mutableStateOf("") }
     var linkDraft by remember(incomingLink) { mutableStateOf(incomingLink) }
     var newSpaceName by remember { mutableStateOf("") }
 
-    fun refreshAll() {
-        Aa4cEngineService.refreshProximityCapabilities()
-        runCatching { routesJson = engine.runCommand("proximity.routes", "{}", true) }
-        runCatching { inboxJson = engine.runCommand("inbox.list", "{}", true) }
-        runCatching { spacesJson = engine.runCommand("spaces.list", "{}", true) }
-        runCatching { statusJson = engine.runCommand("status.show", "{}", true) }
+    // 纯只读刷新：绝不反调 refreshProximityCapabilities()，彻底杜绝自触发刷新死循环。
+    suspend fun refreshAllReadOnly() {
+        withContext(Dispatchers.IO) {
+            val r = runCatching { engine.runCommand("proximity.routes", "{}", true) }.getOrNull()
+            val n = runCatching { engine.runCommand("nearby.list", "{}", true) }.getOrNull()
+            val d = runCatching { engine.runCommand("devices.list", "{}", true) }.getOrNull()
+            val i = runCatching { engine.runCommand("inbox.list", "{}", true) }.getOrNull()
+            val s = runCatching { engine.runCommand("spaces.list", "{}", true) }.getOrNull()
+            val st = runCatching { engine.runCommand("status.show", "{}", true) }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (r != null) routesJson = r
+                if (n != null) nearbyJson = n
+                if (d != null) devicesJson = d
+                if (i != null) inboxJson = i
+                if (s != null) spacesJson = s
+                if (st != null) statusJson = st
+            }
+        }
     }
 
     LaunchedEffect(Unit) {
-        refreshAll()
-        Aa4cEngineService.events.collect { refreshAll() }
+        refreshAllReadOnly()
+        Aa4cEngineService.events.collect { refreshAllReadOnly() }
+    }
+
+    val peerOptions = remember(nearbyJson, devicesJson) {
+        val out = mutableListOf<PeerOption>()
+        val seen = mutableSetOf<String>()
+        val nearby = runCatching {
+            JSONObject(nearbyJson).optJSONArray("peers") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+        for (i in 0 until nearby.length()) {
+            val p = nearby.optJSONObject(i) ?: continue
+            val fp = p.optString("device_fingerprint", "")
+            val name = p.optString("display_name", fp)
+            val rel = p.optString("relation", "stranger")
+            if (fp.isNotEmpty() && seen.add(fp)) {
+                out.add(PeerOption(fp, "$name [$rel] ($fp)"))
+            }
+        }
+        val devices = runCatching {
+            JSONObject(devicesJson).optJSONArray("devices") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+        for (i in 0 until devices.length()) {
+            val d = devices.optJSONObject(i) ?: continue
+            if (d.optBoolean("is_self", false) || d.optBoolean("revoked", false)) continue
+            val fp = d.optString("device_fingerprint", "")
+            val name = d.optString("name", fp)
+            if (fp.isNotEmpty() && seen.add(fp)) {
+                out.add(PeerOption("my:$fp", "$name [我的设备] ($fp)"))
+            }
+        }
+        out
+    }
+
+    val pendingRows = remember(inboxJson) {
+        val out = mutableListOf<PendingInboxRow>()
+        val arr = runCatching {
+            JSONObject(inboxJson).optJSONArray("pending") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val tid = item.optString("transfer_id", "")
+            if (tid.isEmpty()) continue
+            val from = item.optString("from_device", "未知设备")
+            val rel = item.optString("relation", "stranger")
+            val files = item.optJSONArray("files")
+            val text = item.optString("text", "")
+            val desc = if (text.isNotEmpty()) {
+                "文字：$text"
+            } else {
+                "文件数：${files?.length() ?: 0}"
+            }
+            out.add(PendingInboxRow(tid, from, rel, desc))
+        }
+        out
     }
 
     Scaffold(
@@ -208,7 +300,7 @@ private fun Aa4cMobileApp(
                         selected = tab == index,
                         onClick = {
                             tab = index
-                            refreshAll()
+                            scope.launch { refreshAllReadOnly() }
                         },
                         icon = { Text(title.take(1)) },
                         label = { Text(title) },
@@ -240,6 +332,23 @@ private fun Aa4cMobileApp(
                             OutlinedButton(onClick = onClearStaged) { Text("清空 (${stagedPaths.size})") }
                         }
                     }
+
+                    Text("接收目标（选「用 AA4C 接收」时必选）", style = MaterialTheme.typography.titleSmall)
+                    OutlinedTextField(
+                        value = selectedTarget,
+                        onValueChange = { selectedTarget = it },
+                        label = { Text("设备指纹或点击下方发现的设备") },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    peerOptions.forEach { opt ->
+                        OutlinedButton(
+                            onClick = { selectedTarget = opt.target },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (selectedTarget == opt.target) "✓ ${opt.label}" else opt.label)
+                        }
+                    }
+
                     val routes = runCatching {
                         JSONObject(routesJson).optJSONArray("routes") ?: JSONArray()
                     }.getOrElse { JSONArray() }
@@ -250,6 +359,8 @@ private fun Aa4cMobileApp(
                         val available = r.optBoolean("available")
                         val security = r.optString("security")
                         val reason = r.optString("unavailable_reason", "")
+                        val needsTarget = (id == "aa4c_direct")
+                        val canSend = available && stagedPaths.isNotEmpty() && (!needsTarget || selectedTarget.isNotBlank())
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(modifier = Modifier.padding(12.dp)) {
                                 Text(label, style = MaterialTheme.typography.titleMedium)
@@ -259,35 +370,47 @@ private fun Aa4cMobileApp(
                                 )
                                 if (available && stagedPaths.isNotEmpty()) {
                                     Spacer(Modifier.height(6.dp))
-                                    Button(onClick = {
-                                        val res = runCatching {
-                                            if (id == "system_handoff") {
-                                                engine.runCommand(
-                                                    "proximity.handoff",
-                                                    JSONObject(mapOf("paths" to JSONArray(stagedPaths))).toString(),
-                                                    true,
+                                    Button(
+                                        enabled = canSend,
+                                        onClick = {
+                                            val targetSnap = selectedTarget.trim()
+                                            val pathsSnap = stagedPaths.toList()
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        if (id == "system_handoff") {
+                                                            engine.runCommand(
+                                                                "proximity.handoff",
+                                                                JSONObject(mapOf("paths" to JSONArray(pathsSnap))).toString(),
+                                                                true,
+                                                            )
+                                                        } else {
+                                                            val payload = mutableMapOf<String, Any>(
+                                                                "route_id" to id,
+                                                                "paths" to JSONArray(pathsSnap),
+                                                            )
+                                                            if (needsTarget) {
+                                                                payload["to"] = targetSnap
+                                                            }
+                                                            engine.runCommand(
+                                                                "proximity.send",
+                                                                JSONObject(payload).toString(),
+                                                                true,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                onStatus(
+                                                    res.fold(
+                                                        onSuccess = { "已执行路径 $label：$it" },
+                                                        onFailure = { "执行失败：${it.message}" },
+                                                    )
                                                 )
-                                            } else {
-                                                engine.runCommand(
-                                                    "proximity.send",
-                                                    JSONObject(
-                                                        mapOf(
-                                                            "route_id" to id,
-                                                            "paths" to JSONArray(stagedPaths),
-                                                        )
-                                                    ).toString(),
-                                                    true,
-                                                )
+                                                refreshAllReadOnly()
                                             }
-                                        }
-                                        onStatus(
-                                            res.fold(
-                                                onSuccess = { "已执行路径 $label：$it" },
-                                                onFailure = { "执行失败：${it.message}" },
-                                            )
-                                        )
-                                    }) {
-                                        Text("使用此方式发送")
+                                        },
+                                    ) {
+                                        Text(if (needsTarget && selectedTarget.isBlank()) "请先选择接收目标" else "使用此方式发送")
                                     }
                                 }
                             }
@@ -297,6 +420,58 @@ private fun Aa4cMobileApp(
 
                 1 -> {
                     Text("收到的", style = MaterialTheme.typography.titleLarge)
+                    if (pendingRows.isEmpty()) {
+                        Text("当前没有待确认的发送请求。", style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        pendingRows.forEach { row ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text("来自 ${row.fromDevice}（${row.relation}）", style = MaterialTheme.typography.titleSmall)
+                                    Text(row.summary, style = MaterialTheme.typography.bodySmall)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = {
+                                            val cmd = if (row.relation == "stranger" || row.relation == "web_drop") {
+                                                "inbox.accept_stranger"
+                                            } else {
+                                                "inbox.accept"
+                                            }
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            cmd,
+                                                            JSONObject(mapOf("transfer" to row.transferId)).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已确认接收 ${row.transferId}" }, { "接收失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("接收") }
+                                        OutlinedButton(onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            "inbox.reject",
+                                                            JSONObject(mapOf("transfer" to row.transferId)).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已拒绝 ${row.transferId}" }, { "拒绝失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("拒绝") }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     Text(inboxJson, style = MaterialTheme.typography.bodySmall)
                 }
 
@@ -310,17 +485,22 @@ private fun Aa4cMobileApp(
                             modifier = Modifier.weight(1f),
                         )
                         Button(onClick = {
-                            if (newSpaceName.isNotBlank()) {
-                                val res = runCatching {
-                                    engine.runCommand(
-                                        "spaces.create",
-                                        JSONObject(mapOf("name" to newSpaceName.trim())).toString(),
-                                        true,
-                                    )
+                            val name = newSpaceName.trim()
+                            if (name.isNotEmpty()) {
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            engine.runCommand(
+                                                "spaces.create",
+                                                JSONObject(mapOf("name" to name)).toString(),
+                                                true,
+                                            )
+                                        }
+                                    }
+                                    newSpaceName = ""
+                                    refreshAllReadOnly()
+                                    onStatus(res.fold({ "空间已创建" }, { "创建失败：${it.message}" }))
                                 }
-                                newSpaceName = ""
-                                refreshAll()
-                                onStatus(res.fold({ "空间已创建" }, { "创建失败：${it.message}" }))
                             }
                         }) { Text("创建") }
                     }
@@ -332,22 +512,35 @@ private fun Aa4cMobileApp(
                     OutlinedTextField(
                         value = linkDraft,
                         onValueChange = { linkDraft = it },
-                        label = { Text("粘贴邀请链接 / 一次性发送链接") },
+                        label = { Text("粘贴 https://aa4c.com/i/#... 或 /s/#...") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedButton(onClick = onPasteClipboard) { Text("粘贴链接") }
                         Button(onClick = {
                             val link = linkDraft.trim()
-                            val cmd = if (link.contains("/s/#")) "share.accept" else "contacts.invite.accept"
-                            val res = runCatching {
-                                engine.runCommand(
-                                    cmd,
-                                    JSONObject(mapOf("link" to link)).toString(),
-                                    true,
-                                )
+                            val cmd = when {
+                                link.startsWith("https://aa4c.com/s/#") -> "share.accept"
+                                link.startsWith("https://aa4c.com/i/#") -> "contacts.invite.accept"
+                                else -> null
                             }
-                            onStatus(res.fold({ "已提交链接：$it" }, { "打开失败：${it.message}" }))
+                            if (cmd == null) {
+                                onStatus("链接格式无效：须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头")
+                            } else {
+                                scope.launch {
+                                    val res = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            engine.runCommand(
+                                                cmd,
+                                                JSONObject(mapOf("link" to link)).toString(),
+                                                true,
+                                            )
+                                        }
+                                    }
+                                    onStatus(res.fold({ "已提交链接：$it" }, { "打开失败：${it.message}" }))
+                                    refreshAllReadOnly()
+                                }
+                            }
                         }) { Text("确认打开") }
                     }
                     Text("本机状态：$statusJson", style = MaterialTheme.typography.bodySmall)

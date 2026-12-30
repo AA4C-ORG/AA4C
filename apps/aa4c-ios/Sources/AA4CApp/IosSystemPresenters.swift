@@ -66,11 +66,11 @@ public enum IosActivityHandoff {
     }
 }
 
-/// iOS `BGProcessingTask` 相册自动上传调度器（结项 #15：后台尽力补传 + 回前台立即补传）。
+/// iOS `BGProcessingTask` 空间相册补传调度器（结项 #15：后台尽力补传 + 回前台补传，真实反馈成败）。
 public enum IosCameraUploadScheduler {
     public static let taskIdentifier = "com.aa4c.ios.camera-upload"
 
-    public static func register(onRun: @escaping @Sendable () -> Void) {
+    public static func register(onRun: @escaping @Sendable () -> Bool) {
         BGTaskScheduler.shared.register(forTaskWithIdentifier: taskIdentifier, using: nil) { task in
             scheduleNext()
             guard let processingTask = task as? BGProcessingTask else {
@@ -82,8 +82,8 @@ public enum IosCameraUploadScheduler {
                 taskBox.value.setTaskCompleted(success: false)
             }
             DispatchQueue.global(qos: .utility).async {
-                onRun()
-                taskBox.value.setTaskCompleted(success: true)
+                let ok = onRun()
+                taskBox.value.setTaskCompleted(success: ok)
             }
         }
     }

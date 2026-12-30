@@ -5,15 +5,16 @@ import UIKit
 
 /// AA4C iOS 四页原生薄壳主界面（SwiftUI，ADR 0001 / book/src/surfaces/mobile.md）。
 ///
-/// 全部用户操作一律调用 `model.controller.runCommand(...)`，绝不在界面层写路径选择或安全策略：
-/// - 首页：PHPicker 选图、当面发送（近场路径）与发送队列；
-/// - 收到的：收件箱确认与「打开 AA4C 才能收」诚实提示（结项 #15）；
-/// - 空间：共享空间与相册自动上传；
-/// - 设备与设置：我的设备、**前台远程访问发起端**（只监听 `127.0.0.1`）与主动点「粘贴链接」。
+/// 全部用户操作一律调用 `controller.runCommand(...)`，绝不在界面层写路径选择或安全策略：
+/// - 首页：PHPicker 选图、目标设备选择、当面发送（近场路径）与发送队列；
+/// - 收到的：可交互的接收/拒绝按钮与「打开 AA4C 才能收」诚实提示；
+/// - 空间：共享空间创建与手动触发同步；
+/// - 设备与设置：我的设备、前台远程访问发起端（只监听 `127.0.0.1`）与主动点「粘贴链接」。
 struct ContentView: View {
     @ObservedObject var model: Aa4cAppModel
 
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var selectedTarget: String = ""
     @State private var newSpaceName: String = ""
     @State private var tunnelDevice: String = ""
     @State private var tunnelService: String = "ssh"
@@ -22,25 +23,35 @@ struct ContentView: View {
     @State private var showScanner: Bool = false
 
     var body: some View {
-        TabView {
-            homeTab
-                .tabItem { Label("首页", systemImage: "paperplane") }
-            inboxTab
-                .tabItem { Label("收到的", systemImage: "tray.and.arrow.down") }
-            spacesTab
-                .tabItem { Label("空间", systemImage: "folder.badge.person.crop") }
-            settingsTab
-                .tabItem { Label("设备与设置", systemImage: "gearshape") }
-        }
-        .sheet(isPresented: $showScanner) {
-            QrScannerSheet { scanned in
-                model.incomingLink = scanned
-                model.statusBanner = "已扫码获取链接，请在「设备与设置」确认打开。"
-                showScanner = false
+        if let err = model.initError, model.controller == nil {
+            VStack(spacing: 16) {
+                Text("AA4C 引擎未能启动").font(.title2.bold())
+                Text(err).font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("重试启动") { model.startEngine() }
+                    .buttonStyle(.borderedProminent)
             }
-        }
-        .onChange(of: selectedPhotoItems) { items in
-            Task { await importPickedPhotos(items) }
+            .padding(24)
+        } else {
+            TabView {
+                homeTab
+                    .tabItem { Label("首页", systemImage: "paperplane") }
+                inboxTab
+                    .tabItem { Label("收到的", systemImage: "tray.and.arrow.down") }
+                spacesTab
+                    .tabItem { Label("空间", systemImage: "folder.badge.person.crop") }
+                settingsTab
+                    .tabItem { Label("设备与设置", systemImage: "gearshape") }
+            }
+            .sheet(isPresented: $showScanner) {
+                QrScannerSheet { scanned in
+                    model.incomingLink = scanned
+                    model.statusBanner = "已扫码获取链接，请在「设备与设置」确认打开。"
+                    showScanner = false
+                }
+            }
+            .onChange(of: selectedPhotoItems) { items in
+                Task { await importPickedPhotos(items) }
+            }
         }
     }
 
@@ -53,7 +64,7 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("选文件与当面发送") {
+                Section("选文件与接收目标") {
                     PhotosPicker(
                         selection: $selectedPhotoItems,
                         maxSelectionCount: 30,
@@ -72,16 +83,38 @@ struct ContentView: View {
                         }
                     }
 
+                    TextField("接收目标（选「用 AA4C 接收」时必填）", text: $selectedTarget)
+                    ForEach(parsedPeerOptions(), id: \.target) { opt in
+                        Button {
+                            selectedTarget = opt.target
+                        } label: {
+                            HStack {
+                                Text(opt.label)
+                                Spacer()
+                                if selectedTarget == opt.target {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("当面发送路径") {
                     ForEach(parsedRoutes(), id: \.id) { route in
+                        let needsTarget = (route.id == "aa4c_direct")
+                        let canSend = route.available
+                            && !model.stagedPaths.isEmpty
+                            && (!needsTarget || !selectedTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         VStack(alignment: .leading, spacing: 6) {
                             Text(route.labelZh).font(.headline)
                             Text(route.available ? route.security : "当前不可用：\(route.unavailableReason)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             if route.available && !model.stagedPaths.isEmpty {
-                                Button("使用此方式发送") {
+                                Button(needsTarget && selectedTarget.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "请先选择接收目标" : "使用此方式发送") {
                                     executeProximityRoute(route)
                                 }
+                                .disabled(!canSend)
                                 .buttonStyle(.borderedProminent)
                             }
                         }
@@ -89,7 +122,7 @@ struct ContentView: View {
                     }
                 }
 
-                Section("离线排队发送（对方打开 AA4C 自动重投）") {
+                Section("离线排队发送（对方上线后自动重投）") {
                     TextField("目标设备（如 my:MacBook）", text: $queueTarget)
                     TextField("文字内容（或使用已选文件）", text: $queueText)
                     Button("加入发送队列") {
@@ -112,17 +145,43 @@ struct ContentView: View {
         NavigationStack {
             List {
                 Section("iOS 接收说明") {
-                    Text("iOS 限制应用在后台常驻监听：AA4C 无推送服务器，请保持本 App 打开在前台接收新文件；电脑端发送若本机未打开会自动排队并在本机打开后重投。")
+                    Text("iOS 限制应用在后台常驻监听且 AA4C 无推送服务器：请打开并保持本 App 在前台以接收新文件；发端使用离线发送队列（send.queue）时将在本机上线后自动重投。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+
+                Section("待确认的请求") {
+                    let pending = parsedPendingInbox()
+                    if pending.isEmpty {
+                        Text("当前没有待确认的发送请求。").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(pending, id: \.transferId) { item in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("来自 \(item.fromDevice)（\(item.relation)）").font(.headline)
+                                Text(item.summary).font(.caption).foregroundStyle(.secondary)
+                                HStack {
+                                    Button("接收") {
+                                        handleInboxDecision(item: item, accept: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    Button("拒绝", role: .destructive) {
+                                        handleInboxDecision(item: item, accept: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 Section("收件箱快照") {
                     Text(model.inboxJson)
                         .font(.caption2.monospaced())
                 }
             }
             .navigationTitle("收到的")
-            .refreshable { model.refreshAll() }
+            .refreshable { model.refreshAllReadOnly() }
         }
     }
 
@@ -132,16 +191,23 @@ struct ContentView: View {
                 Section("新建共享空间") {
                     TextField("空间名称（如：全家相册）", text: $newSpaceName)
                     Button("创建空间") {
+                        guard let controller = model.controller else { return }
                         let name = newSpaceName.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !name.isEmpty else { return }
                         do {
-                            _ = try model.controller.runCommand("spaces.create", params: ["name": name])
+                            _ = try controller.runCommand("spaces.create", params: ["name": name])
                             newSpaceName = ""
                             model.statusBanner = "已创建空间「\(name)」"
-                            model.refreshAll()
+                            model.refreshAllReadOnly()
                         } catch {
                             model.statusBanner = "创建失败：\(error.localizedDescription)"
                         }
+                    }
+                    Button("立即同步全部活跃空间") {
+                        guard let controller = model.controller else { return }
+                        let ok = controller.syncActiveSpaces()
+                        model.statusBanner = ok ? "已完成活跃空间同步。" : "部分空间同步失败，请稍后重试。"
+                        model.refreshAllReadOnly()
                     }
                 }
                 Section("已加入空间") {
@@ -150,7 +216,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("空间")
-            .refreshable { model.refreshAll() }
+            .refreshable { model.refreshAllReadOnly() }
         }
     }
 
@@ -164,13 +230,14 @@ struct ContentView: View {
                     TextField("目标我的设备（如 Home-NAS）", text: $tunnelDevice)
                     TextField("服务名（如 ssh / remote-desktop）", text: $tunnelService)
                     Button("在前台打开端口转发") {
+                        guard let controller = model.controller else { return }
                         do {
-                            let res = try model.controller.openForegroundTunnel(
+                            let res = try controller.openForegroundTunnel(
                                 device: tunnelDevice.trimmingCharacters(in: .whitespacesAndNewlines),
                                 service: tunnelService.trimmingCharacters(in: .whitespacesAndNewlines)
                             )
                             model.statusBanner = "远程转发已打开：\(res)"
-                            model.refreshAll()
+                            model.refreshAllReadOnly()
                         } catch {
                             model.statusBanner = "打开转发失败：\(error.localizedDescription)"
                         }
@@ -193,10 +260,11 @@ struct ContentView: View {
                         }
                         Spacer()
                         Button("确认打开") {
+                            guard let controller = model.controller else { return }
                             do {
-                                let res = try model.controller.openConfirmedLink(model.incomingLink)
+                                let res = try controller.openConfirmedLink(model.incomingLink)
                                 model.statusBanner = "已打开链接：\(res)"
-                                model.refreshAll()
+                                model.refreshAllReadOnly()
                             } catch {
                                 model.statusBanner = "打开链接失败：\(error.localizedDescription)"
                             }
@@ -211,7 +279,7 @@ struct ContentView: View {
                 }
             }
             .navigationTitle("设备与设置")
-            .refreshable { model.refreshAll() }
+            .refreshable { model.refreshAllReadOnly() }
         }
     }
 
@@ -221,6 +289,62 @@ struct ContentView: View {
         let available: Bool
         let security: String
         let unavailableReason: String
+    }
+
+    private struct PeerOption {
+        let target: String
+        let label: String
+    }
+
+    private struct PendingInboxItem {
+        let transferId: String
+        let fromDevice: String
+        let relation: String
+        let summary: String
+    }
+
+    private func parsedPeerOptions() -> [PeerOption] {
+        var out: [PeerOption] = []
+        var seen = Set<String>()
+        if let data = model.nearbyJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let peers = obj["peers"] as? [[String: Any]]
+        {
+            for p in peers {
+                guard let fp = p["device_fingerprint"] as? String, !fp.isEmpty, seen.insert(fp).inserted else { continue }
+                let name = p["display_name"] as? String ?? fp
+                let rel = p["relation"] as? String ?? "stranger"
+                out.append(PeerOption(target: fp, label: "\(name) [\(rel)] (\(fp))"))
+            }
+        }
+        if let data = model.devicesJson.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let devices = obj["devices"] as? [[String: Any]]
+        {
+            for d in devices {
+                if (d["is_self"] as? Bool) == true || (d["revoked"] as? Bool) == true { continue }
+                guard let fp = d["device_fingerprint"] as? String, !fp.isEmpty, seen.insert(fp).inserted else { continue }
+                let name = d["name"] as? String ?? fp
+                out.append(PeerOption(target: "my:\(fp)", label: "\(name) [我的设备] (\(fp))"))
+            }
+        }
+        return out
+    }
+
+    private func parsedPendingInbox() -> [PendingInboxItem] {
+        guard let data = model.inboxJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pending = obj["pending"] as? [[String: Any]]
+        else { return [] }
+        return pending.compactMap { item in
+            guard let tid = item["transfer_id"] as? String, !tid.isEmpty else { return nil }
+            let from = item["from_device"] as? String ?? "未知设备"
+            let rel = item["relation"] as? String ?? "stranger"
+            let text = item["text"] as? String ?? ""
+            let files = item["files"] as? [String] ?? []
+            let summary = !text.isEmpty ? "文字：\(text)" : "文件数：\(files.count)"
+            return PendingInboxItem(transferId: tid, fromDevice: from, relation: rel, summary: summary)
+        }
     }
 
     private func parsedRoutes() -> [RouteItem] {
@@ -240,28 +364,53 @@ struct ContentView: View {
         }
     }
 
+    private func handleInboxDecision(item: PendingInboxItem, accept: Bool) {
+        guard let controller = model.controller else { return }
+        let cmd: String
+        if !accept {
+            cmd = "inbox.reject"
+        } else if item.relation == "stranger" || item.relation == "web_drop" {
+            cmd = "inbox.accept_stranger"
+        } else {
+            cmd = "inbox.accept"
+        }
+        do {
+            _ = try controller.runCommand(cmd, params: ["transfer": item.transferId])
+            model.statusBanner = accept ? "已确认接收 \(item.transferId)" : "已拒绝 \(item.transferId)"
+            model.refreshAllReadOnly()
+        } catch {
+            model.statusBanner = "操作失败：\(error.localizedDescription)"
+        }
+    }
+
     private func executeProximityRoute(_ route: RouteItem) {
+        guard let controller = model.controller else { return }
         do {
             let res: String
             if route.id == "system_handoff" {
-                res = try model.controller.runCommand(
+                res = try controller.runCommand(
                     "proximity.handoff",
                     params: ["paths": model.stagedPaths]
                 )
             } else {
-                res = try model.controller.runCommand(
-                    "proximity.send",
-                    params: ["route_id": route.id, "paths": model.stagedPaths]
-                )
+                var params: [String: Any] = [
+                    "route_id": route.id,
+                    "paths": model.stagedPaths,
+                ]
+                if route.id == "aa4c_direct" {
+                    params["to"] = selectedTarget.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                res = try controller.runCommand("proximity.send", params: params)
             }
             model.statusBanner = "已执行 \(route.labelZh)：\(res)"
-            model.refreshAll()
+            model.refreshAllReadOnly()
         } catch {
             model.statusBanner = "执行失败：\(error.localizedDescription)"
         }
     }
 
     private func enqueueSend() {
+        guard let controller = model.controller else { return }
         let target = queueTarget.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !target.isEmpty else { return }
         var params: [String: Any] = ["to": target]
@@ -271,10 +420,10 @@ struct ContentView: View {
             params["text"] = queueText
         }
         do {
-            let res = try model.controller.runCommand("send.queue", params: params)
+            let res = try controller.runCommand("send.queue", params: params)
             model.statusBanner = "已加入发送队列：\(res)"
             queueText = ""
-            model.refreshAll()
+            model.refreshAllReadOnly()
         } catch {
             model.statusBanner = "排队失败：\(error.localizedDescription)"
         }
