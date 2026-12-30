@@ -75,8 +75,9 @@ pub(crate) fn check_read_file_len(
             let meta = fs::symlink_metadata(Path::new(raw)).map_err(map_io_error)?;
             if !meta.is_file() {
                 return Err(CommandError::unsupported(
-                    "only regular files are supported so far",
-                ));
+                    "only regular files are supported; directory or non-file paths cannot be sent or shared directly",
+                )
+                .with_hint("pass individual regular file paths instead of a directory"));
             }
             Ok(meta.len())
         }
@@ -93,6 +94,10 @@ fn denied_root() -> CommandError {
 
 fn map_state_error(err: StateError) -> CommandError {
     match err {
+        StateError::SandboxDenied("target is not a regular file") => CommandError::unsupported(
+            "only regular files are supported; directory or non-file paths inside a granted root cannot be sent or shared directly",
+        )
+        .with_hint("pass individual regular file paths relative to the granted root"),
         StateError::SandboxDenied(_) => denied_root(),
         StateError::NotFound(_) => CommandError::not_found("no such file"),
         StateError::InvalidData(_) => CommandError::invalid_params("invalid path"),

@@ -193,6 +193,17 @@ impl SendPlan {
         })
     }
 
+    /// 返回本发送计划涵盖的总字节数（文件大小与内联文字字节之和）。
+    pub fn total_bytes(&self) -> u64 {
+        let files_bytes = self
+            .entries
+            .iter()
+            .map(|p| p.entry.size)
+            .fold(0u64, u64::saturating_add);
+        let text_bytes = self.text.as_ref().map_or(0u64, |t| t.len() as u64);
+        files_bytes.saturating_add(text_bytes)
+    }
+
     fn to_offer(&self) -> SendOffer {
         SendOffer {
             transfer_id: self.transfer_id.clone(),

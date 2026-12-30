@@ -51,22 +51,7 @@ impl Command for SendFilesCommand {
             let len = policy::check_read_file_len(ctx, spec)?;
             total = total.saturating_add(len);
         }
-        if let Some(budget) = ctx.max_send_bytes
-            && total > budget
-        {
-            return Err(
-                CommandError::permission_denied("request exceeds the byte budget")
-                    .with_hint("ask the user to raise it with --max-send-bytes"),
-            );
-        }
-        if let Some(session_budget) = ctx.max_session_send_bytes
-            && total > session_budget
-        {
-            return Err(
-                CommandError::permission_denied("request exceeds the session byte budget")
-                    .with_hint("start a new session or raise the session budget"),
-            );
-        }
+        ctx.check_send_budget(total)?;
         Ok(())
     }
 
@@ -117,8 +102,17 @@ impl Command for SendFilesCommand {
             }
         };
 
+        let planned_bytes = plan.total_bytes();
+        ctx.check_send_budget(planned_bytes)?;
         let id = live.start_send(peer_key, peer_addr, plan)?;
-        Ok(json!({"transfer": id}))
+        ctx.record_send_bytes(planned_bytes);
+        Ok(json!({
+            "transfer": id,
+            "delivered": false,
+            "delivery_state": "in_progress",
+            "bytes_planned": planned_bytes,
+            "target_device": peer_key.fingerprint().short_hex(),
+        }))
     }
 }
 
@@ -145,7 +139,7 @@ impl Command for SendTextCommand {
     fn run(
         &self,
         session: &Session,
-        _: &CallerContext,
+        ctx: &CallerContext,
         params: &Value,
     ) -> Result<Value, CommandError> {
         let Some(live) = session.live() else {
@@ -155,12 +149,20 @@ impl Command for SendTextCommand {
         };
         let parsed = SendText::deserialize(params)
             .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let text_bytes = parsed.text.len() as u64;
+        ctx.check_send_budget(text_bytes)?;
         let (peer_key, peer_addr) = live.resolve_target(&parsed.to)?;
         let transfer_id = live.next_transfer_id();
         let plan = SendPlan::text(&transfer_id, parsed.text)
             .map_err(|e| CommandError::invalid_params(e.to_string()))?;
         let id = live.start_send(peer_key, peer_addr, plan)?;
-        Ok(json!({"transfer": id}))
+        ctx.record_send_bytes(text_bytes);
+        Ok(json!({
+            "transfer": id,
+            "delivered": false,
+            "delivery_state": "in_progress",
+            "target_device": peer_key.fingerprint().short_hex(),
+        }))
     }
 }
 
@@ -239,22 +241,9 @@ impl Command for SendQueueCommand {
                 let len = policy::check_read_file_len(ctx, spec)?;
                 total = total.saturating_add(len);
             }
-            if let Some(budget) = ctx.max_send_bytes
-                && total > budget
-            {
-                return Err(
-                    CommandError::permission_denied("request exceeds the byte budget")
-                        .with_hint("ask the user to raise it with --max-send-bytes"),
-                );
-            }
-            if let Some(session_budget) = ctx.max_session_send_bytes
-                && total > session_budget
-            {
-                return Err(CommandError::permission_denied(
-                    "request exceeds the session byte budget",
-                )
-                .with_hint("start a new session or raise the session budget"));
-            }
+            ctx.check_send_budget(total)?;
+        } else if let Some(text) = &parsed.text {
+            ctx.check_send_budget(text.len() as u64)?;
         }
         Ok(())
     }
@@ -315,6 +304,8 @@ impl Command for SendQueueCommand {
             }
         };
 
+        let planned_bytes = plan.total_bytes();
+        ctx.check_send_budget(planned_bytes)?;
         let summary = live.enqueue_send(
             parsed.to,
             peer_key,
@@ -323,7 +314,14 @@ impl Command for SendQueueCommand {
             plan,
             persist_host_paths,
         )?;
-        serde_json::to_value(summary).map_err(|e| CommandError::internal(e.to_string()))
+        ctx.record_send_bytes(planned_bytes);
+        let mut val =
+            serde_json::to_value(&summary).map_err(|e| CommandError::internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("delivered".to_string(), json!(summary.status == "done"));
+            obj.insert("delivery_state".to_string(), json!(summary.status));
+        }
+        Ok(val)
     }
 }
 

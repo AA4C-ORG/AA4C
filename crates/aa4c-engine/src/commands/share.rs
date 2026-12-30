@@ -59,41 +59,32 @@ impl Command for ShareCreate {
             match (&ctx.read_roots, spec) {
                 (RootScope::Unrestricted, PathSpec::Raw(p)) => raw_paths.push(p.clone()),
                 (RootScope::Granted(_), PathSpec::Rooted { .. }) => {
-                    // 受限上下文下校验已通过句柄沙箱完成；只记录内联文字或在需要时仅允许显式批准路径。
+                    // ADR 0020 边界：受限会话的 --read-root 句柄随会话结束即撤销，
+                    // 不得绕过句柄把路径持久化给常驻分享链接。明确返回可诊断限制。
                     return Err(CommandError::unsupported(
-                        "share.create with granted roots requires materializing or CLI/UI path",
+                        "share.create with file paths is not supported under session-scoped granted roots",
+                    )
+                    .with_hint(
+                        "create a text-only share link in MCP, or ask the user to create a file share link from the AA4C app/CLI",
                     ));
                 }
                 _ => {}
             }
         }
-        if let Some(budget) = ctx.max_send_bytes
-            && total_bytes > budget
-        {
-            return Err(
-                CommandError::permission_denied("request exceeds the byte budget")
-                    .with_hint("ask the user to raise it with --max-send-bytes"),
-            );
-        }
-        if let Some(session_budget) = ctx.max_session_send_bytes
-            && total_bytes > session_budget
-        {
-            return Err(
-                CommandError::permission_denied("request exceeds the session byte budget")
-                    .with_hint("start a new session or raise the session budget"),
-            );
-        }
+        ctx.check_send_budget(total_bytes)?;
 
         let Some(live) = session.live() else {
             return Err(CommandError::unsupported("engine runtime is not started"));
         };
-        live.create_share_link(
+        let res = live.create_share_link(
             raw_paths,
             parsed.text,
             total_bytes,
             parsed.ttl_secs,
             parsed.include_direct_addr,
-        )
+        )?;
+        ctx.record_send_bytes(total_bytes);
+        Ok(res)
     }
 }
 

@@ -54,7 +54,26 @@ impl Command for TransfersShow {
                 parsed.transfer
             )));
         };
-        serde_json::to_value(rec).map_err(|e| CommandError::internal(e.to_string()))
+        let delivered = rec.status == "done";
+        let delivery_evidence = if delivered {
+            Some(json!({
+                "transfer_id": rec.id,
+                "peer_device": rec.peer_device,
+                "direction": rec.direction,
+                "bytes_done": rec.bytes_done,
+                "bytes_total": rec.bytes_total,
+                "verified": true,
+            }))
+        } else {
+            None
+        };
+        let mut val =
+            serde_json::to_value(&rec).map_err(|e| CommandError::internal(e.to_string()))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("delivered".to_string(), json!(delivered));
+            obj.insert("delivery_evidence".to_string(), json!(delivery_evidence));
+        }
+        Ok(val)
     }
 }
 

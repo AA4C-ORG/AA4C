@@ -260,6 +260,7 @@ fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
         "ping" => jsonrpc_ok(id, json!({})),
         "tools/list" => {
             let allow_tunnel = client.allow_tunnel();
+            let allow_share = client.allow_share();
             let descriptors = match client.visible_descriptors() {
                 Ok(d) => d,
                 Err(err) => return Some(jsonrpc_error(id, -32000, &err.message)),
@@ -267,13 +268,28 @@ fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
             let tools: Vec<Value> = descriptors
                 .into_iter()
                 .filter(|d| {
-                    allow_tunnel || !matches!(d.id.as_str(), "tunnel.open" | "tunnel.close")
+                    (allow_tunnel || !matches!(d.id.as_str(), "tunnel.open" | "tunnel.close"))
+                        && (allow_share
+                            || !matches!(d.id.as_str(), "share.create" | "share.revoke"))
                 })
                 .map(|d| {
+                    let description = if d.human_step {
+                        format!(
+                            "{} [Human confirmation required in AA4C app; MCP cannot complete directly]",
+                            d.summary
+                        )
+                    } else {
+                        d.summary
+                    };
                     json!({
                         "name": d.id,
-                        "description": d.summary,
+                        "description": description,
                         "inputSchema": d.params,
+                        "annotations": {
+                            "aa4c_tier": d.tier,
+                            "aa4c_human_step": d.human_step,
+                            "aa4c_callable_directly": !d.human_step,
+                        }
                     })
                 })
                 .collect();
@@ -329,6 +345,11 @@ fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
                         "uri": "aa4c://contacts",
                         "name": "Contacts",
                         "mimeType": "application/json"
+                    },
+                    {
+                        "uri": "aa4c://session",
+                        "name": "Current MCP Session Capability Boundaries",
+                        "mimeType": "application/json"
                     }
                 ]
             }),
@@ -337,10 +358,11 @@ fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {
                 return Some(jsonrpc_error(id, -32602, "resources/read requires `uri`"));
             };
-            let cmd = match uri {
-                "aa4c://status" => "status.show",
-                "aa4c://devices" => "devices.list",
-                "aa4c://contacts" => "contacts.list",
+            let val_res = match uri {
+                "aa4c://status" => client.run("status.show", json!({})),
+                "aa4c://devices" => client.run("devices.list", json!({})),
+                "aa4c://contacts" => client.run("contacts.list", json!({})),
+                "aa4c://session" => client.session_summary(),
                 _ => {
                     return Some(jsonrpc_error(
                         id,
@@ -349,7 +371,7 @@ fn handle_jsonrpc_line(client: &EngineClient, line: &str) -> Option<Value> {
                     ));
                 }
             };
-            match client.run(cmd, json!({})) {
+            match val_res {
                 Ok(val) => {
                     let text = serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string());
                     jsonrpc_ok(
