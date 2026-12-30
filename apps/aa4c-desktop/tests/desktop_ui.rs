@@ -261,3 +261,108 @@ fn desktop_controller_shares_resident_engine_over_local_ipc_without_stopping_hos
     );
     host.shutdown();
 }
+
+#[test]
+fn desktop_p0_04_two_step_preview_and_bidirectional_contact_invite_approval() {
+    use aa4c_desktop::DesktopAction;
+    use std::time::{Duration, Instant};
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let eng_a = Arc::new(
+        Engine::start(EngineOptions::new(dir_a.path()).with_device_name("Alice桌面")).unwrap(),
+    );
+    let eng_b = Arc::new(
+        Engine::start(EngineOptions::new(dir_b.path()).with_device_name("Bob桌面")).unwrap(),
+    );
+
+    let mut ctrl_a = DesktopController::new(Arc::clone(&eng_a));
+    let mut ctrl_b = DesktopController::new(Arc::clone(&eng_b));
+
+    // 1. Alice 生成一次性邀请链接
+    let created = ctrl_a
+        .invoke(DesktopAction::CreateInviteLink, json!({}))
+        .unwrap();
+    let link = created["link"].as_str().unwrap().to_string();
+
+    // 2. Bob 先离线预览邀请链接：展示邀请人名称与 6 位核对码，绝不提前添加联系人
+    ctrl_b.preview_invite_link(&link).unwrap();
+    let preview = ctrl_b
+        .vm
+        .invite_preview
+        .clone()
+        .expect("invite preview populated");
+    assert_eq!(preview.inviter_name, "Alice桌面");
+    assert!(!preview.expired);
+    let expected_digits = preview.safety_digits.clone();
+    assert!(!expected_digits.is_empty());
+    assert!(ctrl_a.vm.contacts.is_empty());
+    assert!(ctrl_b.vm.contacts.is_empty());
+
+    // 取消预览不消耗链接，可再次预览
+    ctrl_b.clear_invite_preview();
+    assert!(ctrl_b.vm.invite_preview.is_none());
+    ctrl_b.preview_invite_link(&link).unwrap();
+
+    // 3. Bob 在后台线程提交添加申请（不阻塞桌面主线程）
+    ctrl_b.submit_previewed_invite_async();
+    assert!(ctrl_b.vm.async_link_busy);
+
+    // 4. Alice 收到待审批联系人邀请并核对核对码完全一致
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut approval_id = None;
+    while Instant::now() < deadline {
+        ctrl_a.poll_events();
+        ctrl_a.refresh_all();
+        if let Some(req) = ctrl_a.vm.pending_contact_requests.first() {
+            assert_eq!(req.safety_digits, expected_digits);
+            approval_id = Some(req.approval_id.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let approval_id = approval_id.expect("Alice UI should display pending contact request");
+    // 同意前双方仍无联系人
+    assert!(ctrl_a.vm.contacts.is_empty());
+    assert!(ctrl_b.vm.contacts.is_empty());
+
+    // 5. Alice 在桌面界面点击同意
+    ctrl_a.approve_contact_request(&approval_id, true).unwrap();
+
+    // 6. Bob 后台任务完成，双方联系人列表更新且包含稳定指纹
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        ctrl_b.poll_events();
+        if !ctrl_b.vm.async_link_busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!ctrl_b.vm.async_link_busy);
+    ctrl_a.refresh_all();
+    ctrl_b.refresh_all();
+    assert_eq!(ctrl_a.vm.contacts.len(), 1);
+    assert_eq!(ctrl_b.vm.contacts.len(), 1);
+    assert!(!ctrl_b.vm.contacts[0].short_id.is_empty());
+
+    // 7. 验证预览一次性分享链接取消不消耗链接
+    let share_res = ctrl_a
+        .invoke(
+            DesktopAction::CreateShareLink,
+            json!({ "text": "preview-only-text" }),
+        )
+        .unwrap();
+    let share_link = share_res["link"].as_str().unwrap().to_string();
+    ctrl_b.preview_share_link(&share_link).unwrap();
+    assert!(ctrl_b.vm.share_preview.is_some());
+    ctrl_b.clear_share_preview();
+    assert!(ctrl_b.vm.share_preview.is_none());
+    // 链接仍处于可取状态
+    let shares = ctrl_a.invoke(DesktopAction::ListShares, json!({})).unwrap();
+    assert_eq!(shares["shares"][0]["state"], "available");
+
+    drop(ctrl_a);
+    drop(ctrl_b);
+    eng_a.shutdown();
+    eng_b.shutdown();
+}

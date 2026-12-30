@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var queueTarget: String = ""
     @State private var queueText: String = ""
     @State private var showScanner: Bool = false
+    @State private var linkPreview: LinkPreviewInfo? = nil
+    @State private var isLinkBusy: Bool = false
 
     var body: some View {
         if let err = model.initError, model.controller == nil {
@@ -150,6 +152,34 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("待确认的联系人邀请") {
+                    let contactReqs = parsedPendingContactInvites()
+                    if contactReqs.isEmpty {
+                        Text("当前没有待审批的联系人邀请。").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(contactReqs, id: \.approvalId) { req in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Text("\(req.peerName)（\(req.peerFingerprint)）申请加你为联系人")
+                                    .font(.headline)
+                                Text("核对码：\(req.safetyDigits)  \(req.safetySymbols)")
+                                    .font(.caption)
+                                    .foregroundStyle(.blue)
+                                HStack {
+                                    Button("同意添加") {
+                                        handleContactInviteDecision(req: req, approve: true)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    Button("拒绝", role: .destructive) {
+                                        handleContactInviteDecision(req: req, approve: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
+                    }
+                }
+
                 Section("待确认的请求") {
                     let pending = parsedPendingInbox()
                     if pending.isEmpty {
@@ -205,9 +235,14 @@ struct ContentView: View {
                     }
                     Button("立即同步全部活跃空间") {
                         guard let controller = model.controller else { return }
-                        let ok = controller.syncActiveSpaces()
-                        model.statusBanner = ok ? "已完成活跃空间同步。" : "部分空间同步失败，请稍后重试。"
-                        model.refreshAllReadOnly()
+                        model.statusBanner = "正在后台同步活跃空间…"
+                        Task.detached {
+                            let ok = controller.syncActiveSpaces()
+                            await MainActor.run {
+                                model.statusBanner = ok ? "已完成活跃空间同步。" : "部分空间同步失败，请稍后重试。"
+                                model.refreshAllReadOnly()
+                            }
+                        }
                     }
                 }
                 Section("已加入空间") {
@@ -231,15 +266,21 @@ struct ContentView: View {
                     TextField("服务名（如 ssh / remote-desktop）", text: $tunnelService)
                     Button("在前台打开端口转发") {
                         guard let controller = model.controller else { return }
-                        do {
-                            let res = try controller.openForegroundTunnel(
-                                device: tunnelDevice.trimmingCharacters(in: .whitespacesAndNewlines),
-                                service: tunnelService.trimmingCharacters(in: .whitespacesAndNewlines)
-                            )
-                            model.statusBanner = "远程转发已打开：\(res)"
-                            model.refreshAllReadOnly()
-                        } catch {
-                            model.statusBanner = "打开转发失败：\(error.localizedDescription)"
+                        let dev = tunnelDevice.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let svc = tunnelService.trimmingCharacters(in: .whitespacesAndNewlines)
+                        model.statusBanner = "正在打开远程端口转发…"
+                        Task.detached {
+                            do {
+                                let res = try controller.openForegroundTunnel(device: dev, service: svc)
+                                await MainActor.run {
+                                    model.statusBanner = "远程转发已打开：\(res)"
+                                    model.refreshAllReadOnly()
+                                }
+                            } catch {
+                                await MainActor.run {
+                                    model.statusBanner = "打开转发失败：\(error.localizedDescription)"
+                                }
+                            }
                         }
                     }
                     Text(model.tunnelsJson)
@@ -248,6 +289,9 @@ struct ContentView: View {
 
                 Section("粘贴邀请链接 / 一次性发送链接") {
                     TextField("https://aa4c.com/i/#... 或 /s/#...", text: $model.incomingLink)
+                        .onChange(of: model.incomingLink) { _ in
+                            linkPreview = nil
+                        }
                     HStack {
                         Button("粘贴链接") {
                             // 仅在用户主动点「粘贴」时读取剪贴板，绝不静默读取（mobile.md）。
@@ -255,21 +299,36 @@ struct ContentView: View {
                                !text.isEmpty
                             {
                                 model.incomingLink = text
-                                model.statusBanner = "已粘贴链接，请核对后点「确认打开」。"
+                                linkPreview = nil
+                                model.statusBanner = "已粘贴链接，请先点「离线预览」核对来源与核对码。"
                             }
                         }
+                        .disabled(isLinkBusy)
                         Spacer()
-                        Button("确认打开") {
-                            guard let controller = model.controller else { return }
-                            do {
-                                let res = try controller.openConfirmedLink(model.incomingLink)
-                                model.statusBanner = "已打开链接：\(res)"
-                                model.refreshAllReadOnly()
-                            } catch {
-                                model.statusBanner = "打开链接失败：\(error.localizedDescription)"
+                        Button("离线预览") {
+                            previewCurrentLink()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(isLinkBusy)
+                    }
+                    if let preview = linkPreview {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(preview.title).font(.headline)
+                            Text(preview.detail).font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Button(isLinkBusy ? "处理中…" : (preview.isShare ? "确认加密取回" : "申请添加（需对方同意）")) {
+                                    confirmPreviewedLink(preview)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(isLinkBusy || preview.expired)
+                                Button("取消", role: .cancel) {
+                                    linkPreview = nil
+                                    model.statusBanner = "已取消，未触发网络传输或消耗链接。"
+                                }
+                                .disabled(isLinkBusy)
                             }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .padding(.vertical, 4)
                     }
                 }
 
@@ -301,6 +360,139 @@ struct ContentView: View {
         let fromDevice: String
         let relation: String
         let summary: String
+    }
+
+    private struct PendingContactInviteItem {
+        let approvalId: String
+        let peerName: String
+        let peerFingerprint: String
+        let safetyDigits: String
+        let safetySymbols: String
+    }
+
+    private struct LinkPreviewInfo {
+        let link: String
+        let isShare: Bool
+        let title: String
+        let detail: String
+        let expired: Bool
+    }
+
+    private func parsedPendingContactInvites() -> [PendingContactInviteItem] {
+        guard let data = model.pendingContactInvitesJson.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let reqs = obj["requests"] as? [[String: Any]]
+        else { return [] }
+        return reqs.compactMap { item in
+            guard let aid = item["approval_id"] as? String, !aid.isEmpty else { return nil }
+            return PendingContactInviteItem(
+                approvalId: aid,
+                peerName: item["peer_name"] as? String ?? "对方设备",
+                peerFingerprint: item["peer_person_fingerprint"] as? String ?? "",
+                safetyDigits: item["safety_digits"] as? String ?? "",
+                safetySymbols: item["safety_symbols"] as? String ?? ""
+            )
+        }
+    }
+
+    private func handleContactInviteDecision(req: PendingContactInviteItem, approve: Bool) {
+        guard let controller = model.controller else { return }
+        let approvalId = req.approvalId
+        let peerName = req.peerName
+        Task.detached {
+            do {
+                _ = try controller.approveContactInvite(approvalId: approvalId, approve: approve)
+                await MainActor.run {
+                    model.statusBanner = approve
+                        ? "已同意添加「\(peerName)」为联系人。"
+                        : "已拒绝「\(peerName)」的联系人邀请。"
+                    model.refreshAllReadOnly()
+                }
+            } catch {
+                await MainActor.run {
+                    model.statusBanner = "审批失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func previewCurrentLink() {
+        guard let controller = model.controller else { return }
+        let trimmed = model.incomingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            model.statusBanner = "请先粘贴链接。"
+            return
+        }
+        let isShare = trimmed.hasPrefix("https://aa4c.com/s/#")
+        do {
+            let raw = try controller.previewLink(trimmed)
+            guard let data = raw.data(using: .utf8),
+                  let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                model.statusBanner = "预览数据格式异常。"
+                return
+            }
+            if isShare {
+                let sender = obj["sender_name"] as? String ?? "发送方"
+                let fp = obj["sender_device_fingerprint"] as? String ?? ""
+                let count = (obj["entries_count"] as? NSNumber)?.intValue ?? 0
+                let bytes = (obj["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+                let expired = (obj["expired"] as? Bool) ?? false
+                linkPreview = LinkPreviewInfo(
+                    link: trimmed,
+                    isShare: true,
+                    title: "一次性取件：来自 \(sender)（\(fp)）",
+                    detail: "预计 \(count) 个文件 · \(bytes) 字节（\(expired ? "已过期" : "未过期")），未消耗链接。",
+                    expired: expired
+                )
+                model.statusBanner = "离线预览完成，请核对后再确认加密取回。"
+            } else {
+                let inviter = obj["inviter_name"] as? String ?? "邀请人"
+                let fp = obj["inviter_fingerprint"] as? String ?? ""
+                let digits = (obj["safety_code"] as? [String: Any])?["digits"] as? String ?? ""
+                let expired = (obj["expired"] as? Bool) ?? false
+                linkPreview = LinkPreviewInfo(
+                    link: trimmed,
+                    isShare: false,
+                    title: "联系人邀请：来自 \(inviter)（\(fp)）",
+                    detail: "核对码：\(digits)（\(expired ? "已过期" : "有效")），申请后需对方点击同意。",
+                    expired: expired
+                )
+                model.statusBanner = "离线预览完成，请核对核对码后再发出申请。"
+            }
+        } catch {
+            model.statusBanner = "预览失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func confirmPreviewedLink(_ preview: LinkPreviewInfo) {
+        guard let controller = model.controller, !isLinkBusy else { return }
+        isLinkBusy = true
+        let link = preview.link
+        let isShare = preview.isShare
+        model.statusBanner = isShare
+            ? "正在后台加密取回内容，请保持页面在前台…"
+            : "已发出申请，正在等待对方点击同意（最长 30 秒）…"
+        Task.detached {
+            do {
+                _ = try controller.openConfirmedLink(link)
+                await MainActor.run {
+                    isLinkBusy = false
+                    linkPreview = nil
+                    model.incomingLink = ""
+                    model.statusBanner = isShare
+                        ? "取件已完成并保存到收件目录。"
+                        : "双方已确认，联系人添加成功。"
+                    model.refreshAllReadOnly()
+                }
+            } catch {
+                await MainActor.run {
+                    isLinkBusy = false
+                    model.statusBanner = "操作未完成：\(error.localizedDescription)"
+                    model.refreshAllReadOnly()
+                }
+            }
+        }
     }
 
     private func parsedPeerOptions() -> [PeerOption] {

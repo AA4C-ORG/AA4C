@@ -101,7 +101,36 @@ public final class Aa4cEngineController: @unchecked Sendable {
         return engine.enterForeground()
     }
 
-    /// 打开邀请链接或一次性发送链接（严格校验完整前缀，绝不靠模糊子串猜测）。
+    /// 离线预览邀请链接或一次性发送链接元数据（绝不联网、绝不消耗链接，P0-04）。
+    public func previewLink(_ rawLink: String) throws -> String {
+        let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("https://aa4c.com/s/#"), trimmed.count > "https://aa4c.com/s/#".count {
+            return try runCommand("share.preview", params: ["link": trimmed], humanPresent: true)
+        }
+        if trimmed.hasPrefix("https://aa4c.com/i/#"), trimmed.count > "https://aa4c.com/i/#".count {
+            return try runCommand("contacts.invite.preview", params: ["link": trimmed], humanPresent: true)
+        }
+        throw MobileError.CommandFailed(
+            code: "invalid_params",
+            detail: "链接必须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头且包含完整片段",
+            hint: "请从原消息完整复制包含 # 及之后内容的网址",
+            retryable: false
+        )
+    }
+
+    /// 邀请方人工批准或拒绝入站联系人邀请申请（`contacts.invite.approve`，P0-04）。
+    public func approveContactInvite(approvalId: String, approve: Bool) throws -> String {
+        try runCommand(
+            "contacts.invite.approve",
+            params: [
+                "approval_id": approvalId,
+                "approve": approve,
+            ],
+            humanPresent: true
+        )
+    }
+
+    /// 打开邀请链接或一次性发送链接（严格校验完整前缀，绝不靠模糊子串猜测；应在用户核对预览后在后台线程调用）。
     public func openConfirmedLink(_ rawLink: String) throws -> String {
         let trimmed = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("https://aa4c.com/s/#"), trimmed.count > "https://aa4c.com/s/#".count {

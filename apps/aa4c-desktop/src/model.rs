@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{self, Receiver, Sender};
 
 use aa4c_engine::{CallerContext, Engine, EngineClient};
 use aa4c_types::{CommandError, Event};
@@ -190,6 +190,42 @@ pub struct SpaceCardVm {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingContactRequestVm {
+    pub approval_id: String,
+    pub invite_id: String,
+    pub peer_person_fingerprint: String,
+    pub peer_name: String,
+    pub safety_digits: String,
+    pub safety_symbols: String,
+    pub received_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvitePreviewVm {
+    pub link: String,
+    pub inviter_name: String,
+    pub inviter_fingerprint: String,
+    pub expires_at: u64,
+    pub expired: bool,
+    pub has_relay_voucher: bool,
+    pub safety_digits: String,
+    pub safety_symbols: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharePreviewVm {
+    pub link: String,
+    pub sender_name: String,
+    pub sender_device_fingerprint: String,
+    pub entries_count: u64,
+    pub total_bytes: u64,
+    pub expires_at: u64,
+    pub expired: bool,
+    pub has_relay_voucher: bool,
+    pub notice: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingSpaceInviteVm {
     pub space_id: String,
     pub space_name: String,
@@ -218,6 +254,7 @@ pub struct DesktopViewModel {
     pub contacts: Vec<ContactCardVm>,
     pub nearby: Vec<NearbyCardVm>,
     pub pending_inbox: Vec<PendingInboxVm>,
+    pub pending_contact_requests: Vec<PendingContactRequestVm>,
     pub received_inbox: Vec<ReceivedInboxVm>,
     pub transfers: Vec<TransferVm>,
     pub services: Vec<ServiceVm>,
@@ -233,6 +270,9 @@ pub struct DesktopViewModel {
     pub draft_device_name: String,
     pub draft_invite_link_input: String,
     pub draft_share_link_input: String,
+    pub invite_preview: Option<InvitePreviewVm>,
+    pub share_preview: Option<SharePreviewVm>,
+    pub async_link_busy: bool,
     pub draft_service_name: String,
     pub draft_service_addr: String,
     pub draft_space_name: String,
@@ -261,6 +301,7 @@ impl Default for DesktopViewModel {
             contacts: Vec::new(),
             nearby: Vec::new(),
             pending_inbox: Vec::new(),
+            pending_contact_requests: Vec::new(),
             received_inbox: Vec::new(),
             transfers: Vec::new(),
             services: Vec::new(),
@@ -276,6 +317,9 @@ impl Default for DesktopViewModel {
             draft_device_name: String::new(),
             draft_invite_link_input: String::new(),
             draft_share_link_input: String::new(),
+            invite_preview: None,
+            share_preview: None,
+            async_link_busy: false,
             draft_service_name: "ssh".to_string(),
             draft_service_addr: "127.0.0.1:22".to_string(),
             draft_space_name: String::new(),
@@ -291,10 +335,17 @@ impl Default for DesktopViewModel {
     }
 }
 
+enum AsyncLinkResult {
+    InviteAccepted(Result<Value, CommandError>),
+    ShareAccepted(Result<Value, CommandError>),
+}
+
 /// 桌面外壳控制器：持有统一引擎客户端（本地宿主或 IPC 远程连接）、事件订阅与视图模型，所有业务操作一律走命令注册表。
 pub struct DesktopController {
     client: Arc<EngineClient>,
     events_rx: Receiver<Event>,
+    async_tx: Sender<AsyncLinkResult>,
+    async_rx: Receiver<AsyncLinkResult>,
     pub vm: DesktopViewModel,
 }
 
@@ -316,12 +367,15 @@ impl DesktopController {
 
     pub fn from_client(client: Arc<EngineClient>) -> Self {
         let events_rx = client.subscribe().unwrap_or_else(|_| {
-            let (_tx, rx) = std::sync::mpsc::channel();
+            let (_tx, rx) = mpsc::channel();
             rx
         });
+        let (async_tx, async_rx) = mpsc::channel();
         let mut controller = Self {
             client,
             events_rx,
+            async_tx,
+            async_rx,
             vm: DesktopViewModel::default(),
         };
         controller.refresh_all();
@@ -343,12 +397,111 @@ impl DesktopController {
         res
     }
 
-    /// 从引擎事件流拉取异步通知（收到请求、传输完成、传输失败、中转状态变化）。
+    /// 从引擎事件流与后台链接任务拉取异步通知（收到请求、联系人审批、传输完成/失败、链接取件完成）。
     pub fn poll_events(&mut self) -> bool {
         let mut changed = false;
+        while let Ok(res) = self.async_rx.try_recv() {
+            changed = true;
+            self.vm.async_link_busy = false;
+            match res {
+                AsyncLinkResult::InviteAccepted(Ok(val)) => {
+                    self.vm.draft_invite_link_input.clear();
+                    self.vm.invite_preview = None;
+                    let digits = val
+                        .get("safety_code")
+                        .and_then(|s| s.get("digits"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Success,
+                        title: "双方已确认，联系人添加成功".to_string(),
+                        detail: format!("核对码：{digits}"),
+                        suggestion: Some("不确定对方身份时，请打个电话核对核对码".to_string()),
+                    });
+                }
+                AsyncLinkResult::InviteAccepted(Err(err)) => {
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Error,
+                        title: "联系人邀请未完成".to_string(),
+                        detail: err.message,
+                        suggestion: err.hint,
+                    });
+                }
+                AsyncLinkResult::ShareAccepted(Ok(_val)) => {
+                    self.vm.draft_share_link_input.clear();
+                    self.vm.share_preview = None;
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Success,
+                        title: "取件已完成".to_string(),
+                        detail: "内容已通过预览清单一比对并保存到收件目录，未建立联系人关系。"
+                            .to_string(),
+                        suggestion: None,
+                    });
+                }
+                AsyncLinkResult::ShareAccepted(Err(err)) => {
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Error,
+                        title: "取件未完成".to_string(),
+                        detail: err.message,
+                        suggestion: err.hint,
+                    });
+                }
+            }
+        }
         while let Ok(ev) = self.events_rx.try_recv() {
             changed = true;
             match ev.kind.as_str() {
+                "contact.request" => {
+                    let peer_name = ev
+                        .data
+                        .get("peer_name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("对方设备");
+                    let digits = ev
+                        .data
+                        .get("safety_code")
+                        .and_then(|s| s.get("digits"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    self.push_notification(
+                        "收到联系人邀请申请",
+                        format!(
+                            "来自「{peer_name}」（核对码 {digits}），请在「收到的」页面核对并同意或拒绝。"
+                        ),
+                        &ev.kind,
+                    );
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Info,
+                        title: format!("收到「{peer_name}」的联系人邀请申请"),
+                        detail: format!("核对码：{digits}（请在「收到的」页面确认同意或拒绝）"),
+                        suggestion: Some("核对一致后再同意添加，防止陌生人冒领链接".to_string()),
+                    });
+                }
+                "send.queue_needs_reconfirm" => {
+                    let reason = ev
+                        .data
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("源文件在排队后发生变化");
+                    self.push_notification(
+                        "待发文件已变更，已暂停发送",
+                        reason.to_string(),
+                        &ev.kind,
+                    );
+                    self.vm.banner = Some(FeedbackBanner {
+                        kind: BannerKind::Warning,
+                        title: "待发文件在确认后发生变化，已停止发送".to_string(),
+                        detail: reason.to_string(),
+                        suggestion: Some("请检查文件内容无误后重新发起发送".to_string()),
+                    });
+                }
+                "share.finalize_failed" => {
+                    self.push_notification(
+                        "一次性取件已交付但核销记录待确认",
+                        "文件已发往对端，已锁定链接防止重复取件，请检查磁盘空间。".to_string(),
+                        &ev.kind,
+                    );
+                }
                 "inbox.request" => {
                     let from = ev
                         .data
@@ -568,6 +721,26 @@ impl DesktopController {
                     })
                     .collect();
             }
+        }
+
+        // P0-04：无论界面是否错过 `contact.request` 事件，刷新时都通过 `contacts.invite.pending` 补查。
+        if let Ok(val) = self.client.run(
+            DesktopAction::ListPendingContactRequests.command_id(),
+            json!({}),
+        ) && let Some(arr) = val.get("requests").and_then(Value::as_array)
+        {
+            self.vm.pending_contact_requests = arr
+                .iter()
+                .map(|r| PendingContactRequestVm {
+                    approval_id: str_field(r, "approval_id"),
+                    invite_id: str_field(r, "invite_id"),
+                    peer_person_fingerprint: str_field(r, "peer_person_fingerprint"),
+                    peer_name: str_field(r, "peer_name"),
+                    safety_digits: str_field(r, "safety_digits"),
+                    safety_symbols: str_field(r, "safety_symbols"),
+                    received_at: r.get("received_at").and_then(Value::as_u64).unwrap_or(0),
+                })
+                .collect();
         }
 
         if let Ok(val) = self
@@ -868,6 +1041,197 @@ impl DesktopController {
             });
             self.refresh_all();
         }
+    }
+
+    /// P0-04：离线预览邀请链接元数据与核对码（不发起任何网络连接、不消耗链接）。
+    pub fn preview_invite_link(&mut self, raw_link: &str) -> Result<(), CommandError> {
+        let link = raw_link.trim().to_string();
+        if link.is_empty() {
+            return Err(CommandError::invalid_params("请先粘贴邀请链接"));
+        }
+        let val = self.invoke(DesktopAction::PreviewInviteLink, json!({ "link": link }))?;
+        let safety_digits = val
+            .get("safety_code")
+            .and_then(|s| s.get("digits"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let safety_symbols = val
+            .get("safety_code")
+            .and_then(|s| s.get("symbols"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        self.vm.invite_preview = Some(InvitePreviewVm {
+            link,
+            inviter_name: str_field(&val, "inviter_name"),
+            inviter_fingerprint: str_field(&val, "inviter_fingerprint"),
+            expires_at: val.get("expires_at").and_then(Value::as_u64).unwrap_or(0),
+            expired: val.get("expired").and_then(Value::as_bool).unwrap_or(false),
+            has_relay_voucher: val
+                .get("has_relay_voucher")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            safety_digits,
+            safety_symbols,
+        });
+        Ok(())
+    }
+
+    pub fn clear_invite_preview(&mut self) {
+        self.vm.invite_preview = None;
+    }
+
+    /// P0-04：用户核对预览无误后，在后台线程发起 `contacts.invite.accept`（不冻结桌面 UI）。
+    pub fn submit_previewed_invite_async(&mut self) {
+        if self.vm.async_link_busy {
+            return;
+        }
+        let Some(preview) = self.vm.invite_preview.clone() else {
+            return;
+        };
+        if preview.expired {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Warning,
+                title: "邀请链接已过期".to_string(),
+                detail: "请让对方重新生成新的邀请链接。".to_string(),
+                suggestion: None,
+            });
+            return;
+        }
+        self.vm.async_link_busy = true;
+        self.vm.banner = Some(FeedbackBanner {
+            kind: BannerKind::Info,
+            title: format!("已向「{}」发出联系人申请", preview.inviter_name),
+            detail: format!(
+                "核对码：{}。正在等待对方在「收到的」页面点击同意（最长 30 秒），窗口仍可正常操作。",
+                preview.safety_digits
+            ),
+            suggestion: None,
+        });
+        let client = Arc::clone(&self.client);
+        let tx = self.async_tx.clone();
+        let link = preview.link;
+        std::thread::spawn(move || {
+            let res = client.run(
+                DesktopAction::AcceptInviteLink.command_id(),
+                json!({ "link": link }),
+            );
+            let _ = tx.send(AsyncLinkResult::InviteAccepted(res));
+        });
+    }
+
+    /// P0-04：邀请方人工决定批准或拒绝入站联系人邀请申请（走 UI 人在场上下文）。
+    pub fn approve_contact_request(
+        &mut self,
+        approval_id: &str,
+        approve: bool,
+    ) -> Result<Value, CommandError> {
+        let res = self.invoke(
+            DesktopAction::ApproveContactInvite,
+            json!({
+                "approval_id": approval_id,
+                "approve": approve,
+            }),
+        );
+        if res.is_ok() {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: if approve {
+                    BannerKind::Success
+                } else {
+                    BannerKind::Info
+                },
+                title: if approve {
+                    "已同意对方成为联系人".to_string()
+                } else {
+                    "已拒绝该联系人邀请".to_string()
+                },
+                detail: if approve {
+                    "双方联系人列表已更新。".to_string()
+                } else {
+                    "未建立任何联系人关系。".to_string()
+                },
+                suggestion: None,
+            });
+            self.refresh_all();
+        }
+        res
+    }
+
+    /// P0-04：离线预览一次性取件链接（发送人、设备指纹、条目数、总字节数与期限，不触发传输不消耗链接）。
+    pub fn preview_share_link(&mut self, raw_link: &str) -> Result<(), CommandError> {
+        let link = raw_link.trim().to_string();
+        if link.is_empty() {
+            return Err(CommandError::invalid_params("请先粘贴一次性取件链接"));
+        }
+        let val = self.invoke(DesktopAction::PreviewShareLink, json!({ "link": link }))?;
+        self.vm.share_preview = Some(SharePreviewVm {
+            link,
+            sender_name: str_field(&val, "sender_name"),
+            sender_device_fingerprint: str_field(&val, "sender_device_fingerprint"),
+            entries_count: val
+                .get("entries_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            total_bytes: val.get("total_bytes").and_then(Value::as_u64).unwrap_or(0),
+            expires_at: val.get("expires_at").and_then(Value::as_u64).unwrap_or(0),
+            expired: val.get("expired").and_then(Value::as_bool).unwrap_or(false),
+            has_relay_voucher: val
+                .get("has_relay_voucher")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            notice: str_field(&val, "notice"),
+        });
+        Ok(())
+    }
+
+    pub fn clear_share_preview(&mut self) {
+        self.vm.share_preview = None;
+    }
+
+    /// P0-04：用户核对预览后，在后台线程发起 `share.accept`（不冻结桌面 UI）。
+    pub fn submit_previewed_share_async(&mut self) {
+        if self.vm.async_link_busy {
+            return;
+        }
+        let Some(preview) = self.vm.share_preview.clone() else {
+            return;
+        };
+        if preview.expired {
+            self.vm.banner = Some(FeedbackBanner {
+                kind: BannerKind::Warning,
+                title: "一次性取件链接已过期".to_string(),
+                detail: "请让发送方重新生成取件链接。".to_string(),
+                suggestion: None,
+            });
+            return;
+        }
+        self.vm.async_link_busy = true;
+        self.vm.banner = Some(FeedbackBanner {
+            kind: BannerKind::Info,
+            title: format!("正在从「{}」加密取回内容", preview.sender_name),
+            detail: format!(
+                "共 {} 个文件（{}），接收前会再次核对清单。",
+                preview.entries_count,
+                format_bytes_human(preview.total_bytes)
+            ),
+            suggestion: None,
+        });
+        let client = Arc::clone(&self.client);
+        let tx = self.async_tx.clone();
+        let link = preview.link;
+        std::thread::spawn(move || {
+            let res = client.run(
+                DesktopAction::AcceptShareLink.command_id(),
+                json!({ "link": link }),
+            );
+            let _ = tx.send(AsyncLinkResult::ShareAccepted(res));
+        });
     }
 
     pub fn open_service_shortcut(&mut self, device_name: &str, service_name: &str) {

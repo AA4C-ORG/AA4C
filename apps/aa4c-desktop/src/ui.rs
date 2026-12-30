@@ -209,7 +209,8 @@ impl DesktopApp {
                 });
 
                 ui.add_space(18.0);
-                let pending_count = self.controller.vm.pending_inbox.len();
+                let pending_count = self.controller.vm.pending_inbox.len()
+                    + self.controller.vm.pending_contact_requests.len();
                 for page in [
                     NavPage::Home,
                     NavPage::Inbox,
@@ -607,24 +608,24 @@ impl DesktopApp {
                                             .strong()
                                             .color(TEXT_PRIMARY),
                                     );
-                                    let mut tags = Vec::new();
+                                    let mut tags = vec![format!("编号：{}", c.short_id)];
                                     if c.auto_accept {
-                                        tags.push("免确认接收");
+                                        tags.push("免确认接收".to_string());
                                     }
                                     if c.allow_social_relay {
-                                        tags.push("已开启社交中转");
+                                        tags.push("已开启社交中转".to_string());
                                     }
-                                    let desc = if tags.is_empty() {
-                                        format!("编号：{}", c.short_id)
-                                    } else {
-                                        tags.join(" · ")
-                                    };
-                                    ui.label(RichText::new(desc).size(11.5).color(TEXT_MUTED));
+                                    ui.label(
+                                        RichText::new(tags.join(" · "))
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    );
                                 });
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ui.button("选为接收人").clicked() {
+                                        // 始终以稳定身份编号（person_fingerprint）作为发送目标，备注仅用于展示（P0-03）。
                                         self.controller.vm.selected_target = Some(SendTarget {
-                                            target_id: c.remark.clone(),
+                                            target_id: c.short_id.clone(),
                                             display_name: c.remark.clone(),
                                             category_zh: "联系人".to_string(),
                                         });
@@ -778,6 +779,69 @@ impl DesktopApp {
     }
 
     fn render_inbox_page(&mut self, ui: &mut Ui) {
+        let pending_contacts = self.controller.vm.pending_contact_requests.clone();
+        if !pending_contacts.is_empty() {
+            section_header(
+                ui,
+                "待确认的联系人邀请",
+                "有人使用了你生成的邀请链接，请核对对方身份与核对码后再决定是否添加",
+            );
+            for req in pending_contacts {
+                card_frame(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}（{}）申请加你为联系人",
+                                        req.peer_name, req.peer_person_fingerprint
+                                    ))
+                                    .size(14.5)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                                );
+                                badge(ui, "待你审批", BADGE_AMBER_BG, BADGE_AMBER_FG);
+                            });
+                            ui.label(
+                                RichText::new(format!(
+                                    "核对码：{}   {}",
+                                    req.safety_digits, req.safety_symbols
+                                ))
+                                .size(13.0)
+                                .strong()
+                                .color(ACCENT_BLUE),
+                            );
+                            ui.label(
+                                RichText::new(
+                                    "仅在你确认对方身份无误后再点同意；拒绝不会添加联系人。",
+                                )
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("拒绝").clicked() {
+                                let _ = self
+                                    .controller
+                                    .approve_contact_request(&req.approval_id, false);
+                            }
+                            let ok_btn = Button::new(
+                                RichText::new("同意添加").strong().color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE);
+                            if ui.add(ok_btn).clicked() {
+                                let _ = self
+                                    .controller
+                                    .approve_contact_request(&req.approval_id, true);
+                            }
+                        });
+                    });
+                });
+                ui.add_space(8.0);
+            }
+            ui.add_space(10.0);
+        }
+
         section_header(
             ui,
             "待确认的请求",
@@ -1301,34 +1365,84 @@ impl DesktopApp {
                         .desired_width(360.0)
                         .hint_text("粘贴好友发来的邀请链接 https://aa4c.com/i/#…"),
                 );
-                if ui.button("接受邀请").clicked() {
-                    let link = self
-                        .controller
-                        .vm
-                        .draft_invite_link_input
-                        .trim()
-                        .to_string();
-                    if !link.is_empty()
-                        && let Ok(val) = self
-                            .controller
-                            .invoke(DesktopAction::AcceptInviteLink, json!({ "link": link }))
-                    {
-                        self.controller.vm.draft_invite_link_input.clear();
-                        let digits = val
-                            .get("safety_code")
-                            .and_then(|s| s.get("digits"))
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("");
-                        self.controller.vm.banner = Some(crate::model::FeedbackBanner {
-                            kind: BannerKind::Success,
-                            title: "已添加为联系人".to_string(),
-                            detail: format!("核对码：{digits}"),
-                            suggestion: Some("不确定对方身份时，请打个电话核对核对码".to_string()),
-                        });
-                        self.controller.refresh_all();
-                    }
+                if ui
+                    .add_enabled(
+                        !self.controller.vm.async_link_busy,
+                        Button::new("离线预览邀请"),
+                    )
+                    .clicked()
+                {
+                    let link = self.controller.vm.draft_invite_link_input.clone();
+                    let _ = self.controller.preview_invite_link(&link);
                 }
             });
+            if let Some(preview) = self.controller.vm.invite_preview.clone() {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "邀请人：{}（指纹 {}）",
+                                preview.inviter_name, preview.inviter_fingerprint
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "核对码：{}   {}",
+                                preview.safety_digits, preview.safety_symbols
+                            ))
+                            .size(12.5)
+                            .strong()
+                            .color(ACCENT_BLUE),
+                        );
+                        let status_line = if preview.expired {
+                            "状态：已过期（无法提交）"
+                        } else if preview.has_relay_voucher {
+                            "状态：有效 · 含自建中转担保"
+                        } else {
+                            "状态：有效 · 仅直连"
+                        };
+                        ui.label(RichText::new(status_line).size(11.5).color(TEXT_MUTED));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let send_btn = Button::new(
+                                RichText::new(if self.controller.vm.async_link_busy {
+                                    "等待对方确认中…"
+                                } else {
+                                    "申请添加（需对方同意）"
+                                })
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE);
+                            if ui
+                                .add_enabled(
+                                    !preview.expired && !self.controller.vm.async_link_busy,
+                                    send_btn,
+                                )
+                                .clicked()
+                            {
+                                self.controller.submit_previewed_invite_async();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.controller.vm.async_link_busy,
+                                    Button::new("取消"),
+                                )
+                                .clicked()
+                            {
+                                self.controller.clear_invite_preview();
+                            }
+                        });
+                    });
+            }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.add(
@@ -1336,25 +1450,82 @@ impl DesktopApp {
                         .desired_width(360.0)
                         .hint_text("粘贴一次性取件链接 https://aa4c.com/s/#…"),
                 );
-                if ui.button("打开链接取件").clicked() {
-                    let link = self.controller.vm.draft_share_link_input.trim().to_string();
-                    if !link.is_empty()
-                        && self
-                            .controller
-                            .invoke(DesktopAction::AcceptShareLink, json!({ "link": link }))
-                            .is_ok()
-                    {
-                        self.controller.vm.draft_share_link_input.clear();
-                        self.controller.vm.banner = Some(crate::model::FeedbackBanner {
-                            kind: BannerKind::Success,
-                            title: "取件已完成".to_string(),
-                            detail: "内容已保存到收件目录，未建立联系人关系。".to_string(),
-                            suggestion: None,
-                        });
-                        self.controller.refresh_all();
-                    }
+                if ui
+                    .add_enabled(
+                        !self.controller.vm.async_link_busy,
+                        Button::new("离线预览取件"),
+                    )
+                    .clicked()
+                {
+                    let link = self.controller.vm.draft_share_link_input.clone();
+                    let _ = self.controller.preview_share_link(&link);
                 }
             });
+            if let Some(preview) = self.controller.vm.share_preview.clone() {
+                ui.add_space(6.0);
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "发送设备：{}（指纹 {}）",
+                                preview.sender_name, preview.sender_device_fingerprint
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "预计内容：{} 个文件 · 共 {}（{}）",
+                                preview.entries_count,
+                                format_bytes_human(preview.total_bytes),
+                                if preview.expired {
+                                    "已过期"
+                                } else {
+                                    "未过期"
+                                }
+                            ))
+                            .size(12.5)
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.label(RichText::new(&preview.notice).size(11.5).color(TEXT_MUTED));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let take_btn = Button::new(
+                                RichText::new(if self.controller.vm.async_link_busy {
+                                    "正在加密取回…"
+                                } else {
+                                    "确认加密取回"
+                                })
+                                .strong()
+                                .color(Color32::WHITE),
+                            )
+                            .fill(ACCENT_BLUE);
+                            if ui
+                                .add_enabled(
+                                    !preview.expired && !self.controller.vm.async_link_busy,
+                                    take_btn,
+                                )
+                                .clicked()
+                            {
+                                self.controller.submit_previewed_share_async();
+                            }
+                            if ui
+                                .add_enabled(
+                                    !self.controller.vm.async_link_busy,
+                                    Button::new("取消"),
+                                )
+                                .clicked()
+                            {
+                                self.controller.clear_share_preview();
+                            }
+                        });
+                    });
+            }
         });
 
         ui.add_space(12.0);
