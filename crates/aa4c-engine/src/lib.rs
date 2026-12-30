@@ -4,6 +4,7 @@
 
 mod commands;
 mod context;
+mod device_join;
 mod discovery;
 mod engine;
 mod events;

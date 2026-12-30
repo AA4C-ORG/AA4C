@@ -28,6 +28,10 @@ impl Command for StatusShow {
             .into_iter()
             .filter(|q| q.status == "waiting_peer" || q.status == "delivering")
             .count();
+        let legacy_status = aa4c_state::inspect_legacy_data_migration(
+            &live.data_dir,
+            &aa4c_state::legacy_temp_data_dir(),
+        );
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "running": true,
@@ -42,6 +46,7 @@ impl Command for StatusShow {
             "pending_inbox_count": pending.len(),
             "received_count": history.len(),
             "queued_send_count": queued_waiting,
+            "legacy_data_migration": legacy_status,
         }))
     }
 }
@@ -104,6 +109,42 @@ impl Command for MeRecoveryExport {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryRestoreParams {
+    recovery_code: String,
+    #[serde(default)]
+    go_offline: bool,
+    #[serde(default)]
+    previous_epoch_chain: Option<Vec<aa4c_id::PrimaryEpoch>>,
+}
+
+struct MeRecoveryRestore(CommandDescriptor);
+
+impl Command for MeRecoveryRestore {
+    fn descriptor(&self) -> &CommandDescriptor {
+        &self.0
+    }
+
+    fn run(
+        &self,
+        session: &Session,
+        _: &CallerContext,
+        params: &Value,
+    ) -> Result<Value, CommandError> {
+        let parsed = RecoveryRestoreParams::deserialize(params)
+            .map_err(|e| CommandError::invalid_params(e.to_string()))?;
+        let Some(live) = session.live() else {
+            return Err(CommandError::unsupported("engine runtime is not started"));
+        };
+        live.restore_from_recovery_code(
+            &parsed.recovery_code,
+            parsed.go_offline,
+            parsed.previous_epoch_chain,
+        )
+    }
+}
+
 pub(super) fn register(engine: &mut Engine) {
     engine.register(Box::new(StatusShow(describe(
         "status.show",
@@ -147,4 +188,25 @@ pub(super) fn register(engine: &mut Engine) {
     recovery.human_step = true;
     recovery.idempotent = false;
     engine.register(Box::new(MeRecoveryExport(recovery)));
+
+    let mut restore = describe(
+        "me.recovery.restore",
+        "Restore identity root control on a new device using an offline recovery code (human only).",
+        Tier::Trust,
+        json!({
+            "type": "object",
+            "required": ["recovery_code"],
+            "additionalProperties": false,
+            "properties": {
+                "recovery_code": {"type": "string"},
+                "go_offline": {"type": "boolean"},
+                "previous_epoch_chain": {"type": "array"}
+            }
+        }),
+        json!({"type": "object", "required": ["restored", "person_fingerprint", "device_fingerprint", "role"]}),
+    );
+    restore.effects = vec![Effect::Trust, Effect::LocalWrite];
+    restore.human_step = true;
+    restore.idempotent = false;
+    engine.register(Box::new(MeRecoveryRestore(restore)));
 }

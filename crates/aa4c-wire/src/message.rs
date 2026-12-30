@@ -453,6 +453,46 @@ pub struct SpaceFetchAck {
     pub reason: Option<String>,
 }
 
+/// 新设备加入「我的设备」请求：`device.join.offer`（由已有主设备连向新设备出示加入口令并下发证书与清单）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceJoinOffer {
+    pub token: String,
+    pub person: String,
+    pub inviter_name: String,
+    #[serde(default)]
+    pub epoch_chain: Vec<Value>,
+    pub device_cert: Value,
+    #[serde(default)]
+    pub known_devices: Vec<Value>,
+    #[serde(default)]
+    pub contacts: Vec<Value>,
+    #[serde(default)]
+    pub revocations: Vec<Value>,
+}
+
+/// 新设备对入组请求的人工确认应答：`device.join.ack`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceJoinAck {
+    pub accepted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// 主设备向我的其他设备同步新版主设备清单、吊销列表与新加入设备摘要：`identity.sync`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IdentitySync {
+    #[serde(default)]
+    pub epoch_chain: Vec<Value>,
+    #[serde(default)]
+    pub revocations: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_device: Option<Value>,
+}
+
 /// 线路控制消息枚举。
 #[derive(Debug, Clone, PartialEq)]
 pub enum WireMessage {
@@ -490,6 +530,9 @@ pub enum WireMessage {
     SpaceIndex(SpaceIndex),
     SpaceFetch(SpaceFetch),
     SpaceFetchAck(SpaceFetchAck),
+    DeviceJoinOffer(DeviceJoinOffer),
+    DeviceJoinAck(DeviceJoinAck),
+    IdentitySync(IdentitySync),
     /// 向前兼容的未知消息类型；接收方应回复 `WireMessage::unsupported_for(&msg_type)`。
     Unknown {
         msg_type: String,
@@ -534,6 +577,9 @@ impl WireMessage {
             Self::SpaceIndex(_) => "space.index",
             Self::SpaceFetch(_) => "space.fetch",
             Self::SpaceFetchAck(_) => "space.fetch.ack",
+            Self::DeviceJoinOffer(_) => "device.join.offer",
+            Self::DeviceJoinAck(_) => "device.join.ack",
+            Self::IdentitySync(_) => "identity.sync",
             Self::Unknown { msg_type, .. } => msg_type.as_str(),
         }
     }
@@ -598,6 +644,9 @@ impl WireMessage {
             "space.index" => Ok(Self::SpaceIndex(de(value)?)),
             "space.fetch" => Ok(Self::SpaceFetch(de(value)?)),
             "space.fetch.ack" => Ok(Self::SpaceFetchAck(de(value)?)),
+            "device.join.offer" => Ok(Self::DeviceJoinOffer(de(value)?)),
+            "device.join.ack" => Ok(Self::DeviceJoinAck(de(value)?)),
+            "identity.sync" => Ok(Self::IdentitySync(de(value)?)),
             other => Ok(Self::Unknown {
                 msg_type: other.to_string(),
                 raw: value,
@@ -922,6 +971,42 @@ impl WireMessage {
                     validate_reason_text(reason, MAX_REASON_LEN, "space.fetch.ack.reason")?;
                 }
             }
+            Self::DeviceJoinOffer(offer) => {
+                validate_identifier(&offer.token, MAX_TOKEN_LEN, "device.join.offer.token")?;
+                validate_hex_digest_32(&offer.person, "device.join.offer.person")?;
+                validate_reason_text(
+                    &offer.inviter_name,
+                    MAX_REASON_LEN,
+                    "device.join.offer.inviter_name",
+                )?;
+                if offer.epoch_chain.is_empty() || offer.epoch_chain.len() > 256 {
+                    return Err(WireError::InvalidField(
+                        "device.join.offer.epoch_chain length",
+                    ));
+                }
+                if offer.known_devices.len() > 256
+                    || offer.contacts.len() > 1024
+                    || offer.revocations.len() > 1024
+                {
+                    return Err(WireError::InvalidField("device.join.offer list limit"));
+                }
+            }
+            Self::DeviceJoinAck(ack) => {
+                if let Some(name) = &ack.device_name {
+                    validate_reason_text(name, MAX_REASON_LEN, "device.join.ack.device_name")?;
+                }
+                if let Some(platform) = &ack.platform {
+                    validate_identifier(platform, MAX_ID_LEN, "device.join.ack.platform")?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "device.join.ack.reason")?;
+                }
+            }
+            Self::IdentitySync(sync) => {
+                if sync.epoch_chain.len() > 256 || sync.revocations.len() > 1024 {
+                    return Err(WireError::InvalidField("identity.sync list limit"));
+                }
+            }
             Self::Unknown { msg_type, raw } => {
                 if msg_type.is_empty() || msg_type.len() > MAX_ID_LEN {
                     return Err(WireError::InvalidField("unknown message type length"));
@@ -972,6 +1057,9 @@ impl Serialize for WireMessage {
             Self::SpaceIndex(v) => to_object(v)?,
             Self::SpaceFetch(v) => to_object(v)?,
             Self::SpaceFetchAck(v) => to_object(v)?,
+            Self::DeviceJoinOffer(v) => to_object(v)?,
+            Self::DeviceJoinAck(v) => to_object(v)?,
+            Self::IdentitySync(v) => to_object(v)?,
             Self::Unknown { raw, .. } => {
                 return raw.serialize(serializer);
             }

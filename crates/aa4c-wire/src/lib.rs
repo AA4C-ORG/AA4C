@@ -14,13 +14,13 @@ pub use frame::{
 };
 pub use message::{
     ALPN, AddrKind, AddrUpdate, Cancel, CmdCall, CmdResult, ContactInvite, ContactInviteAck,
-    EntryKind, FileAck, FileBegin, FileEnd, Hello, MAX_INLINE_TEXT_BYTES, MAX_SEND_ENTRIES,
-    NegotiatedSession, ObservedAddr, PROTO_VERSION, PeersSync, RESUME_BLOCK_BYTES,
-    RelayCircuitReady, RelayLookup, RelayLookupResult, RelayOpenCircuit, RelayPunch, RelayPunchAck,
-    RelayRegister, RelayRegisterAck, RelayVoucherAck, RelayVoucherRegister, ResumeOffset,
-    SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem, ShareRedeemAck, SpaceFetch,
-    SpaceFetchAck, SpaceIndex, SpaceInvite, SpaceInviteAck, TunnelOk, TunnelOpen, WireErrorMessage,
-    WireMessage, align_resume_offset, negotiate_hello,
+    DeviceJoinAck, DeviceJoinOffer, EntryKind, FileAck, FileBegin, FileEnd, Hello, IdentitySync,
+    MAX_INLINE_TEXT_BYTES, MAX_SEND_ENTRIES, NegotiatedSession, ObservedAddr, PROTO_VERSION,
+    PeersSync, RESUME_BLOCK_BYTES, RelayCircuitReady, RelayLookup, RelayLookupResult,
+    RelayOpenCircuit, RelayPunch, RelayPunchAck, RelayRegister, RelayRegisterAck, RelayVoucherAck,
+    RelayVoucherRegister, ResumeOffset, SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem,
+    ShareRedeemAck, SpaceFetch, SpaceFetchAck, SpaceIndex, SpaceInvite, SpaceInviteAck, TunnelOk,
+    TunnelOpen, WireErrorMessage, WireMessage, align_resume_offset, negotiate_hello,
 };
 pub use path::{
     MAX_PATH_COMPONENT_BYTES, MAX_PATH_DEPTH, MAX_REL_PATH_BYTES, validate_relative_path,

@@ -226,7 +226,7 @@ fn parse_public_host_port(public_addr: &str) -> Option<(String, Option<u16>)> {
 }
 
 /// 解析 `SocketAddr` 或 `host:port`（支持 DDNS 域名）。
-fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
+pub(crate) fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
     if let Ok(sock) = raw.parse::<SocketAddr>() {
         return Some(sock);
     }
@@ -1086,7 +1086,7 @@ impl LiveRuntime {
     }
 
     /// 登记一张一次性链接担保许可到可用的中转站（若有），返回 `(control_addr, tcp_addr, relay_device_hex)`。
-    fn register_voucher_if_relay_available(
+    pub(crate) fn register_voucher_if_relay_available(
         &self,
         raw_token: &str,
         expires_at: u64,
