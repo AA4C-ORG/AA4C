@@ -199,9 +199,17 @@ private data class PendingContactInviteRow(
     val safetySymbols: String,
 )
 
+private data class PendingDeviceJoinRow(
+    val requestId: String,
+    val inviterName: String,
+    val inviterPersonFp: String,
+    val safetyDigits: String,
+    val safetySymbols: String,
+)
+
 private data class LinkPreviewState(
     val link: String,
-    val isShare: Boolean,
+    val kind: String,
     val title: String,
     val detail: String,
     val expired: Boolean,
@@ -225,6 +233,8 @@ private fun Aa4cMobileApp(
     var devicesJson by remember { mutableStateOf("{\"devices\":[]}") }
     var inboxJson by remember { mutableStateOf("{\"pending\":[],\"received\":[]}") }
     var pendingContactInvitesJson by remember { mutableStateOf("{\"requests\":[]}") }
+    var pendingDeviceJoinsJson by remember { mutableStateOf("{\"requests\":[]}") }
+    var generatedJoinCode by remember { mutableStateOf("") }
     var spacesJson by remember { mutableStateOf("{\"spaces\":[]}") }
     var statusJson by remember { mutableStateOf("{}") }
     var selectedTarget by remember { mutableStateOf("") }
@@ -241,6 +251,7 @@ private fun Aa4cMobileApp(
             val d = runCatching { engine.runCommand("devices.list", "{}", true) }.getOrNull()
             val i = runCatching { engine.runCommand("inbox.list", "{}", true) }.getOrNull()
             val ci = runCatching { engine.runCommand("contacts.invite.pending", "{}", true) }.getOrNull()
+            val dj = runCatching { engine.runCommand("devices.join.pending", "{}", true) }.getOrNull()
             val s = runCatching { engine.runCommand("spaces.list", "{}", true) }.getOrNull()
             val st = runCatching { engine.runCommand("status.show", "{}", true) }.getOrNull()
             withContext(Dispatchers.Main) {
@@ -249,6 +260,7 @@ private fun Aa4cMobileApp(
                 if (d != null) devicesJson = d
                 if (i != null) inboxJson = i
                 if (ci != null) pendingContactInvitesJson = ci
+                if (dj != null) pendingDeviceJoinsJson = dj
                 if (s != null) spacesJson = s
                 if (st != null) statusJson = st
             }
@@ -327,6 +339,28 @@ private fun Aa4cMobileApp(
                     approvalId = aid,
                     peerName = item.optString("peer_name", "对方设备"),
                     peerFingerprint = item.optString("peer_person_fingerprint", ""),
+                    safetyDigits = item.optString("safety_digits", ""),
+                    safetySymbols = item.optString("safety_symbols", ""),
+                )
+            )
+        }
+        out
+    }
+
+    val pendingDeviceJoins = remember(pendingDeviceJoinsJson) {
+        val out = mutableListOf<PendingDeviceJoinRow>()
+        val arr = runCatching {
+            JSONObject(pendingDeviceJoinsJson).optJSONArray("requests") ?: JSONArray()
+        }.getOrElse { JSONArray() }
+        for (i in 0 until arr.length()) {
+            val item = arr.optJSONObject(i) ?: continue
+            val rid = item.optString("approval_id", "")
+            if (rid.isEmpty()) continue
+            out.add(
+                PendingDeviceJoinRow(
+                    requestId = rid,
+                    inviterName = item.optString("inviter_name", "主设备"),
+                    inviterPersonFp = item.optString("inviter_person_fingerprint", ""),
                     safetyDigits = item.optString("safety_digits", ""),
                     safetySymbols = item.optString("safety_symbols", ""),
                 )
@@ -463,6 +497,68 @@ private fun Aa4cMobileApp(
 
                 1 -> {
                     Text("收到的", style = MaterialTheme.typography.titleLarge)
+                    if (pendingDeviceJoins.isNotEmpty()) {
+                        Text("待确认的设备入组请求", style = MaterialTheme.typography.titleMedium)
+                        pendingDeviceJoins.forEach { req ->
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        "主设备「${req.inviterName}」（${req.inviterPersonFp}）邀请本机加入我的设备",
+                                        style = MaterialTheme.typography.titleSmall,
+                                    )
+                                    Text(
+                                        "核对码：${req.safetyDigits}  ${req.safetySymbols}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            "devices.join.confirm",
+                                                            JSONObject(
+                                                                mapOf(
+                                                                    "approval_id" to req.requestId,
+                                                                    "approve" to true,
+                                                                )
+                                                            ).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已同意加入我的设备" }, { "确认失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("同意加入") }
+                                        OutlinedButton(onClick = {
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        engine.runCommand(
+                                                            "devices.join.confirm",
+                                                            JSONObject(
+                                                                mapOf(
+                                                                    "approval_id" to req.requestId,
+                                                                    "approve" to false,
+                                                                )
+                                                            ).toString(),
+                                                            true,
+                                                        )
+                                                    }
+                                                }
+                                                onStatus(res.fold({ "已拒绝设备入组请求" }, { "拒绝失败：${it.message}" }))
+                                                refreshAllReadOnly()
+                                            }
+                                        }) { Text("拒绝") }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (pendingContactInvites.isNotEmpty()) {
                         Text("待确认的联系人邀请", style = MaterialTheme.typography.titleMedium)
                         pendingContactInvites.forEach { req ->
@@ -613,14 +709,36 @@ private fun Aa4cMobileApp(
                 }
 
                 3 -> {
-                    Text("设置与粘贴链接", style = MaterialTheme.typography.titleLarge)
+                    Text("设置、设备入组与粘贴链接", style = MaterialTheme.typography.titleLarge)
+                    OutlinedButton(
+                        enabled = !linkBusy,
+                        onClick = {
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    runCatching { engine.runCommand("devices.join.code", "{}", true) }
+                                }
+                                res.fold(
+                                    onSuccess = { raw ->
+                                        val obj = runCatching { JSONObject(raw) }.getOrNull()
+                                        generatedJoinCode = obj?.optString("join_code", "").orEmpty()
+                                        val shortCode = obj?.optString("short_code", "").orEmpty()
+                                        onStatus("已生成 5 分钟设备加入码（短码 $shortCode），请在主设备粘贴预览")
+                                    },
+                                    onFailure = { onStatus("生成加入码失败：${it.message}") },
+                                )
+                            }
+                        },
+                    ) { Text("我是新设备：生成 5 分钟加入码") }
+                    if (generatedJoinCode.isNotBlank()) {
+                        Text(generatedJoinCode, style = MaterialTheme.typography.bodySmall)
+                    }
                     OutlinedTextField(
                         value = linkDraft,
                         onValueChange = {
                             linkDraft = it
                             linkPreview = null
                         },
-                        label = { Text("粘贴 https://aa4c.com/i/#... 或 /s/#...") },
+                        label = { Text("粘贴邀请、取件链接或 aa4c://join#... 加入码") },
                         modifier = Modifier.fillMaxWidth(),
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -635,18 +753,26 @@ private fun Aa4cMobileApp(
                             enabled = !linkBusy,
                             onClick = {
                                 val link = linkDraft.trim()
-                                val isShare = link.startsWith("https://aa4c.com/s/#")
-                                val isInvite = link.startsWith("https://aa4c.com/i/#")
-                                if (!isShare && !isInvite) {
-                                    onStatus("链接格式无效：须以 https://aa4c.com/i/# 或 https://aa4c.com/s/# 开头")
+                                val kind = when {
+                                    link.startsWith("https://aa4c.com/s/#") -> "share"
+                                    link.startsWith("https://aa4c.com/i/#") -> "invite"
+                                    link.startsWith("aa4c://join#") -> "device_join"
+                                    else -> ""
+                                }
+                                if (kind.isEmpty()) {
+                                    onStatus("格式无效：须以 https://aa4c.com/i/#、/s/# 或 aa4c://join# 开头")
                                 } else {
-                                    val previewCmd = if (isShare) "share.preview" else "contacts.invite.preview"
+                                    val (previewCmd, paramKey) = when (kind) {
+                                        "share" -> "share.preview" to "link"
+                                        "invite" -> "contacts.invite.preview" to "link"
+                                        else -> "devices.join.preview" to "code"
+                                    }
                                     scope.launch {
                                         val res = withContext(Dispatchers.IO) {
                                             runCatching {
                                                 engine.runCommand(
                                                     previewCmd,
-                                                    JSONObject(mapOf("link" to link)).toString(),
+                                                    JSONObject(mapOf(paramKey to link)).toString(),
                                                     true,
                                                 )
                                             }
@@ -656,7 +782,7 @@ private fun Aa4cMobileApp(
                                                 val obj = runCatching { JSONObject(raw) }.getOrNull()
                                                 if (obj == null) {
                                                     onStatus("预览返回格式异常")
-                                                } else if (isShare) {
+                                                } else if (kind == "share") {
                                                     val sender = obj.optString("sender_name", "发送方")
                                                     val fp = obj.optString("sender_device_fingerprint", "")
                                                     val count = obj.optInt("entries_count", 0)
@@ -664,25 +790,38 @@ private fun Aa4cMobileApp(
                                                     val expired = obj.optBoolean("expired", false)
                                                     linkPreview = LinkPreviewState(
                                                         link = link,
-                                                        isShare = true,
+                                                        kind = kind,
                                                         title = "一次性取件：来自 $sender（$fp）",
                                                         detail = "预计 $count 个文件 · $bytes 字节（${if (expired) "已过期" else "未过期"}），不消耗链接，确认后开始加密取回。",
                                                         expired = expired,
                                                     )
                                                     onStatus("离线预览完成，请核对后再确认取件")
-                                                } else {
+                                                } else if (kind == "invite") {
                                                     val inviter = obj.optString("inviter_name", "邀请人")
                                                     val fp = obj.optString("inviter_fingerprint", "")
                                                     val digits = obj.optJSONObject("safety_code")?.optString("digits", "").orEmpty()
                                                     val expired = obj.optBoolean("expired", false)
                                                     linkPreview = LinkPreviewState(
                                                         link = link,
-                                                        isShare = false,
+                                                        kind = kind,
                                                         title = "联系人邀请：来自 $inviter（$fp）",
                                                         detail = "核对码：$digits（${if (expired) "已过期" else "有效"}），点击申请后需对方点击同意。",
                                                         expired = expired,
                                                     )
                                                     onStatus("离线预览完成，请核对核对码后再申请添加")
+                                                } else {
+                                                    val name = obj.optString("new_device_name", "新设备")
+                                                    val fp = obj.optString("new_device_fingerprint", "")
+                                                    val digits = obj.optJSONObject("safety_code")?.optString("digits", "").orEmpty()
+                                                    val expired = obj.optBoolean("expired", false)
+                                                    linkPreview = LinkPreviewState(
+                                                        link = link,
+                                                        kind = kind,
+                                                        title = "加入我的设备：$name（$fp）",
+                                                        detail = "核对码：$digits（${if (expired) "已过期" else "有效"}），点击确认后需在新设备点击同意。",
+                                                        expired = expired,
+                                                    )
+                                                    onStatus("离线预览完成，请核对核对码后再批准加入")
                                                 }
                                             },
                                             onFailure = { onStatus("预览失败：${it.message}") },
@@ -706,14 +845,24 @@ private fun Aa4cMobileApp(
                                         enabled = !linkBusy && !currentPreview.expired,
                                         onClick = {
                                             linkBusy = true
-                                            val cmd = if (currentPreview.isShare) "share.accept" else "contacts.invite.accept"
-                                            onStatus(if (currentPreview.isShare) "正在加密取回…" else "已发出申请，等待对方同意…")
+                                            val (cmd, paramKey) = when (currentPreview.kind) {
+                                                "share" -> "share.accept" to "link"
+                                                "invite" -> "contacts.invite.accept" to "link"
+                                                else -> "devices.join.approve" to "code"
+                                            }
+                                            onStatus(
+                                                when (currentPreview.kind) {
+                                                    "share" -> "正在加密取回…"
+                                                    "invite" -> "已发出申请，等待对方同意…"
+                                                    else -> "已向新设备发出加入请求，等待新设备同意…"
+                                                }
+                                            )
                                             scope.launch {
                                                 val res = withContext(Dispatchers.IO) {
                                                     runCatching {
                                                         engine.runCommand(
                                                             cmd,
-                                                            JSONObject(mapOf("link" to currentPreview.link)).toString(),
+                                                            JSONObject(mapOf(paramKey to currentPreview.link)).toString(),
                                                             true,
                                                         )
                                                     }
@@ -723,7 +872,13 @@ private fun Aa4cMobileApp(
                                                     onSuccess = {
                                                         linkPreview = null
                                                         linkDraft = ""
-                                                        onStatus(if (currentPreview.isShare) "取件完成" else "双方已确认，联系人添加成功")
+                                                        onStatus(
+                                                            when (currentPreview.kind) {
+                                                                "share" -> "取件完成"
+                                                                "invite" -> "双方已确认，联系人添加成功"
+                                                                else -> "双方已确认，新设备已加入我的设备"
+                                                            }
+                                                        )
                                                     },
                                                     onFailure = { onStatus("操作失败：${it.message}") },
                                                 )
@@ -734,8 +889,9 @@ private fun Aa4cMobileApp(
                                         Text(
                                             when {
                                                 linkBusy -> "处理中…"
-                                                currentPreview.isShare -> "确认加密取回"
-                                                else -> "申请添加（需对方同意）"
+                                                currentPreview.kind == "share" -> "确认加密取回"
+                                                currentPreview.kind == "invite" -> "申请添加（需对方同意）"
+                                                else -> "确认加入我的设备"
                                             }
                                         )
                                     }
@@ -743,7 +899,7 @@ private fun Aa4cMobileApp(
                                         enabled = !linkBusy,
                                         onClick = {
                                             linkPreview = null
-                                            onStatus("已取消，未消耗链接")
+                                            onStatus("已取消，未消耗链接或加入码")
                                         },
                                     ) { Text("取消") }
                                 }

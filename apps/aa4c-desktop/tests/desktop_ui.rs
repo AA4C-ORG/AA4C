@@ -366,3 +366,77 @@ fn desktop_p0_04_two_step_preview_and_bidirectional_contact_invite_approval() {
     eng_a.shutdown();
     eng_b.shutdown();
 }
+
+#[test]
+fn desktop_p1_01_two_fresh_desktops_complete_device_join_via_ui_controller() {
+    use std::time::{Duration, Instant};
+
+    let dir_primary = tempfile::tempdir().unwrap();
+    let dir_new = tempfile::tempdir().unwrap();
+    let eng_primary = Arc::new(
+        Engine::start(EngineOptions::new(dir_primary.path()).with_device_name("主桌面Mac"))
+            .unwrap(),
+    );
+    let eng_new = Arc::new(
+        Engine::start(EngineOptions::new(dir_new.path()).with_device_name("新笔记本")).unwrap(),
+    );
+
+    let mut ctrl_primary = DesktopController::new(Arc::clone(&eng_primary));
+    let mut ctrl_new = DesktopController::new(Arc::clone(&eng_new));
+
+    // 1. 新设备通过桌面 UI 生成 5 分钟加入码
+    let code_res = ctrl_new.generate_device_join_code().unwrap();
+    let join_code = code_res["join_code"].as_str().unwrap().to_string();
+    assert!(ctrl_new.vm.last_generated_join_code.is_some());
+
+    // 2. 主设备离线预览加入码（展示新设备名与 6 位核对码）
+    ctrl_primary.preview_device_join_code(&join_code).unwrap();
+    let preview = ctrl_primary
+        .vm
+        .device_join_preview
+        .clone()
+        .expect("device join preview populated");
+    assert_eq!(preview.new_device_name, "新笔记本");
+    let expected_digits = preview.safety_digits.clone();
+    assert!(!expected_digits.is_empty());
+
+    // 3. 主设备在后台线程发起加入批准（不卡 UI）
+    ctrl_primary.submit_previewed_device_join_async();
+    assert!(ctrl_primary.vm.async_link_busy);
+
+    // 4. 新设备在「收到的」页看到待确认入组请求，核对核对码一致后点击「同意加入」
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut req_id = None;
+    while Instant::now() < deadline {
+        ctrl_new.poll_events();
+        ctrl_new.refresh_all();
+        if let Some(req) = ctrl_new.vm.pending_device_joins.first() {
+            assert_eq!(req.safety_digits, expected_digits);
+            req_id = Some(req.approval_id.clone());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let req_id = req_id.expect("new desktop should show pending device join request");
+    ctrl_new.confirm_device_join_request(&req_id, true).unwrap();
+
+    // 5. 等待主设备后台任务收割完成并校验双方设备表均含彼此
+    let deadline2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline2 {
+        ctrl_primary.poll_events();
+        if !ctrl_primary.vm.async_link_busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(!ctrl_primary.vm.async_link_busy);
+    ctrl_primary.refresh_all();
+    ctrl_new.refresh_all();
+    assert!(ctrl_primary.vm.devices.iter().any(|d| d.name == "新笔记本"));
+    assert!(ctrl_new.vm.devices.iter().any(|d| d.name == "主桌面Mac"));
+
+    drop(ctrl_primary);
+    drop(ctrl_new);
+    eng_primary.shutdown();
+    eng_new.shutdown();
+}
