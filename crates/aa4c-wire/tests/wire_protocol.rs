@@ -11,9 +11,10 @@ use aa4c_wire::{
     AddrKind, AddrUpdate, Cancel, CmdCall, CmdResult, ContactInvite, EntryKind, FRAME_HEADER_LEN,
     FileAck, FileBegin, FileEnd, Hello, MAX_FRAME_BYTES, MAX_INLINE_TEXT_BYTES, MAX_JSON_DEPTH,
     MAX_SEND_ENTRIES, ObservedAddr, PROTO_VERSION, PeersSync, RESUME_BLOCK_BYTES, ResumeOffset,
-    SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem, TunnelOk, TunnelOpen, WireError,
-    WireErrorMessage, WireMessage, align_resume_offset, decode_frame, decode_frame_body,
-    decode_frame_header, encode_frame, negotiate_hello, try_decode_frame, validate_relative_path,
+    SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem, SpaceIndex, SpaceIndexPageAck,
+    TunnelOk, TunnelOpen, WireError, WireErrorMessage, WireMessage, align_resume_offset,
+    decode_frame, decode_frame_body, decode_frame_header, encode_frame, negotiate_hello,
+    try_decode_frame, validate_relative_path,
 };
 use serde_json::json;
 
@@ -427,4 +428,54 @@ fn relative_path_sanitization_rejects_traversal_windows_devices_and_bidi() {
             "expected rejected path: {bad:?}"
         );
     }
+}
+
+#[test]
+fn paged_space_index_and_page_ack_roundtrip_and_validate_cursors() {
+    let page = WireMessage::SpaceIndex(SpaceIndex {
+        space_id: "sp-123".into(),
+        chain: vec![],
+        folders: vec![],
+        entries: vec![json!({"rel_path": "照片/01.jpg"})],
+        is_reply: false,
+        snapshot_id: Some("snap-abcdef0123456789".into()),
+        page_index: 1,
+        has_more: true,
+        paged: true,
+        cursor_folder_id: Some("fld-1".into()),
+        cursor_rel_path: Some("照片/01.jpg".into()),
+        total_entries: Some(10_001),
+    });
+    let encoded = encode_frame(&page).unwrap();
+    let (decoded, rest) = decode_frame(&encoded).unwrap();
+    assert!(rest.is_empty());
+    assert_eq!(decoded, page);
+
+    let ack = WireMessage::SpaceIndexPageAck(SpaceIndexPageAck {
+        space_id: "sp-123".into(),
+        snapshot_id: Some("snap-abcdef0123456789".into()),
+        page_index: 1,
+        accepted: true,
+        entries_applied: 500,
+        resume_after_folder_id: Some("fld-1".into()),
+        resume_after_rel_path: Some("照片/01.jpg".into()),
+        reason: None,
+    });
+    let encoded_ack = encode_frame(&ack).unwrap();
+    let (decoded_ack, rest_ack) = decode_frame(&encoded_ack).unwrap();
+    assert!(rest_ack.is_empty());
+    assert_eq!(decoded_ack, ack);
+
+    // 敌意路径游标必须被拒绝
+    let hostile_ack = WireMessage::SpaceIndexPageAck(SpaceIndexPageAck {
+        space_id: "sp-123".into(),
+        snapshot_id: Some("snap-abcdef0123456789".into()),
+        page_index: 0,
+        accepted: true,
+        entries_applied: 0,
+        resume_after_folder_id: Some("fld-1".into()),
+        resume_after_rel_path: Some("../etc/passwd".into()),
+        reason: None,
+    });
+    assert!(encode_frame(&hostile_ack).is_err());
 }
