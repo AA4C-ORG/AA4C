@@ -360,9 +360,13 @@ pub(crate) struct LiveState {
 
 pub(crate) type JoinedIdentityInput = (PublicKey, Vec<PrimaryEpoch>, DeviceCert, DeviceKey);
 
-/// 持有异步运行时、QUIC 端点、自建中转站与持久化状态的引擎内核。
+/// 持有异步运行时句柄、QUIC 端点、自建中转站与持久化状态的引擎内核。
+///
+/// 注意：真正的 `tokio::runtime::Runtime` 由外层 `Engine` 独占持有，不在 `Arc<LiveRuntime>` 内，
+/// 避免后台异步任务在退出时成为最后一个强引用而在 tokio worker 线程里 drop Runtime 导致 panic，
+/// 同时确保 `Engine::shutdown` / `Drop` 同步回收全部后台任务后再释放 `redb` 数据库锁。
 pub(crate) struct LiveRuntime {
-    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) runtime: tokio::runtime::Handle,
     pub(crate) endpoint: QuicEndpoint,
     pub(crate) relay_server: RelayServer,
     pub(crate) relay_tcp_server: OnceLock<RelayTcpFallbackServer>,
@@ -401,7 +405,7 @@ impl LiveRuntime {
         options: EngineOptions,
         joined: Option<JoinedIdentityInput>,
         events: Arc<EventBus>,
-    ) -> Result<Arc<Self>, CommandError> {
+    ) -> Result<(Arc<Self>, tokio::runtime::Runtime), CommandError> {
         fs::create_dir_all(&options.data_dir)
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("create data dir: {e}")))?;
         let config_path = options.data_dir.join("config.toml");
@@ -580,7 +584,7 @@ impl LiveRuntime {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let live = Arc::new(Self {
-            runtime,
+            runtime: runtime.handle().clone(),
             endpoint,
             relay_server,
             relay_tcp_server: OnceLock::new(),
@@ -654,7 +658,7 @@ impl LiveRuntime {
         }
 
         spawn_accept_loop(live.clone(), shutdown_rx);
-        Ok(live)
+        Ok((live, runtime))
     }
 
     pub(crate) fn attach_dispatcher(&self, dispatcher: Weak<CommandDispatcher>) {
