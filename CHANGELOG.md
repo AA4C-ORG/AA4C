@@ -2,6 +2,38 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.5] - 2026-12-30（预览版）
+
+基于 `v0.0.4` 全项目回归评审，集中修复 7 项数据正确性、身份唯一性、客户端交互、中转跨主机与常驻生命周期 P0 问题，并加固不可变发布流程与移动端版本一致性。
+
+### 修复与增强
+
+- **跨进程本地路径规范化与常驻 IPC 生命周期（P0-01 / P0-06）**
+  - 客户端在跨本地 IPC 提交命令前，仅对明确本机文件参数字段按调用方当前工作目录解析为绝对路径（不动 MCP `{root, path}` 与 `devices.run`），解析失败直接报错、严禁回退常驻进程目录；`aa4c mcp` 同样在客户端规范化相对 `--read-root`/`--write-root`。
+  - `aa4c mcp` 在作为首个入口启动本地引擎时开放受本机 0600 令牌保护的回环 IPC（不扩大对外网络监听），避免反向启动时占库报错；无常驻进程时单次短命 `aa4c run` 拒绝执行依赖持续在线的 `share.create`/`webdrop.start`/`contacts.invite.create`/`tunnel.open`/`services.publish`。
+- **发送队列与一次性取件内容版本锁（P0-02）**
+  - 排队发送与创建一次性取件链接时记录并持久化文件版本指纹（字节数 + BLAKE3）；流式发送阶段二次复验摘要并检测文件变短/变长阻断 TOCTOU 改写；接收端 `share.accept` 严格校验入站 `SendOffer` 与预览清单一致。
+  - 源文件变更或升级后旧版缺少指纹的文件队列自动标记为 `needs_reconfirm` 并停止发送，不静默交付未确认的新内容。
+- **重名设备/联系人歧义拦截与唯一吊销（P0-03）**
+  - `send.files`、`send.queue` 与 `devices.revoke` 统一严格唯一解析：保留 `my:` 作用域不越界回退，遇重名或联系人多设备直接返回歧义错误与候选指纹（零发送、零吊销）；桌面 UI 联系人目标改为稳定 `person_fingerprint`。
+- **三端邀请双向审批、两步离线预览与异步联网（P0-04 / P1-02）**
+  - 桌面（egui）、Android（Compose）、iOS（SwiftUI）全部补齐「待确认的联系人邀请」审批卡片（消费 `contact.request` + `contacts.invite.pending` 补查，展示核对码与同意/拒绝按钮），并将链接入口改为「离线预览 → 人工确认」两步，耗时的联网与等待移入后台线程防冻结 UI。
+  - 同步 Android `build.gradle.kts` 与 iOS `App`/`ShareExtension` `Info.plist` 版本号为 `0.0.5`（构建号 `5`）。
+- **一次性取件核销持久化状态机（P0-05）**
+  - 为 `ShareRecord` 引入 `ShareRedemptionState`（`available`/`reserved`/`delivered_pending_finalize`/`redeemed`/`revoked`）与 `last_delivery_id`，传输后核销落盘失败时在内存持续锁定链接并发布 `share.finalize_failed`，防止静默回退为可重复取件。
+- **自建中转站跨主机出站绑定、通告去通配与 TCP 回退合并（P0-07）**
+  - `RelayClientBridge` 面向中转站的 `relay_sock` 按目标地址族与是否回环绑定 `0.0.0.0:0`/`[::]:0`；服务端与客户端严格分离监听地址与对外通告地址（不再对外发 `0.0.0.0`），`relay.status` 区分 `reachability_state = configured_unverified` 与 `externally_verified = false`。
+  - 合并显式中转候选的 `tcp_fallback_addr`，链接支持携带可选 `relay_tcp_addr` 并为全新无历史记录接收端自动推导同端口 TCP 回退候选。
+- **不可变发布流程与文档对齐（P1-06 / P1-07）**
+  - `.github/workflows/release.yml` 改为「创建草稿 → 校验 6/6 资产名称、大小与 SHA-256 → 原子公开」，移除 `--clobber` 避免静默覆盖已公开版本（同摘要幂等退出、摘要不同报错）。
+  - 修正 `README.md` zsh `--read-root "docs=$HOME/Documents"` 与预览表述，同步 `book/src/surfaces/cli.md` 区分快捷子命令与 `aa4c run`。
+
+### 已知待验项（预览版范围）
+
+- 跨物理主机与运营商 NAT 下的公网 UDP/TCP 中转实测、两台物理设备的真实安装与双向邀请演练、Android/iOS 正式签名包分发、大空间索引按字节分页及国内应用商店合规调研仍待下一阶段验收。
+
+---
+
 ## [v0.0.4] - 2026-12-30（预览版）
 
 集中闭环修复 6 项真机联调与生产可用性 P0 阻断问题（局域网真实自动发现、自建中转站与 Docker 端口、本地 IPC 多入口共用常驻引擎、双向邀请确认与传输后核销一次性链接、移动端 Kotlin/Swift 编译与主流程、设备与离线队列跨重启持久化），并上线独立静态官网仓 `AA4C-ORG/aa4c.com`。
