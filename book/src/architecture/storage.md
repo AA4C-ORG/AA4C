@@ -52,6 +52,8 @@ Linux Secret Service；不可用时（如无桌面环境的 Linux / Docker）退
 数据格式升级：引擎启动时读 `meta` 里的版本，按顺序执行 Rust 写的升级步骤；每个升级步骤都有「旧数据 → 新数据」的测试。
 升级前自动备份 `state.redb`。
 
+旧版临时目录升级保护：若检测到早期预览版遗留的临时数据目录且当前持久化目录为空，可安全单向复制并保留旧备份；若新旧目录同时存在 `state.redb`，`status.show` 显式上报 `legacy_data_migration: "conflict_both_exist"` 且绝不静默覆盖任一份身份。
+
 ## 配置（config.toml）示例
 
 ```toml

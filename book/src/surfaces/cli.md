@@ -5,7 +5,7 @@
 
 ## 当前已实现的快捷子命令与通用入口
 
-所有 73 条引擎命令都可以通过通用入口 `aa4c run <命令 id> --params '{…}' --json` 直接调用（这也是给脚本与 AI agent 的唯一稳定真相来源）。
+所有 81 条引擎命令都可以通过通用入口 `aa4c run <命令 id> --params '{…}' --json` 直接调用（这也是给脚本与 AI agent 的唯一稳定真相来源）。
 常用只读查询示例（均可直接运行）：
 
 ```sh
@@ -36,7 +36,7 @@ aa4c nearby                          -> aa4c run nearby.list --params '{}' --jso
 aa4c proximity [routes|send|handoff] -> aa4c run proximity.routes / proximity.send / proximity.handoff
 aa4c inbox [list|accept|reject]      -> aa4c run inbox.list / inbox.accept / inbox.reject
 aa4c contacts [list|invite|remove]   -> aa4c run contacts.list / contacts.invite.create / contacts.remove
-aa4c devices [list|join|revoke]      -> aa4c run devices.list / devices.join / devices.revoke
+aa4c devices [list|join|revoke]      -> aa4c run devices.list / devices.join.code / devices.revoke
 aa4c spaces [list|create|members]    -> aa4c run spaces.list / spaces.create
 aa4c folders [list|browse|fetch]     -> aa4c run folders.list / folders.browse / folders.fetch
 aa4c share [create|list|revoke|accept] -> aa4c run share.create / share.list / share.revoke / share.accept
