@@ -265,9 +265,23 @@ struct ContentView: View {
                         guard let controller = model.controller else { return }
                         model.statusBanner = "正在后台同步活跃空间…"
                         Task.detached {
-                            let ok = controller.syncActiveSpaces()
+                            let report = controller.syncActiveSpacesDetailed()
                             await MainActor.run {
-                                model.statusBanner = ok ? "已完成活跃空间同步。" : "部分空间同步失败，请稍后重试。"
+                                switch report.status {
+                                case "confirmed":
+                                    model.statusBanner = "文件已在目标设备校验确认到达（\(report.confirmedSpaces) 个空间）。"
+                                case "idle":
+                                    model.statusBanner = "没有待同步或未确认的文件。"
+                                case "waiting_peer":
+                                    model.statusBanner = "本机文件待送达：仍有 \(report.unconfirmedFiles) 项等待常开设备或成员在线确认。"
+                                case "partial":
+                                    let detail = report.lastError ?? "仍有 \(report.unconfirmedFiles) 项未在目标设备确认"
+                                    model.statusBanner = "部分同步完成（\(detail)），将在下次唤醒后继续重试。"
+                                case "rejected":
+                                    model.statusBanner = "同步被拒绝：\(report.lastError ?? "权限不足或已移出空间")。"
+                                default:
+                                    model.statusBanner = "同步未完全确认，请稍后重试。"
+                                }
                                 model.refreshAllReadOnly()
                             }
                         }
