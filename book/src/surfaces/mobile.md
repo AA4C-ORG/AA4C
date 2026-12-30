@@ -44,10 +44,10 @@ iOS 不允许普通应用在后台长期驻留监听端口；AA4C 恪守「无�
 3. **iOS 远程访问边界**：
    - iOS 引擎启动时显式关闭远程服务发布（`remote_target_enabled = false`），`services.publish` 明确返回 `unsupported`，只在前台作为发起端打开 `127.0.0.1:<port>` 转发供 SSH / SubnetDesk 客户端使用。
 
-## 第一代可以复用的经验
+## Android 实现注意事项
 
-第一代 Android 已踩过：`MulticastLock` 获取与释放、`compileSdk` 与 build-tools 版本、代理环境下 SDK 下载截断等，
-见[从第一代学到的](../lessons.md)。
+- 局域网发现需在前台服务生命周期内正确获取与释放 `WifiManager.MulticastLock`；
+- 构建环境需固定 `compileSdk` 与 NDK/build-tools 版本，在代理网络下下载依赖与 SDK 须开启重试与校验。
 
 ## 交付状态
 

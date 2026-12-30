@@ -1,7 +1,6 @@
 # 分层与 crate
 
-原则：**宁深勿多**。每个 crate 是一个深模块——小接口，背后大量实现（见 mattpocock/skills 的 codebase-design）。
-第一代有 13 个 crate，其中不少是薄薄的转手层；第二代控制在 10 个左右。
+原则：**宁深勿多**。每个 crate 是一个深模块——小接口，背后大量实现，避免层层转手的薄壳 crate，核心工作区控制在 10 个左右。
 
 ## 分层
 
@@ -30,7 +29,6 @@ L0 与 `aa4c-id` 是纯计算，没有 I/O 和时钟；`aa4c-state` 只碰本地
 ## 依赖预算
 
 `apps/aa4c` 的运行时依赖（`cargo tree -p aa4c -e normal` 去重后）**≤ 130 个 crate**，`cargo xtask deps` 超出即失败。
-第一代对照：`aa4c-core` 一项 188 个，Tauri 桌面壳 370 个。
 
 新增依赖的 PR 必须写明：为什么需要、是否处理不可信输入、有没有 C/C++ 代码或 `unsafe`、维护状况、许可证。
 

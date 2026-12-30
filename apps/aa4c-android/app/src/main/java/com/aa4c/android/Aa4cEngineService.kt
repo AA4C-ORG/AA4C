@@ -22,7 +22,7 @@ import java.io.File
 /**
  * AA4C Android 前台服务（book/src/surfaces/mobile.md）：
  * - 持有唯一 Rust [MobileEngine] 实例；
- * - 正确获取与释放 [WifiManager.MulticastLock]（吸取第一代 Android 发现经验）；
+ * - 在前台服务生命周期内正确获取与释放 [WifiManager.MulticastLock] 以接收局域网发现信标；
  * - 监听引擎事件流，在收到 `inbox.request` 时推送带「接收/拒绝」按钮的系统通知。
  */
 class Aa4cEngineService : Service() {

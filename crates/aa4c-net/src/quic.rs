@@ -1,4 +1,4 @@
-//! 原始公钥 QUIC 传输层（ADR 0004 / ADR 0005 / book/src/lessons.md）。
+//! 原始公钥 QUIC 传输层（ADR 0004 / ADR 0005 / wire.md）。
 //!
 //! - 复用 `aa4c_id::DeviceKey` 作为唯一的设备 Ed25519 密钥对，不另生第二套密钥；
 //! - TLS 1.3 + RFC 7250 原始公钥双向认证，ALPN `aa4c/1`；
@@ -32,7 +32,7 @@ use zeroize::Zeroize;
 
 use crate::error::NetError;
 
-/// 空闲超时：明显长于应用层等待，避免第一代 8 秒超时在高负载机器上误杀连接。
+/// 空闲超时：明显长于应用层等待，避免在高负载机器上误杀连接。
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// 保活心跳间隔。
 pub const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
