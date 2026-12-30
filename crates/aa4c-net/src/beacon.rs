@@ -467,6 +467,10 @@ pub fn detect_local_lan_ip() -> Option<IpAddr> {
 /// 真实局域网 UDP 组播信标套接字（支持同机多进程与局域网跨机发现）。
 pub struct LanBeaconSocket {
     socket: tokio::net::UdpSocket,
+    /// 专用回环组播发送套接字：仅经 `lo0`/`127.0.0.1` 环回本机（绝不离开本机网卡），
+    /// 确保在 macOS 15+ 无本地网络权限的 CI/沙箱或断网环境下同机多节点仍可完成组播闭环，
+    /// 跨机发现仍由主 `socket` 经检测到的真实局域网接口发送。
+    loopback_tx: Option<tokio::net::UdpSocket>,
     group: SocketAddrV4,
 }
 
@@ -474,6 +478,7 @@ impl fmt::Debug for LanBeaconSocket {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LanBeaconSocket")
             .field("group", &self.group)
+            .field("has_loopback_tx", &self.loopback_tx.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -507,7 +512,24 @@ impl LanBeaconSocket {
         sock.set_nonblocking(true)?;
         let std_udp: UdpSocket = sock.into();
         let socket = tokio::net::UdpSocket::from_std(std_udp)?;
-        Ok(Self { socket, group })
+
+        let loopback_tx = (|| -> io::Result<tokio::net::UdpSocket> {
+            let tx = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+            tx.bind(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).into())?;
+            let _ = tx.set_multicast_loop_v4(true);
+            let _ = tx.set_multicast_ttl_v4(1);
+            let _ = tx.set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
+            tx.set_nonblocking(true)?;
+            let std_tx: UdpSocket = tx.into();
+            tokio::net::UdpSocket::from_std(std_tx)
+        })()
+        .ok();
+
+        Ok(Self {
+            socket,
+            loopback_tx,
+            group,
+        })
     }
 
     pub fn group(&self) -> SocketAddrV4 {
@@ -515,7 +537,17 @@ impl LanBeaconSocket {
     }
 
     pub async fn send_datagram(&self, bytes: &[u8]) -> io::Result<usize> {
-        self.socket.send_to(bytes, SocketAddr::V4(self.group)).await
+        let dest = SocketAddr::V4(self.group);
+        let primary = self.socket.send_to(bytes, dest).await;
+        let loopback = match &self.loopback_tx {
+            Some(tx) => Some(tx.send_to(bytes, dest).await),
+            None => None,
+        };
+        match (primary, loopback) {
+            (Ok(n), _) => Ok(n),
+            (Err(_), Some(Ok(n))) => Ok(n),
+            (Err(e), _) => Err(e),
+        }
     }
 
     pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
