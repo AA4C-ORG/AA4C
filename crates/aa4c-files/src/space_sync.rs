@@ -66,11 +66,22 @@ pub struct TrashEntry {
     pub size: u64,
 }
 
-/// 相册自动上传扫描结果。
+/// 相册单文件导入失败明细（保留原件并暴露权限/格式/路径错误，绝不静默跳过，P1-03）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CameraUploadFailure {
+    pub path: String,
+    pub code: String,
+    pub message: String,
+}
+
+/// 相册自动上传扫描结果（区分导入、跳过与失败，原件一律保留，P1-03）。
 #[derive(Debug, Clone, Default)]
 pub struct CameraUploadResult {
     pub copied_rel_paths: Vec<String>,
     pub skipped_existing: usize,
+    pub failed_files: Vec<CameraUploadFailure>,
+    pub source_dir_missing: bool,
+    pub source_dir_error: Option<String>,
 }
 
 /// 流式计算本地文件的体积与 BLAKE3 十六进制摘要。
@@ -491,6 +502,9 @@ pub fn purge_expired_trash(trash_root: &Path, now_secs: u64) -> Result<usize, Fi
 }
 
 /// 扫描相册目录，把新照片单向增量复制到共享文件夹下的 `camera/<device_subdir>/` 目录。
+///
+/// P1-03：原件一律保留；对缺失目录、权限不足、无效路径/不支持文件类型分别记录可诊断明细，
+/// 单个坏文件不阻断其余正常照片导入，且中断后重跑按 BLAKE3 自动去重零重复导入。
 pub fn ingest_camera_uploads(
     camera_dir: &Path,
     folder_dir: &Path,
@@ -498,6 +512,18 @@ pub fn ingest_camera_uploads(
 ) -> Result<CameraUploadResult, FilesError> {
     let mut result = CameraUploadResult::default();
     if !camera_dir.exists() {
+        result.source_dir_missing = true;
+        result.source_dir_error = Some(format!(
+            "camera source directory does not exist: {}",
+            camera_dir.display()
+        ));
+        return Ok(result);
+    }
+    if !camera_dir.is_dir() {
+        result.source_dir_error = Some(format!(
+            "camera source path is not a directory: {}",
+            camera_dir.display()
+        ));
         return Ok(result);
     }
     let safe_sub: String = device_subdir
@@ -514,30 +540,144 @@ pub fn ingest_camera_uploads(
     };
 
     let mut source_files = Vec::new();
-    collect_files_recursive(camera_dir, camera_dir, &mut source_files)?;
+    collect_camera_sources(camera_dir, camera_dir, &mut source_files, &mut result);
     for (rel, src_abs) in source_files {
         let target_rel = format!("camera/{sub}/{rel}");
-        if validate_relative_path(&target_rel).is_err() {
+        if let Err(err) = validate_relative_path(&target_rel) {
+            result.failed_files.push(CameraUploadFailure {
+                path: rel,
+                code: "invalid_filename".to_string(),
+                message: format!("invalid filename for shared folder: {err}"),
+            });
             continue;
         }
-        let dst_abs = folder_dir.join(&target_rel);
-        if dst_abs.exists() {
-            // 同路径且哈希一致则跳过，避免重复拷贝。
-            if let (Ok((_, src_h)), Ok((_, dst_h))) =
-                (hash_file_blake3(&src_abs), hash_file_blake3(&dst_abs))
-                && src_h == dst_h
-            {
-                result.skipped_existing += 1;
+        let meta = match fs::symlink_metadata(&src_abs) {
+            Ok(m) => m,
+            Err(err) => {
+                result.failed_files.push(CameraUploadFailure {
+                    path: rel,
+                    code: classify_io_err_code(&err).to_string(),
+                    message: err.to_string(),
+                });
                 continue;
             }
+        };
+        if meta.len() == 0 {
+            result.failed_files.push(CameraUploadFailure {
+                path: rel,
+                code: "empty_or_corrupt_media".to_string(),
+                message: "empty 0-byte media file skipped; original file kept intact".to_string(),
+            });
+            continue;
         }
-        if let Some(parent) = dst_abs.parent() {
-            fs::create_dir_all(parent)?;
+        let src_hash = match hash_file_blake3(&src_abs) {
+            Ok((_, h)) => h,
+            Err(err) => {
+                result.failed_files.push(CameraUploadFailure {
+                    path: rel,
+                    code: classify_files_err_code(&err).to_string(),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+        };
+        let dst_abs = folder_dir.join(&target_rel);
+        if dst_abs.exists()
+            && let Ok((_, dst_h)) = hash_file_blake3(&dst_abs)
+            && src_hash == dst_h
+        {
+            result.skipped_existing += 1;
+            continue;
         }
-        fs::copy(&src_abs, &dst_abs)?;
+        if let Some(parent) = dst_abs.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            result.failed_files.push(CameraUploadFailure {
+                path: rel,
+                code: classify_io_err_code(&err).to_string(),
+                message: err.to_string(),
+            });
+            continue;
+        }
+        if let Err(err) = fs::copy(&src_abs, &dst_abs) {
+            result.failed_files.push(CameraUploadFailure {
+                path: rel,
+                code: classify_io_err_code(&err).to_string(),
+                message: err.to_string(),
+            });
+            continue;
+        }
         result.copied_rel_paths.push(target_rel);
     }
     Ok(result)
+}
+
+fn collect_camera_sources(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+    result: &mut CameraUploadResult,
+) {
+    let entries = match fs::read_dir(dir) {
+        Ok(it) => it,
+        Err(err) => {
+            if dir == root {
+                result.source_dir_error = Some(err.to_string());
+            } else {
+                let rel = dir
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| dir.display().to_string());
+                result.failed_files.push(CameraUploadFailure {
+                    path: rel,
+                    code: classify_io_err_code(&err).to_string(),
+                    message: err.to_string(),
+                });
+            }
+            return;
+        }
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        let rel = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.display().to_string());
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            result.failed_files.push(CameraUploadFailure {
+                path: rel,
+                code: "unsupported_symlink".to_string(),
+                message: "symbolic links are not uploaded from camera directory".to_string(),
+            });
+            continue;
+        }
+        if ft.is_dir() {
+            collect_camera_sources(root, &path, out, result);
+        } else if ft.is_file() {
+            out.push((rel, path));
+        }
+    }
+}
+
+fn classify_io_err_code(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::NotFound => "not_found",
+        _ => "io_error",
+    }
+}
+
+fn classify_files_err_code(err: &FilesError) -> &'static str {
+    match err {
+        FilesError::Io(io_err) => classify_io_err_code(io_err),
+        _ => "io_error",
+    }
 }
 
 /// 响应端在 QUIC 双向流上处理 `space.fetch` 请求：流式发送本地文件裸字节。

@@ -417,6 +417,9 @@ pub struct SpaceInviteAck {
 }
 
 /// 共享空间元数据索引交换：`space.index`（同空间成员/我的设备间同步成员链、文件夹与索引条目）。
+///
+/// P1-04：新增向后兼容的分页、快照版本与游标字段；支持按实际编码字节数切页与断点续传，
+/// 对不支持 `"space-sync-paged"` 的旧节点仅允许单页完整发送并禁止静默截断。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpaceIndex {
     pub space_id: String,
@@ -429,6 +432,47 @@ pub struct SpaceIndex {
     /// 若为响应方回传则置 true，避免双方无限递归互推。
     #[serde(default)]
     pub is_reply: bool,
+    /// 本次分页同步的快照标识（同一轮分页共享相同快照 ID，用于断点继续核对）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// 当前页号（从 0 开始）。
+    #[serde(default)]
+    pub page_index: u32,
+    /// 是否还有后续页；仅当为 `false` 时表示本方向快照全部送完。
+    #[serde(default)]
+    pub has_more: bool,
+    /// 是否采用 P1-04 多页确认流式协议（每页回复 `space.index.page_ack`）。
+    #[serde(default)]
+    pub paged: bool,
+    /// 本页最后一条记录所属文件夹 ID（断点游标组成部分）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_folder_id: Option<String>,
+    /// 本页最后一条记录相对路径（断点游标组成部分）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_rel_path: Option<String>,
+    /// 本轮快照总条目数（含删除墓碑记录）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_entries: Option<u64>,
+}
+
+/// 共享空间分页索引单页确认与断点续传提示：`space.index.page_ack`（P1-04）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceIndexPageAck {
+    pub space_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub page_index: u32,
+    pub accepted: bool,
+    #[serde(default)]
+    pub entries_applied: u64,
+    /// 若接收方本地已有同一 `snapshot_id` 的持久化断点，提示发送方直接从此游标之后续传。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_after_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// 共享文件夹按需/完整拉取请求：`space.fetch`。
@@ -528,6 +572,7 @@ pub enum WireMessage {
     SpaceInvite(SpaceInvite),
     SpaceInviteAck(SpaceInviteAck),
     SpaceIndex(SpaceIndex),
+    SpaceIndexPageAck(SpaceIndexPageAck),
     SpaceFetch(SpaceFetch),
     SpaceFetchAck(SpaceFetchAck),
     DeviceJoinOffer(DeviceJoinOffer),
@@ -575,6 +620,7 @@ impl WireMessage {
             Self::SpaceInvite(_) => "space.invite",
             Self::SpaceInviteAck(_) => "space.invite.ack",
             Self::SpaceIndex(_) => "space.index",
+            Self::SpaceIndexPageAck(_) => "space.index.page_ack",
             Self::SpaceFetch(_) => "space.fetch",
             Self::SpaceFetchAck(_) => "space.fetch.ack",
             Self::DeviceJoinOffer(_) => "device.join.offer",
@@ -642,6 +688,7 @@ impl WireMessage {
             "space.invite" => Ok(Self::SpaceInvite(de(value)?)),
             "space.invite.ack" => Ok(Self::SpaceInviteAck(de(value)?)),
             "space.index" => Ok(Self::SpaceIndex(de(value)?)),
+            "space.index.page_ack" => Ok(Self::SpaceIndexPageAck(de(value)?)),
             "space.fetch" => Ok(Self::SpaceFetch(de(value)?)),
             "space.fetch.ack" => Ok(Self::SpaceFetchAck(de(value)?)),
             "device.join.offer" => Ok(Self::DeviceJoinOffer(de(value)?)),
@@ -954,6 +1001,34 @@ impl WireMessage {
                 if idx.entries.len() > MAX_SEND_ENTRIES {
                     return Err(WireError::InvalidField("space.index.entries length"));
                 }
+                if let Some(snap) = &idx.snapshot_id {
+                    validate_identifier(snap, MAX_ID_LEN, "space.index.snapshot_id")?;
+                }
+                if let Some(fid) = &idx.cursor_folder_id {
+                    validate_identifier(fid, MAX_ID_LEN, "space.index.cursor_folder_id")?;
+                }
+                if let Some(rel) = &idx.cursor_rel_path {
+                    validate_relative_path(rel)?;
+                }
+            }
+            Self::SpaceIndexPageAck(ack) => {
+                validate_identifier(&ack.space_id, MAX_ID_LEN, "space.index.page_ack.space_id")?;
+                if let Some(snap) = &ack.snapshot_id {
+                    validate_identifier(snap, MAX_ID_LEN, "space.index.page_ack.snapshot_id")?;
+                }
+                if let Some(fid) = &ack.resume_after_folder_id {
+                    validate_identifier(
+                        fid,
+                        MAX_ID_LEN,
+                        "space.index.page_ack.resume_after_folder_id",
+                    )?;
+                }
+                if let Some(rel) = &ack.resume_after_rel_path {
+                    validate_relative_path(rel)?;
+                }
+                if let Some(reason) = &ack.reason {
+                    validate_reason_text(reason, MAX_REASON_LEN, "space.index.page_ack.reason")?;
+                }
             }
             Self::SpaceFetch(req) => {
                 validate_identifier(&req.space_id, MAX_ID_LEN, "space.fetch.space_id")?;
@@ -1055,6 +1130,7 @@ impl Serialize for WireMessage {
             Self::SpaceInvite(v) => to_object(v)?,
             Self::SpaceInviteAck(v) => to_object(v)?,
             Self::SpaceIndex(v) => to_object(v)?,
+            Self::SpaceIndexPageAck(v) => to_object(v)?,
             Self::SpaceFetch(v) => to_object(v)?,
             Self::SpaceFetchAck(v) => to_object(v)?,
             Self::DeviceJoinOffer(v) => to_object(v)?,

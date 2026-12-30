@@ -19,8 +19,9 @@ pub use message::{
     PeersSync, RESUME_BLOCK_BYTES, RelayCircuitReady, RelayLookup, RelayLookupResult,
     RelayOpenCircuit, RelayPunch, RelayPunchAck, RelayRegister, RelayRegisterAck, RelayVoucherAck,
     RelayVoucherRegister, ResumeOffset, SendAnswer, SendDone, SendEntry, SendOffer, ShareRedeem,
-    ShareRedeemAck, SpaceFetch, SpaceFetchAck, SpaceIndex, SpaceInvite, SpaceInviteAck, TunnelOk,
-    TunnelOpen, WireErrorMessage, WireMessage, align_resume_offset, negotiate_hello,
+    ShareRedeemAck, SpaceFetch, SpaceFetchAck, SpaceIndex, SpaceIndexPageAck, SpaceInvite,
+    SpaceInviteAck, TunnelOk, TunnelOpen, WireErrorMessage, WireMessage, align_resume_offset,
+    negotiate_hello,
 };
 pub use path::{
     MAX_PATH_COMPONENT_BYTES, MAX_PATH_DEPTH, MAX_REL_PATH_BYTES, validate_relative_path,

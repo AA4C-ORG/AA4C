@@ -168,6 +168,10 @@ struct SyncParams {
     peer_device: Option<String>,
     #[serde(default)]
     peer_addr: Option<String>,
+    /// P1-03：可选指定必须确认送达的设备列表（设备公钥 hex 或短指纹，例如常开 NAS）；
+    /// 若指定设备未确认持有全部最新文件，结果绝不报 `confirmed`。
+    #[serde(default)]
+    required_peers: Vec<String>,
 }
 
 struct FoldersSync(CommandDescriptor);
@@ -193,6 +197,7 @@ impl Command for FoldersSync {
             parsed.folder_id.as_deref(),
             parsed.peer_device.as_deref(),
             parsed.peer_addr.as_deref(),
+            &parsed.required_peers,
         )
     }
 }
@@ -325,7 +330,8 @@ pub(super) fn register(engine: &mut Engine) {
                 "space_id": {"type": "string"},
                 "folder_id": {"type": "string"},
                 "peer_device": {"type": "string"},
-                "peer_addr": {"type": "string"}
+                "peer_addr": {"type": "string"},
+                "required_peers": {"type": "array", "items": {"type": "string"}}
             },
             "additionalProperties": false
         }),
