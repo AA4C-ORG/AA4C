@@ -378,7 +378,7 @@ pub(crate) fn start_ipc_server(
 ) -> Result<IpcServerGuard, CommandError> {
     let token = generate_ipc_token()?;
 
-    let bound = live.runtime.block_on(async {
+    let bound: io::Result<BoundIpcListener> = live.runtime.block_on(async {
         #[cfg(unix)]
         {
             let sock_path = data_dir.join(IPC_SOCKET_FILE);
@@ -387,7 +387,7 @@ pub(crate) fn start_ipc_server(
                 let _ = fs::remove_file(&sock_path);
                 if let Ok(listener) = tokio::net::UnixListener::bind(&sock_path) {
                     set_owner_only_permissions(&sock_path);
-                    return Ok::<BoundIpcListener, io::Error>(BoundIpcListener::Unix {
+                    return Ok(BoundIpcListener::Unix {
                         listener,
                         path: sock_path,
                     });
