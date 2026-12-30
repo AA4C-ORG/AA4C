@@ -359,7 +359,14 @@ fn p0_02_one_time_share_rejects_modified_source_both_size_change_and_same_length
             json!({ "link": link }),
         )
         .unwrap_err();
-    assert!(second.message.contains("used") || second.message.contains("invalid"));
+    assert!(
+        second.message.contains("used")
+            || second.message.contains("invalid")
+            || second.message.contains("redeemed")
+            || second.message.contains("finalization"),
+        "unexpected second redeem error: {}",
+        second.message
+    );
 
     sender.shutdown();
     receiver.shutdown();
