@@ -65,3 +65,44 @@ fn run_command_returns_json_and_stable_exit_codes() {
     let bad_json = aa4c(&["run", "status.show", "--params", "{bad", "--json"]);
     assert_eq!(bad_json.status.code(), Some(2));
 }
+
+#[test]
+fn up_with_relay_flag_starts_successfully_without_permission_denied() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aa4c"))
+        .args([
+            "up",
+            "--home",
+            &tmp.path().to_string_lossy(),
+            "--bind",
+            "127.0.0.1:0",
+            "--relay",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let read_bytes = reader.read_line(&mut line).unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert!(
+        read_bytes > 0,
+        "expected engine.ready line from `aa4c up --relay`"
+    );
+    let ready: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(ready["type"], "engine.ready");
+    assert_eq!(ready["relay"]["enabled"], true);
+    assert!(ready["relay"]["tcp_fallback_addr"].as_str().is_some());
+    assert!(
+        ready.get("device_pubkey").is_none(),
+        "ready log should not dump raw device pubkey"
+    );
+}

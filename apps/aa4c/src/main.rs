@@ -41,12 +41,7 @@ fn print_error(err: &CommandError, as_json: bool) -> ExitCode {
 }
 
 fn default_home() -> PathBuf {
-    if let Ok(home) = std::env::var("AA4C_HOME")
-        && !home.is_empty()
-    {
-        return PathBuf::from(home);
-    }
-    std::env::temp_dir().join("aa4c-home")
+    aa4c_engine::default_data_dir()
 }
 
 fn commands(json_out: bool) -> Result<(), String> {
@@ -274,6 +269,8 @@ fn run_send(args: &[&str]) -> ExitCode {
 fn run_up(args: &[&str]) -> ExitCode {
     let mut home = default_home();
     let mut bind: SocketAddr = SocketAddr::from(([0, 0, 0, 0], 0));
+    let mut relay_udp_bind: Option<SocketAddr> = None;
+    let mut relay_tcp_bind: Option<SocketAddr> = None;
     let mut everyone = false;
     let mut enable_relay = false;
     let mut public_addr: Option<String> = None;
@@ -303,6 +300,34 @@ fn run_up(args: &[&str]) -> ExitCode {
                 }
                 idx += 2;
             }
+            Some("--relay-udp-bind") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--relay-udp-bind requires <ip:port>");
+                    return ExitCode::from(2);
+                };
+                match v.parse::<SocketAddr>() {
+                    Ok(addr) => relay_udp_bind = Some(addr),
+                    Err(e) => {
+                        eprintln!("invalid --relay-udp-bind address: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
+            Some("--relay-tcp-bind") => {
+                let Some(&v) = args.get(idx + 1) else {
+                    eprintln!("--relay-tcp-bind requires <ip:port>");
+                    return ExitCode::from(2);
+                };
+                match v.parse::<SocketAddr>() {
+                    Ok(addr) => relay_tcp_bind = Some(addr),
+                    Err(e) => {
+                        eprintln!("invalid --relay-tcp-bind address: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+                idx += 2;
+            }
             Some("--everyone") => {
                 everyone = true;
                 idx += 1;
@@ -327,7 +352,15 @@ fn run_up(args: &[&str]) -> ExitCode {
         }
     }
 
-    let mut opts = EngineOptions::new(home).with_bind_addr(bind);
+    let mut opts = EngineOptions::new(home)
+        .with_bind_addr(bind)
+        .with_lan_discovery(!bind.ip().is_loopback());
+    if let Some(addr) = relay_udp_bind {
+        opts = opts.with_relay_udp_bind(addr);
+    }
+    if let Some(addr) = relay_tcp_bind {
+        opts = opts.with_relay_tcp_bind(addr);
+    }
     if let Ok(name) = std::env::var("AA4C_DEVICE_NAME")
         && !name.is_empty()
     {
@@ -345,12 +378,17 @@ fn run_up(args: &[&str]) -> ExitCode {
             json!({"mode": "everyone", "duration_secs": 600}),
         );
     }
+    // `aa4c up --relay` 是本地运维人员在终端显式发起的人工开关（MCP 严禁调用 trust 级命令）。
     let relay_info = if enable_relay {
         let mut params = serde_json::Map::new();
         if let Some(addr) = public_addr {
             params.insert("public_addr".to_string(), Value::String(addr));
         }
-        match engine.run(&CallerContext::cli(), "relay.enable", Value::Object(params)) {
+        match engine.run(
+            &CallerContext::ui(true),
+            "relay.enable",
+            Value::Object(params),
+        ) {
             Ok(val) => Some(val),
             Err(err) => {
                 engine.shutdown();
@@ -358,17 +396,20 @@ fn run_up(args: &[&str]) -> ExitCode {
             }
         }
     } else {
-        None
+        engine
+            .run(&CallerContext::cli(), "relay.status", json!({}))
+            .ok()
     };
 
     let events = engine.subscribe();
     if let (Some(id), Some(addr)) = (engine.local_identity(), engine.local_addr()) {
+        // 按 security.md 日志规范仅输出指纹与监听/可达地址，不向 stdout 倾倒完整原始公钥。
         let ready = json!({
             "type": "engine.ready",
             "person_fingerprint": id.person.fingerprint().short_hex(),
             "device_fingerprint": id.device.fingerprint().short_hex(),
-            "device_pubkey": id.device.to_hex(),
             "local_addr": addr.to_string(),
+            "advertise_addr": engine.advertise_addr().map(|a| a.to_string()),
             "relay": relay_info,
         });
         if let Ok(text) = serde_json::to_string(&ready) {
@@ -559,7 +600,13 @@ fn run_relay(args: &[&str]) -> ExitCode {
             params.insert("max_bandwidth_mbps".to_string(), Value::from(bw));
         }
     }
-    let res = engine.run(&CallerContext::cli(), cmd_id, Value::Object(params));
+    let ctx = if cmd_id == "relay.status" {
+        CallerContext::cli()
+    } else {
+        // `aa4c relay enable/disable` 是本地终端人工显式启停中转站命令。
+        CallerContext::ui(true)
+    };
+    let res = engine.run(&ctx, cmd_id, Value::Object(params));
     engine.shutdown();
     match res {
         Ok(val) => {
