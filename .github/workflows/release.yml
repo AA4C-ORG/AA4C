@@ -100,12 +100,13 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          REPO="${GITHUB_REPOSITORY}"
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
-              gh release create "$TAG" --prerelease --title "AA4C $TAG" --generate-notes artifacts/*
+              gh release create "$TAG" --repo "$REPO" --prerelease --title "AA4C $TAG" --generate-notes artifacts/*
             else
-              gh release create "$TAG" --title "AA4C $TAG" --generate-notes artifacts/*
+              gh release create "$TAG" --repo "$REPO" --title "AA4C $TAG" --generate-notes artifacts/*
             fi
           else
-            gh release upload "$TAG" artifacts/* --clobber
+            gh release upload "$TAG" --repo "$REPO" artifacts/* --clobber
           fi
