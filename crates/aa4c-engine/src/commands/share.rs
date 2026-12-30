@@ -118,6 +118,8 @@ impl Command for ShareList {
                     "expires_at": s.expires_at,
                     "used": s.used,
                     "revoked": s.revoked,
+                    "state": s.state,
+                    "last_delivery_id": s.last_delivery_id,
                     "entries_count": s.paths.len(),
                     "has_text": s.text.is_some(),
                     "total_bytes": s.total_bytes,

@@ -124,7 +124,27 @@ pub struct PersistedMyDevice {
     pub revoked: bool,
 }
 
-/// 已持久化的离线待发送队列条目（仅非受限主机路径/文字可跨重启恢复，重投前需重新校验文件与目标关系）。
+/// 已确认源文件的版本指纹（相对路径、精确字节数与 BLAKE3 摘要），防重投/取件静默交付改写内容（P0-02）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileFingerprint {
+    pub path: String,
+    pub size: u64,
+    pub blake3_hex: String,
+}
+
+/// 一次性发送链接的持久化核销状态机（P0-05）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareRedemptionState {
+    #[default]
+    Available,
+    Reserved,
+    DeliveredPendingFinalize,
+    Redeemed,
+    Revoked,
+}
+
+/// 已持久化的离线待发送队列条目（仅非受限主机路径/文字可跨重启恢复，重投前需重新校验文件版本指纹与目标关系）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistedQueuedSend {
     pub id: String,
@@ -136,6 +156,8 @@ pub struct PersistedQueuedSend {
     pub files: Vec<String>,
     #[serde(default)]
     pub host_paths: Vec<String>,
+    #[serde(default)]
+    pub file_fingerprints: Vec<FileFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub attempts: u32,
@@ -343,7 +365,13 @@ pub struct ShareRecord {
     pub used: bool,
     pub revoked: bool,
     #[serde(default)]
+    pub state: ShareRedemptionState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_delivery_id: Option<String>,
+    #[serde(default)]
     pub paths: Vec<String>,
+    #[serde(default)]
+    pub file_fingerprints: Vec<FileFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default)]

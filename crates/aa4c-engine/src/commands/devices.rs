@@ -122,17 +122,49 @@ impl Command for DevicesRevoke {
                 "devices.revoke is not implemented yet",
             ));
         };
-        let target_key = if let Ok(k) = PublicKey::from_hex(&parsed.device) {
+        let needle = parsed.device.strip_prefix("my:").unwrap_or(&parsed.device);
+        let target_key = if let Ok(k) = PublicKey::from_hex(needle) {
             k
         } else {
             let devices = live.list_my_devices();
-            let matched = devices
-                .into_iter()
-                .find(|d| d.device_fingerprint == parsed.device || d.name == parsed.device)
-                .ok_or_else(|| {
-                    CommandError::not_found(format!("device `{}` not found", parsed.device))
-                })?;
-            PublicKey::from_hex(&matched.device_hex)
+            // 优先匹配唯一短指纹；按显示名查找时，若有多台同名设备必须报歧义并零吊销（P0-03）。
+            let fp_matches: Vec<_> = devices
+                .iter()
+                .filter(|d| !d.is_self && d.device_fingerprint == needle)
+                .collect();
+            let chosen = if let [only] = fp_matches.as_slice() {
+                *only
+            } else {
+                let name_matches: Vec<_> = devices
+                    .iter()
+                    .filter(|d| !d.is_self && !d.revoked && d.name == needle)
+                    .collect();
+                match name_matches.as_slice() {
+                    [only] => *only,
+                    [] => {
+                        return Err(CommandError::not_found(format!(
+                            "device `{}` not found",
+                            parsed.device
+                        )));
+                    }
+                    many => {
+                        let candidates: Vec<String> = many
+                            .iter()
+                            .map(|d| format!("{} ({})", d.name, d.device_fingerprint))
+                            .collect();
+                        return Err(CommandError::invalid_params(format!(
+                            "device `{}` is ambiguous ({} matching devices); refusing to revoke",
+                            parsed.device,
+                            many.len()
+                        ))
+                        .with_hint(format!(
+                            "specify the exact device fingerprint: {}",
+                            candidates.join(", ")
+                        )));
+                    }
+                }
+            };
+            PublicKey::from_hex(&chosen.device_hex)
                 .map_err(|_| CommandError::internal("corrupt device hex"))?
         };
         let rev = live.revoke_my_device(

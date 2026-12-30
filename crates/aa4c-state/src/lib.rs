@@ -15,10 +15,10 @@ pub use granted_root::{GrantedRoot, RootEntry};
 pub use secret::{DiscoverySecret, FileSecretStore, SecretBytes, SecretStore};
 pub use store::{
     AddressCacheEntry, CURRENT_SCHEMA_VERSION, ContactRecord, DEFAULT_ADDRESS_TTL_SECS,
-    FolderIndexEntry, FolderSyncMode, InstalledPluginRecord, InviteRecord, KnownRelayRecord,
-    LocalIdentityRecord, MAX_ADDRESS_FAILURES, PersistedMyDevice, PersistedQueuedSend,
-    PublishedService, ReceiveMode, ReceivePolicy, RelaySettings, ShareRecord, SharedFolderRecord,
-    SpaceRecord, StateStore,
+    FileFingerprint, FolderIndexEntry, FolderSyncMode, InstalledPluginRecord, InviteRecord,
+    KnownRelayRecord, LocalIdentityRecord, MAX_ADDRESS_FAILURES, PersistedMyDevice,
+    PersistedQueuedSend, PublishedService, ReceiveMode, ReceivePolicy, RelaySettings, ShareRecord,
+    ShareRedemptionState, SharedFolderRecord, SpaceRecord, StateStore,
 };
 
 /// 解析当前平台的 AA4C 默认持久化数据目录（避免使用重启即清理的系统临时目录）。

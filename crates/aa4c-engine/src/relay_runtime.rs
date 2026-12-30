@@ -1,7 +1,7 @@
 //! S8 跨网连接阶梯、自建中转站控制流、邀请链接与一次性发送链接运行时逻辑。
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +19,7 @@ use aa4c_net::{
 };
 use aa4c_state::{
     ContactRecord, DiscoverySecret, InviteRecord, KnownRelayRecord, RelaySettings, ShareRecord,
+    ShareRedemptionState,
 };
 use aa4c_types::{CommandError, ErrorCode};
 use aa4c_wire::{
@@ -53,6 +54,8 @@ pub(crate) struct InviteLinkPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_control_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_tcp_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_device: Option<String>,
     pub expires_at: u64,
 }
@@ -69,6 +72,8 @@ pub(crate) struct ShareLinkPayload {
     pub addrs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_control_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_tcp_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_device: Option<String>,
     pub expires_at: u64,
@@ -181,7 +186,118 @@ pub(crate) fn base64url_decode(input: &str) -> Result<Vec<u8>, CommandError> {
     Ok(out)
 }
 
+/// 格式化 `host:port`（自动给 IPv6 字面量加方括号）。
+fn format_host_port(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// 从配置中的 `public_addr`（支持 `ip:port`、`[ipv6]:port`、`host:port` 或纯主机）提取主机部分与可选端口。
+fn parse_public_host_port(public_addr: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = public_addr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
+        return Some((sock.ip().to_string(), Some(sock.port())));
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some((ip.to_string(), None));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        let port = after.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        if !host.is_empty() {
+            return Some((host.to_string(), port));
+        }
+        return None;
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.is_empty()
+        && let Ok(port) = port_str.parse::<u16>()
+    {
+        return Some((host.to_string(), Some(port)));
+    }
+    Some((trimmed.to_string(), None))
+}
+
+/// 解析 `SocketAddr` 或 `host:port`（支持 DDNS 域名）。
+fn resolve_socket_addr(raw: &str) -> Option<SocketAddr> {
+    if let Ok(sock) = raw.parse::<SocketAddr>() {
+        return Some(sock);
+    }
+    raw.to_socket_addrs().ok()?.next()
+}
+
+/// P0-07：解析中转站通告的 `relay_data_addr`。若中转站在容器内绑定 `0.0.0.0:<port>` 等通配地址，
+/// 或在跨主机场景错误通告了回环地址，自动使用控制面已连通的 `relay_ctrl_addr.ip()` 替换，保留数据面端口。
+fn resolve_relay_data_addr(raw: &str, relay_ctrl_addr: SocketAddr) -> Option<SocketAddr> {
+    let parsed = resolve_socket_addr(raw)?;
+    if parsed.ip().is_unspecified()
+        || (parsed.ip().is_loopback() && !relay_ctrl_addr.ip().is_loopback())
+    {
+        Some(SocketAddr::new(relay_ctrl_addr.ip(), parsed.port()))
+    } else {
+        Some(parsed)
+    }
+}
+
+/// P0-07：计算某个中转端口对外通告的地址，严禁对外公布 `0.0.0.0` / `[::]` 通配地址。
+fn compute_advertised_relay_addr(
+    listen_addr: SocketAddr,
+    public_addr: Option<&str>,
+    lan_ip: Option<IpAddr>,
+    preserve_public_port: bool,
+) -> Option<String> {
+    if let Some(pub_str) = public_addr
+        && let Some((host, pub_port)) = parse_public_host_port(pub_str)
+    {
+        let port = if preserve_public_port {
+            pub_port.unwrap_or(listen_addr.port())
+        } else {
+            listen_addr.port()
+        };
+        return Some(format_host_port(&host, port));
+    }
+    if listen_addr.ip().is_unspecified() {
+        lan_ip.map(|ip| SocketAddr::new(ip, listen_addr.port()).to_string())
+    } else {
+        Some(listen_addr.to_string())
+    }
+}
+
+struct AdvertisedRelayEndpoints {
+    control_addr: Option<String>,
+    data_addr: Option<String>,
+    tcp_fallback_addr: Option<String>,
+}
+
 impl LiveRuntime {
+    fn advertised_relay_endpoints(&self, settings: &RelaySettings) -> AdvertisedRelayEndpoints {
+        let lan_ip = self
+            .advertise_addr()
+            .map(|a| a.ip())
+            .filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+        let pub_ref = settings.public_addr.as_deref();
+        let control_addr = compute_advertised_relay_addr(self.local_addr, pub_ref, lan_ip, true);
+        let data_addr =
+            compute_advertised_relay_addr(self.relay_server.data_addr(), pub_ref, lan_ip, false);
+        let tcp_fallback_addr = self.relay_tcp_addr().and_then(|tcp_listen| {
+            // 若 TCP 回退与控制面同端口且配置了公网端口映射，沿用公网端口；否则保留 TCP 监听端口。
+            let preserve_pub_port = tcp_listen.port() == self.local_addr.port();
+            compute_advertised_relay_addr(tcp_listen, pub_ref, lan_ip, preserve_pub_port)
+        });
+        AdvertisedRelayEndpoints {
+            control_addr,
+            data_addr,
+            tcp_fallback_addr,
+        }
+    }
+
     pub(crate) fn relay_status_json(&self) -> Result<Value, CommandError> {
         let settings = {
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -196,26 +312,46 @@ impl LiveRuntime {
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?
         };
         let stats = self.relay_server.stats();
+        let endpoints = self.advertised_relay_endpoints(&settings);
         let has_public_addr = settings.public_addr.is_some();
         let non_loopback_listen = !self.local_addr.ip().is_loopback();
-        let reachable_externally = has_public_addr;
-        let reachability_note = if !settings.enabled {
-            "中转站未开启"
+        // P0-07：区分「已配置但未验证」与「已实测外网可达」，不再仅凭填了 public_addr 就把布尔值标成 true。
+        let reachability_state = if !settings.enabled {
+            "disabled"
         } else if has_public_addr {
-            "中转站已开启并配置公网地址（尚未执行外部探针实测，请确认防火墙/路由器已放行控制面、UDP 数据面与 TCP 回退端口）"
-        } else if non_loopback_listen {
-            "中转站已开启并监听本地网卡，但尚未配置公网地址/DDNS，当前仅保证同局域网可达"
+            "configured_unverified"
+        } else if non_loopback_listen && endpoints.control_addr.is_some() {
+            "lan_only"
         } else {
-            "它暂时只能在回环/本机内被访问，暂帮不了外面的设备（请绑定非回环地址并配置公网 IPv6、DDNS 或路由器端口映射）"
+            "loopback_only"
+        };
+        let reachability_note = match reachability_state {
+            "disabled" => "中转站未开启",
+            "configured_unverified" => {
+                "中转站已开启并配置公网地址（尚未执行外部探针实测，请确认防火墙/路由器已放行控制面、UDP 数据面与 TCP 回退端口）"
+            }
+            "lan_only" => {
+                "中转站已开启并监听本地网卡，但尚未配置公网地址/DDNS，当前仅保证同局域网可达"
+            }
+            _ => {
+                "它暂时只能在回环/本机内被访问，暂帮不了外面的设备（请绑定非回环地址并配置公网 IPv6、DDNS 或路由器端口映射）"
+            }
         };
 
         Ok(json!({
             "enabled": settings.enabled,
-            "control_addr": self.local_addr.to_string(),
-            "data_addr": self.relay_server.data_addr().to_string(),
-            "tcp_fallback_addr": self.relay_tcp_addr().map(|a| a.to_string()),
+            "control_addr": endpoints.control_addr,
+            "data_addr": endpoints.data_addr,
+            "tcp_fallback_addr": endpoints.tcp_fallback_addr,
+            "listen_control_addr": self.local_addr.to_string(),
+            "listen_data_addr": self.relay_server.data_addr().to_string(),
+            "listen_tcp_fallback_addr": self.relay_tcp_addr().map(|a| a.to_string()),
             "public_addr": settings.public_addr,
-            "reachable_externally": reachable_externally,
+            "public_addr_configured": has_public_addr,
+            "reachability_state": reachability_state,
+            "externally_verified": false,
+            "reachable_externally": false,
+            "last_verified_at": Value::Null,
             "reachability_note": reachability_note,
             "limits": {
                 "max_bandwidth_mbps": settings.max_bandwidth_mbps,
@@ -244,6 +380,7 @@ impl LiveRuntime {
                     "device_fingerprint": r.device.fingerprint().short_hex(),
                     "control_addr": r.control_addr,
                     "data_addr": r.data_addr,
+                    "tcp_fallback_addr": r.tcp_fallback_addr,
                     "is_social": r.is_social,
                 }))
                 .collect::<Vec<_>>(),
@@ -292,14 +429,14 @@ impl LiveRuntime {
                 .set_relay_settings(&settings)
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         }
-        self.relay_server
-            .update_limits(limits_from_settings(&settings));
+        self.refresh_relay_limits();
+        let endpoints = self.advertised_relay_endpoints(&settings);
         self.events.publish(
             "relay.changed",
             json!({
                 "enabled": true,
-                "control_addr": self.local_addr.to_string(),
-                "data_addr": self.relay_server.data_addr().to_string(),
+                "control_addr": endpoints.control_addr,
+                "data_addr": endpoints.data_addr,
             }),
         );
         self.relay_status_json()
@@ -439,7 +576,7 @@ impl LiveRuntime {
         }))
     }
 
-    /// 刷新中转站授权上限（合并按联系人授权与按空间展开后的活跃成员）。
+    /// 刷新中转站授权上限（合并按联系人授权与按空间展开后的活跃成员）及对外通告数据面地址（P0-07）。
     pub(crate) fn refresh_relay_limits(&self) {
         let settings = {
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -448,6 +585,9 @@ impl LiveRuntime {
         let allowed = self.effective_social_allowed_persons(&settings);
         self.relay_server
             .update_limits(limits_from_settings_with_allowed(&settings, allowed));
+        let endpoints = self.advertised_relay_endpoints(&settings);
+        self.relay_server
+            .set_advertised_data_addr(endpoints.data_addr);
     }
 
     /// 配置一台已知中转站并向其建立持久登记流：优先 UDP QUIC 控制面，UDP 不可达时自动回退至 TLS 1.3 over TCP（ADR 0022）。
@@ -466,23 +606,26 @@ impl LiveRuntime {
                 .map_err(|_| CommandError::invalid_params("invalid relay person public key"))?,
             None => self.local_identity().person,
         };
-        let control_addr: SocketAddr = control_addr_str
-            .parse()
-            .map_err(|_| CommandError::invalid_params("invalid relay control_addr"))?;
-        let tcp_fallback_addr: Option<SocketAddr> = match tcp_fallback_addr_str {
-            Some(s) => Some(
-                s.parse()
-                    .map_err(|_| CommandError::invalid_params("invalid relay tcp_fallback_addr"))?,
-            ),
-            None => None,
-        };
+        let control_addr: SocketAddr = resolve_socket_addr(control_addr_str)
+            .ok_or_else(|| CommandError::invalid_params("invalid relay control_addr"))?;
+        let tcp_fallback_addr: Option<SocketAddr> =
+            match tcp_fallback_addr_str {
+                Some(s) => Some(resolve_socket_addr(s).ok_or_else(|| {
+                    CommandError::invalid_params("invalid relay tcp_fallback_addr")
+                })?),
+                None => None,
+            };
         let handshake_ctx = self.handshake_context()?;
         let device_key = self.load_device_key()?;
-        let advertised_addrs = vec![ObservedAddr {
-            addr: self.local_addr.to_string(),
-            kind: AddrKind::Lan,
-            observed_at: now_secs(),
-        }];
+        let advertised_addrs: Vec<ObservedAddr> = self
+            .advertise_addr()
+            .into_iter()
+            .map(|addr| ObservedAddr {
+                addr: addr.to_string(),
+                kind: AddrKind::Lan,
+                observed_at: now_secs(),
+            })
+            .collect();
 
         let this = Arc::clone(self);
         let udp_timeout = if tcp_fallback_addr.is_some() {
@@ -564,8 +707,8 @@ impl LiveRuntime {
                                 }
                             };
                             if let WireMessage::RelayCircuitReady(ready) = msg
-                                && let Ok(relay_data_addr) =
-                                    ready.relay_data_addr.parse::<SocketAddr>()
+                                && let Some(relay_data_addr) =
+                                    resolve_relay_data_addr(&ready.relay_data_addr, control_addr)
                                 && let Some(cid) = hex_decode_exact::<16>(&ready.circuit_id)
                                 && let Ok(bridge) = RelayClientBridge::spawn_responder(
                                     relay_data_addr,
@@ -651,7 +794,7 @@ impl LiveRuntime {
         &self,
         peer_key: PublicKey,
         direct_candidates: Vec<DirectCandidate>,
-        explicit_relay: Option<(PublicKey, SocketAddr)>,
+        explicit_relay: Option<(PublicKey, SocketAddr, Option<SocketAddr>)>,
         voucher_digest: Option<String>,
     ) -> Result<LadderConnection, CommandError> {
         let handshake_ctx = self.handshake_context()?;
@@ -706,30 +849,57 @@ impl LiveRuntime {
             }
         }
 
-        // 2. 收集候选可用中转站（显式指定优先，再查本地已知中转站列表，同时记录可选 TLS/TCP 回退地址）。
+        // 2. 收集候选可用中转站（显式指定优先，并与本地已知中转站/本机记录按 device 合并保留 TCP 回退地址；
+        // 对全新接收端仅持链接且未携带独立 TCP 端口时，默认推导同端口 ctrl 作为 TLS/TCP 回退候选，P0-07）。
         let mut relays: Vec<(PublicKey, SocketAddr, Option<SocketAddr>)> = Vec::new();
-        if let Some((dev, ctrl)) = explicit_relay {
-            relays.push((dev, ctrl, None));
-        }
         let known_relays = {
             let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
             store.list_known_relays().unwrap_or_default()
         };
+        if let Some((dev, ctrl, explicit_tcp)) = explicit_relay {
+            let merged_tcp = explicit_tcp
+                .or_else(|| {
+                    known_relays
+                        .iter()
+                        .find(|r| r.device == dev)
+                        .and_then(|r| r.tcp_fallback_addr.as_deref())
+                        .and_then(resolve_socket_addr)
+                })
+                .or_else(|| {
+                    if self.relay_server.current_limits().enabled
+                        && self.local_identity().device == dev
+                    {
+                        self.relay_tcp_addr()
+                    } else {
+                        None
+                    }
+                })
+                .or(Some(ctrl));
+            relays.push((dev, ctrl, merged_tcp));
+        }
         for rec in known_relays {
-            if let Ok(addr) = rec.control_addr.parse::<SocketAddr>()
-                && !relays.iter().any(|(d, _, _)| *d == rec.device)
-            {
+            if let Some(addr) = resolve_socket_addr(&rec.control_addr) {
                 let tcp_addr = rec
                     .tcp_fallback_addr
                     .as_deref()
-                    .and_then(|s| s.parse::<SocketAddr>().ok());
-                relays.push((rec.device, addr, tcp_addr));
+                    .and_then(resolve_socket_addr);
+                if let Some(existing) = relays.iter_mut().find(|(d, _, _)| *d == rec.device) {
+                    if existing.2.is_none() && tcp_addr.is_some() {
+                        existing.2 = tcp_addr;
+                    }
+                } else {
+                    relays.push((rec.device, addr, tcp_addr));
+                }
             }
         }
         // 若本机自己就开启了中转站，也纳入本地汇合候选。
         if self.relay_server.current_limits().enabled {
             let self_dev = self.local_identity().device;
-            if !relays.iter().any(|(d, _, _)| *d == self_dev) {
+            if let Some(existing) = relays.iter_mut().find(|(d, _, _)| *d == self_dev) {
+                if existing.2.is_none() {
+                    existing.2 = self.relay_tcp_addr();
+                }
+            } else {
                 relays.push((self_dev, self.local_addr, self.relay_tcp_addr()));
             }
         }
@@ -835,7 +1005,8 @@ impl LiveRuntime {
             relay_peer.close(b"done");
 
             if let Some(WireMessage::RelayCircuitReady(ref ready)) = circuit_res
-                && let Ok(relay_data_addr) = ready.relay_data_addr.parse::<SocketAddr>()
+                && let Some(relay_data_addr) =
+                    resolve_relay_data_addr(&ready.relay_data_addr, *relay_ctrl_addr)
             {
                 match connect_via_relay_circuit(
                     &self.endpoint,
@@ -914,12 +1085,12 @@ impl LiveRuntime {
         Err(CommandError::new(code, kind.user_message_zh()).with_hint(kind.suggestion_zh()))
     }
 
-    /// 登记一张一次性链接担保许可到可用的中转站（若有）。
+    /// 登记一张一次性链接担保许可到可用的中转站（若有），返回 `(control_addr, tcp_addr, relay_device_hex)`。
     fn register_voucher_if_relay_available(
         &self,
         raw_token: &str,
         expires_at: u64,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, Option<String>) {
         let digest_hex = hex_encode(&derive_voucher_digest(raw_token));
         let self_id = self.local_identity();
 
@@ -929,7 +1100,7 @@ impl LiveRuntime {
             store.list_known_relays().unwrap_or_default()
         };
         if let Some(relay) = known.into_iter().find(|r| !r.is_social)
-            && let Ok(ctrl_addr) = relay.control_addr.parse::<SocketAddr>()
+            && let Some(ctrl_addr) = resolve_socket_addr(&relay.control_addr)
             && let Ok(handshake_ctx) = self.handshake_context()
         {
             let ok = self.runtime.block_on(async {
@@ -961,27 +1132,39 @@ impl LiveRuntime {
                 matches!(reply, WireMessage::RelayVoucherAck(a) if a.ok).then_some(())
             });
             if ok.is_some() {
-                return (Some(relay.control_addr), Some(relay.device.to_hex()));
+                return (
+                    Some(relay.control_addr),
+                    relay.tcp_fallback_addr,
+                    Some(relay.device.to_hex()),
+                );
             }
         }
 
         if self.relay_server.current_limits().enabled {
-            let _ = self.relay_server.handle_voucher_register(
-                self_id.person,
-                self_id.device,
-                &RelayVoucherRegister {
-                    voucher_digest: digest_hex,
-                    expires_at,
-                    max_bytes: DEFAULT_VOUCHER_MAX_BYTES,
-                },
-            );
-            return (
-                Some(self.local_addr.to_string()),
-                Some(self_id.device.to_hex()),
-            );
+            let settings = {
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                store.relay_settings().unwrap_or_default()
+            };
+            let endpoints = self.advertised_relay_endpoints(&settings);
+            if let Some(advertised_ctrl) = endpoints.control_addr {
+                let _ = self.relay_server.handle_voucher_register(
+                    self_id.person,
+                    self_id.device,
+                    &RelayVoucherRegister {
+                        voucher_digest: digest_hex,
+                        expires_at,
+                        max_bytes: DEFAULT_VOUCHER_MAX_BYTES,
+                    },
+                );
+                return (
+                    Some(advertised_ctrl),
+                    endpoints.tcp_fallback_addr,
+                    Some(self_id.device.to_hex()),
+                );
+            }
         }
 
-        (None, None)
+        (None, None, None)
     }
 
     /// 创建一次性联系人邀请链接：`https://aa4c.com/i/#<载荷>`。
@@ -999,7 +1182,7 @@ impl LiveRuntime {
         let token_hash_hex = hash_token_hex(&token);
         let id = format!("inv-{now}-{}", self.next_seq());
 
-        let (relay_control_addr, relay_device) =
+        let (relay_control_addr, relay_tcp_addr, relay_device) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
         let direct_addrs = if include_direct_addr {
@@ -1036,6 +1219,7 @@ impl LiveRuntime {
             token,
             addrs: direct_addrs,
             relay_control_addr: relay_control_addr.clone(),
+            relay_tcp_addr,
             relay_device: relay_device.clone(),
             expires_at,
         };
@@ -1201,8 +1385,12 @@ impl LiveRuntime {
             .collect();
         let explicit_relay = match (&payload.relay_device, &payload.relay_control_addr) {
             (Some(dev_hex), Some(addr_str)) => {
-                match (PublicKey::from_hex(dev_hex), addr_str.parse::<SocketAddr>()) {
-                    (Ok(dev), Ok(addr)) => Some((dev, addr)),
+                let tcp_opt = payload
+                    .relay_tcp_addr
+                    .as_deref()
+                    .and_then(resolve_socket_addr);
+                match (PublicKey::from_hex(dev_hex), resolve_socket_addr(addr_str)) {
+                    (Ok(dev), Some(addr)) => Some((dev, addr, tcp_opt)),
                     _ => None,
                 }
             }
@@ -1304,7 +1492,7 @@ impl LiveRuntime {
         let token_hash_hex = hash_token_hex(&token);
         let id = format!("shr-{now}-{}", self.next_seq());
 
-        let (relay_control_addr, relay_device) =
+        let (relay_control_addr, relay_tcp_addr, relay_device) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
         let direct_addrs = if include_direct_addr {
@@ -1332,16 +1520,39 @@ impl LiveRuntime {
             None
         };
 
+        let (file_fingerprints, entries_count, verified_total_bytes) = if !paths.is_empty() {
+            let path_bufs: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+            let mut plan = SendPlan::from_host_paths("share-fingerprint-check", &path_bufs)
+                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            let fps = crate::runtime::compute_plan_fingerprints(&mut plan)?;
+            let sum_bytes: u64 = fps.iter().fold(0u64, |acc, f| acc.saturating_add(f.size));
+            (
+                fps,
+                plan.entries
+                    .iter()
+                    .filter(|e| e.entry.kind == aa4c_wire::EntryKind::File)
+                    .count(),
+                sum_bytes,
+            )
+        } else {
+            (
+                Vec::new(),
+                0,
+                text.as_ref().map_or(total_bytes, |t| t.len() as u64),
+            )
+        };
+
         let local = self.local_identity();
         let payload = ShareLinkPayload {
             v: 1,
             device: local.device.to_hex(),
             name: self.config().me.device_name,
             token,
-            entries_count: paths.len(),
-            total_bytes,
+            entries_count,
+            total_bytes: verified_total_bytes,
             addrs: direct_addrs,
             relay_control_addr: relay_control_addr.clone(),
+            relay_tcp_addr,
             relay_device: relay_device.clone(),
             expires_at,
         };
@@ -1361,9 +1572,12 @@ impl LiveRuntime {
                 expires_at,
                 used: false,
                 revoked: false,
+                state: ShareRedemptionState::Available,
+                last_delivery_id: None,
                 paths,
+                file_fingerprints,
                 text,
-                total_bytes,
+                total_bytes: verified_total_bytes,
                 relay_control_addr: relay_control_addr.clone(),
                 relay_device_hex: relay_device.clone(),
             });
@@ -1376,7 +1590,7 @@ impl LiveRuntime {
             "id": id,
             "link": link,
             "expires_at": expires_at,
-            "total_bytes": total_bytes,
+            "total_bytes": verified_total_bytes,
             "has_relay_voucher": relay_control_addr.is_some(),
             "reachability_warning": reachability_warning,
             "warning": "一次性发送链接拿到即可取件（默认 1 次有效），请勿公开转发；发送设备须保持在线。",
@@ -1385,9 +1599,23 @@ impl LiveRuntime {
 
     pub(crate) fn list_shares(&self) -> Result<Vec<ShareRecord>, CommandError> {
         let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        store
+        let mut list = store
             .list_shares()
-            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for rec in &mut list {
+            if state.delivered_unfinalized_shares.contains(&rec.id) {
+                rec.state = ShareRedemptionState::DeliveredPendingFinalize;
+                rec.used = true;
+            } else if rec.revoked {
+                rec.state = ShareRedemptionState::Revoked;
+            } else if rec.used {
+                rec.state = ShareRedemptionState::Redeemed;
+            } else if state.in_flight_shares.contains(&rec.id) {
+                rec.state = ShareRedemptionState::Reserved;
+            }
+        }
+        Ok(list)
     }
 
     pub(crate) fn revoke_share(&self, id: &str) -> Result<bool, CommandError> {
@@ -1399,6 +1627,7 @@ impl LiveRuntime {
         for item in &mut list {
             if item.id == id {
                 item.revoked = true;
+                item.state = ShareRedemptionState::Revoked;
                 found = true;
             }
         }
@@ -1461,8 +1690,12 @@ impl LiveRuntime {
             .collect();
         let explicit_relay = match (&payload.relay_device, &payload.relay_control_addr) {
             (Some(dev_hex), Some(addr_str)) => {
-                match (PublicKey::from_hex(dev_hex), addr_str.parse::<SocketAddr>()) {
-                    (Ok(dev), Ok(addr)) => Some((dev, addr)),
+                let tcp_opt = payload
+                    .relay_tcp_addr
+                    .as_deref()
+                    .and_then(resolve_socket_addr);
+                match (PublicKey::from_hex(dev_hex), resolve_socket_addr(addr_str)) {
+                    (Ok(dev), Some(addr)) => Some((dev, addr, tcp_opt)),
                     _ => None,
                 }
             }
@@ -1546,17 +1779,50 @@ impl LiveRuntime {
                 ));
             };
 
+            let expected_entries_count = payload.entries_count;
+            let expected_total_bytes = payload.total_bytes;
             let outcome = receive_transfer_on_stream(
                 &conn.peer,
                 offer_send,
                 offer_recv,
                 offer,
                 &this.save_root,
-                |_o| async { OfferDecision::Accept },
+                move |o| {
+                    // P0-02：接收端强校验实际收到的传输清单是否严格符合预览确认的条目数与总字节数。
+                    let actual_files = o
+                        .entries
+                        .iter()
+                        .filter(|e| e.kind == aa4c_wire::EntryKind::File)
+                        .count();
+                    let actual_bytes: u64 = if actual_files > 0 {
+                        o.entries
+                            .iter()
+                            .filter(|e| e.kind == aa4c_wire::EntryKind::File)
+                            .fold(0u64, |acc, e| acc.saturating_add(e.size))
+                    } else {
+                        o.text.as_ref().map_or(0, |t| t.len() as u64)
+                    };
+                    let decision = if actual_files != expected_entries_count
+                        || actual_bytes != expected_total_bytes
+                    {
+                        OfferDecision::Reject(Some(format!(
+                            "share offer mismatch: previewed {expected_entries_count} files / {expected_total_bytes} bytes, received {actual_files} files / {actual_bytes} bytes"
+                        )))
+                    } else {
+                        OfferDecision::Accept
+                    };
+                    async move { decision }
+                },
                 |_p| {},
             )
             .await
-            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            .map_err(|e| match e {
+                aa4c_files::FilesError::Rejected(reason) => CommandError::new(
+                    ErrorCode::Rejected,
+                    reason.unwrap_or_else(|| "share offer rejected".to_string()),
+                ),
+                other => CommandError::new(ErrorCode::Io, other.to_string()),
+            })?;
 
             conn.peer.close(b"done");
             drop(conn.bridge);
@@ -2028,12 +2294,22 @@ pub(crate) async fn handle_inbound_share_redeem(
     let now = now_secs();
     let token_hash = hash_token_hex(&redeem.token);
 
-    // 1. 只读查有效记录，绝不在构造计划和传输完成前提前标 used=true。
+    // 1. 只读查有效记录，绝不在构造计划和传输完成前提前标 used=true；
+    // 同时拦截任何已交付待确认（DeliveredPendingFinalize）或内存中未完成落盘核销的记录（P0-05）。
     let matched: Option<ShareRecord> = {
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
         let list = store.list_shares().unwrap_or_default();
         list.into_iter().find(|rec| {
-            rec.token_hash_hex == token_hash && !rec.used && !rec.revoked && rec.expires_at > now
+            rec.token_hash_hex == token_hash
+                && !rec.used
+                && !rec.revoked
+                && !matches!(
+                    rec.state,
+                    ShareRedemptionState::DeliveredPendingFinalize
+                        | ShareRedemptionState::Redeemed
+                        | ShareRedemptionState::Revoked
+                )
+                && rec.expires_at > now
         })
     };
 
@@ -2055,10 +2331,14 @@ pub(crate) async fn handle_inbound_share_redeem(
         return;
     };
 
-    // 2. 排他预留防并发双兑；任何中途失败都会释放预留允许重试。
+    // 2. 排他预留防并发双兑，并核查内存中的待核销保护集合（P0-05）。
     let reserved = {
         let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.in_flight_shares.insert(record.id.clone())
+        if state.delivered_unfinalized_shares.contains(&record.id) {
+            false
+        } else {
+            state.in_flight_shares.insert(record.id.clone())
+        }
     };
     if !reserved {
         let _ = write_frame(
@@ -2069,7 +2349,7 @@ pub(crate) async fn handle_inbound_share_redeem(
                 entries: Vec::new(),
                 text_preview_bytes: None,
                 reason: Some(
-                    "share link is currently being redeemed by another connection".to_string(),
+                    "share link is currently being redeemed or awaiting finalization".to_string(),
                 ),
             }),
         )
@@ -2081,14 +2361,14 @@ pub(crate) async fn handle_inbound_share_redeem(
     let transfer_id = live.next_transfer_id();
     let plan = if !record.paths.is_empty() {
         let path_bufs: Vec<PathBuf> = record.paths.iter().map(PathBuf::from).collect();
-        SendPlan::from_host_paths(transfer_id, &path_bufs).ok()
+        SendPlan::from_host_paths(transfer_id.clone(), &path_bufs).ok()
     } else if let Some(text) = record.text.clone() {
-        SendPlan::text(transfer_id, text).ok()
+        SendPlan::text(transfer_id.clone(), text).ok()
     } else {
         None
     };
 
-    let Some(plan) = plan else {
+    let Some(mut plan) = plan else {
         live.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2109,6 +2389,69 @@ pub(crate) async fn handle_inbound_share_redeem(
         return;
     };
 
+    // P0-02：取件前严格校验磁盘源文件大小与 BLAKE3 是否与创建链接时确认的版本一致，防静默交付新内容。
+    if let Err(err) = crate::runtime::verify_plan_fingerprints(&mut plan, &record.file_fingerprints)
+    {
+        live.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight_shares
+            .remove(&record.id);
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ShareRedeemAck(ShareRedeemAck {
+                ok: false,
+                sender_name: None,
+                entries: Vec::new(),
+                text_preview_bytes: None,
+                reason: Some(format!(
+                    "shared source files changed after link creation: {}",
+                    err.message
+                )),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    // 持久化记录已进入 Reserved 状态及本次交付任务 ID（P0-05）。
+    let persist_reserved_ok = {
+        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+        match store.list_shares() {
+            Ok(mut list) => {
+                for rec in &mut list {
+                    if rec.id == record.id {
+                        rec.state = ShareRedemptionState::Reserved;
+                        rec.last_delivery_id = Some(transfer_id.clone());
+                    }
+                }
+                store.save_shares(&list).is_ok()
+            }
+            Err(_) => false,
+        }
+    };
+    if !persist_reserved_ok {
+        live.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight_shares
+            .remove(&record.id);
+        let _ = write_frame(
+            &mut send,
+            &WireMessage::ShareRedeemAck(ShareRedeemAck {
+                ok: false,
+                sender_name: None,
+                entries: Vec::new(),
+                text_preview_bytes: None,
+                reason: Some("failed to persist share reservation before transfer".to_string()),
+            }),
+        )
+        .await;
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
     let entries: Vec<_> = plan.entries.iter().map(|e| e.entry.clone()).collect();
     let text_preview_bytes = plan.text.as_ref().map(|t| t.len() as u64);
     let _ = write_frame(
@@ -2127,13 +2470,48 @@ pub(crate) async fn handle_inbound_share_redeem(
     let (_cancel_tx, cancel_rx) = cancel_channel();
     let transfer_res = send_transfer(peer, &plan, &cancel_rx, |_| {}).await;
 
-    // 3. 只有传输完整校验成功后才正式核销一次性链接；中途失败释放预留允许重试。
+    // 3. 只有传输完整校验成功后才正式核销一次性链接；
+    // 若已传输成功但落盘核销失败，严禁恢复为可取，立即锁定在 delivered_unfinalized_shares 并上报告警（P0-05）。
     if transfer_res.is_ok() {
+        let finalized = {
+            let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+            match store.list_shares() {
+                Ok(mut list) => {
+                    for rec in &mut list {
+                        if rec.id == record.id {
+                            rec.used = true;
+                            rec.state = ShareRedemptionState::Redeemed;
+                            rec.last_delivery_id = Some(transfer_id.clone());
+                        }
+                    }
+                    store.save_shares(&list).is_ok()
+                }
+                Err(_) => false,
+            }
+        };
+        if !finalized {
+            let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.delivered_unfinalized_shares.insert(record.id.clone());
+            state.in_flight_shares.remove(&record.id);
+            drop(state);
+            live.events.publish(
+                "share.finalize_failed",
+                json!({
+                    "share_id": record.id,
+                    "transfer_id": transfer_id,
+                    "state": "delivered_pending_finalize",
+                    "notice_zh": "一次性取件文件已发给对方，但本地核销落盘失败；已锁定该链接防止重复取件。",
+                }),
+            );
+            return;
+        }
+    } else {
+        // 传输未完成（中断/拒收/发送中文件被改写）：回滚持久化状态为 Available。
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
         if let Ok(mut list) = store.list_shares() {
             for rec in &mut list {
-                if rec.id == record.id {
-                    rec.used = true;
+                if rec.id == record.id && !rec.used && !rec.revoked {
+                    rec.state = ShareRedemptionState::Available;
                 }
             }
             let _ = store.save_shares(&list);

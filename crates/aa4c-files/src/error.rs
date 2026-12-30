@@ -18,6 +18,8 @@ pub enum FilesError {
     Cancelled(Option<String>),
     /// 单文件 BLAKE3 校验失败且耗尽重试次数。
     ChecksumMismatch { path: String },
+    /// 源文件在确认后或传输过程中发生内容/大小变化（P0-02）。
+    SourceChanged { path: String },
     /// 对端发来不符合协议顺序或声明的帧。
     Protocol(&'static str),
     /// 网络与 QUIC 错误（不清理 `.aa4c-part`，保留以便续传）。
@@ -40,6 +42,9 @@ impl fmt::Display for FilesError {
             Self::Cancelled(Some(reason)) => write!(f, "transfer cancelled: {reason}"),
             Self::Cancelled(None) => write!(f, "transfer cancelled"),
             Self::ChecksumMismatch { path } => write!(f, "BLAKE3 checksum mismatch for `{path}`"),
+            Self::SourceChanged { path } => {
+                write!(f, "source file `{path}` changed after confirmation")
+            }
             Self::Protocol(msg) => write!(f, "transfer protocol violation: {msg}"),
             Self::Net(err) => write!(f, "network error: {err}"),
             Self::Wire(err) => write!(f, "wire error: {err}"),
