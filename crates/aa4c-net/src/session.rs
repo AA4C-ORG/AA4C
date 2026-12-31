@@ -291,12 +291,30 @@ fn verify_peer_relation(
     })
 }
 
+fn format_write_err(stage: &str, err: quinn::WriteError) -> NetError {
+    match err {
+        quinn::WriteError::ConnectionLost(conn_err) => {
+            NetError::Quic(format!("{stage}: connection lost ({conn_err})"))
+        }
+        other => NetError::Quic(format!("{stage}: {other}")),
+    }
+}
+
+fn format_read_exact_err(stage: &str, err: quinn::ReadExactError) -> NetError {
+    match err {
+        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(conn_err)) => {
+            NetError::Quic(format!("{stage}: connection lost ({conn_err})"))
+        }
+        other => NetError::Quic(format!("{stage}: {other}")),
+    }
+}
+
 /// 往 QUIC 发送流写入一条带长度前缀的 `aa4c-wire` 帧。
 pub async fn write_frame(send: &mut SendStream, msg: &WireMessage) -> Result<(), NetError> {
     let bytes = encode_frame(msg)?;
     send.write_all(&bytes)
         .await
-        .map_err(|e| NetError::Quic(format!("write frame: {e}")))?;
+        .map_err(|e| format_write_err("write frame", e))?;
     Ok(())
 }
 
@@ -305,12 +323,12 @@ pub async fn read_frame(recv: &mut RecvStream) -> Result<WireMessage, NetError> 
     let mut header = [0u8; FRAME_HEADER_LEN];
     recv.read_exact(&mut header)
         .await
-        .map_err(|e| NetError::Quic(format!("read frame header: {e}")))?;
+        .map_err(|e| format_read_exact_err("read frame header", e))?;
     let body_len = decode_frame_header(header)?;
     let mut body = vec![0u8; body_len];
     recv.read_exact(&mut body)
         .await
-        .map_err(|e| NetError::Quic(format!("read frame body: {e}")))?;
+        .map_err(|e| format_read_exact_err("read frame body", e))?;
     Ok(decode_frame_body(&body)?)
 }
 
