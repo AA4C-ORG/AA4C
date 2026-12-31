@@ -2,6 +2,26 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.8] - 2026-12-31（预览版）
+
+围绕国内网络环境下载可靠性与 AI Agent / 终端免 GitHub 一句话安装体验，正式上线**独立 CLI 轻量化发布包**、**OpenSSH Ed25519 零第三方依赖发布签名**与 **`https://dl.aa4c.com`（Cloudflare R2）+ GitHub Releases 双源同步分发**；无界面版外部依赖保持 **`91 / 130`**（零新增 crate），内置命令维持 **81 条**。
+
+### 新增与增强
+
+- **同一批次独立 CLI 包与桌面组合包双轨打包**
+  - `.github/workflows/release.yml` 复用同一批 Release 编译产物，为 macOS Apple Silicon、Linux x86_64 GNU、Windows x86_64 各额外产出独立 CLI 包（`aa4c-cli-<tag>-<target>`，不含桌面程序，体积缩减约 60%–66%），并强制断言包内 `aa4c` 与桌面组合包逐字节 SHA-256 完全一致。
+- **OpenSSH Ed25519 发布签名与防降级清单**
+  - 新增公开验签公钥 [keys/release-signing.pub](keys/release-signing.pub)（指纹 `SHA256:oZUgoLvLvHXnNmoFOg1l/rp/jv0eoaMfEcVVwxlXw3M`）与 `scripts/release/build_manifest.py`，生成含 180 天有效期与双源地址的确定性 `manifest.json` 及其独立签名 `manifest.json.sig`、通道指针 `channels/<channel>.json(.sig)`，终端用户无需安装 GPG/cosign 等第三方工具即可使用系统内置 `ssh-keygen -Y verify` 验签。
+- **Cloudflare R2（`dl.aa4c.com`）公开回读硬门禁与不可变同步**
+  - 新增纯 Python 标准库 AWS SigV4 同步脚本 `scripts/release/publish_r2.py`：在 GitHub Release 校验 14 件资产原子公开后，同步全部 14 件资产至 `https://dl.aa4c.com/releases/<tag>/`（已发布标签拒绝覆写），逐件从公开 CDN 回读核对字节数、SHA-256 并重新验签，全部通过后才原子切换 `channels/<channel>.json(.sig)`。
+  - 新增自动化发布流水线测试 `scripts/release/test_release_pipeline.py` 并纳入 CI，补齐 [docs/release-signing.md](docs/release-signing.md) 与设计书相关章节。
+- **配套官方验签安装器（官网仓 `aa4c.com`）**
+  - 上线零第三方依赖的 `https://aa4c.com/install.sh`（POSIX `sh`/`awk`）与 `https://aa4c.com/install.ps1`（Windows PowerShell），支持 `dl.aa4c.com` → GitHub 自动回退、HTTP 206 断点续传与 `Content-Range` 核对、离线本地包提取（`--offline`）、`--json` 结构化输出与 `--upgrade` 失败自动回滚。
+- **版本号统一升级**
+  - 同步桌面/CLI/Android/iOS 版本号与构建号为 `0.0.8`（`8`）。
+
+---
+
 ## [v0.0.7] - 2026-12-31（预览版）
 
 集中完成 `v0.0.5 + PR #17` 深度复核全部 4 项核心可靠性 P0、桌面与移动端交互一致性 P1，以及面向人和 AI Agent 的无副作用 CLI 契约与不可变发布摘要加固；无界面版外部依赖保持 **`91 / 130`**（零新增 crate），内置命令维持 **81 条**，全工作区自动化测试增至 **131 passed, 0 failed**。

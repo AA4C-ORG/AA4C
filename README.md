@@ -6,7 +6,7 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
 命令行与 MCP 覆盖核心收发与查询能力；Agent 只在当前会话显式授权的设备和目录范围内动手，所有信任变更（加联系人、入组/吊销设备、发布服务）始终由本人确认。
 
-[![Release: v0.0.7 preview](https://img.shields.io/badge/release-v0.0.7--preview-blue)](CHANGELOG.md)
+[![Release: v0.0.8 preview](https://img.shields.io/badge/release-v0.0.8--preview-blue)](CHANGELOG.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
 [![Desktop: egui](https://img.shields.io/badge/desktop-egui-0ea5e9)](docs/adr/0023-egui-for-desktop-shell.md)
 [![Agents: CLI + MCP](https://img.shields.io/badge/agents-CLI%20%2B%20MCP-6f42c1)](book/src/surfaces/agents.md)
@@ -14,12 +14,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> **v0.0.7 开发者预览版（81 条内置命令）**：在 `v0.0.6` 全量代码侧 P1 基础上，重点完成历史默认目录升级防新建守卫与暂存校验迁移、设备入组/恢复单事务原子提交、一次性发送链接重启隔离、独立发送机仅 TCP 中转担保、发送中源文件变更队列同步、桌面与移动端目标/预览一致性，以及零副作用 CLI 自检（`version --json` / `doctor --json` / `migrate`）与引擎层强制只读 MCP（`--read-only` / `mcp config`）。预览期间请使用可丢弃的测试文件并保留原件；跨主机公网中转、真机跨平台联调与移动端正式签名仍在推进中。Agent 只能在当前会话授权范围内操作（`trust` 级信任变更默认隐藏且仅允许人确认）。详见 [CHANGELOG.md](CHANGELOG.md) 与 [aa4c.com](https://aa4c.com)。
+> **v0.0.8 开发者预览版（81 条内置命令）**：在 `v0.0.7` 全部可靠性与零副作用 CLI 能力基础上，正式上线**独立 CLI 轻量化发布包**（约 5 MiB，较桌面组合包体积减少约 60%–66%）、**OpenSSH Ed25519 零第三方依赖发布签名**（[keys/release-signing.pub](keys/release-signing.pub)）以及 **`https://dl.aa4c.com`（Cloudflare R2）与 GitHub Releases 双源同步分发**，支持国内用户与 AI Agent 脱离 GitHub 网络环境完成验签安装与 HTTP 206 断点续传。预览期间请使用可丢弃的测试文件并保留原件；跨主机公网中转、真机跨平台联调与移动端正式签名仍在推进中。Agent 只能在当前会话授权范围内操作（`trust` 级信任变更默认隐藏且仅允许人确认）。详见 [CHANGELOG.md](CHANGELOG.md)、[docs/release-signing.md](docs/release-signing.md) 与 [aa4c.com](https://aa4c.com)。
 
 ## 目录
 
 - [适用场景](#适用场景)
-- [快速开始（v0.0.7 预览版）](#快速开始v007-预览版)
+- [快速开始（v0.0.8 预览版）](#快速开始v008-预览版)
 - [功能](#功能)
 - [为 AI agent 设计](#为-ai-agent-设计)
 - [设计原则](#设计原则)
@@ -40,19 +40,19 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 - **自己的几台电脑和 NAS**：在单位或外面 SSH、远程桌面到家里的设备。
 - **AI agent**：让 agent 把报告发到你的手机、从 NAS 取回资料，或把文件交给另一台设备上的 agent 接着处理。
 
-## 快速开始（v0.0.7 预览版）
+## 快速开始（v0.0.8 预览版）
 
 ### 一句话交给有本机终端能力的 Agent 安装
 
-> 请从 `AA4C-ORG/AA4C` 的官方 GitHub Release 为当前用户安装 AA4C CLI `v0.0.7` 预览版，自动匹配系统和架构，与 `https://aa4c.com/releases/v0.0.7.json` 核对 SHA-256，已有版本或校验不符就停，安装后用 `aa4c version --json` 与 `aa4c doctor --json` 做无副作用验证并告诉我路径，不启动服务、不改我的 MCP 配置。
+> 请为当前用户安装 AA4C CLI `v0.0.8` 预览版：优先从 `https://dl.aa4c.com` 获取官方签名清单（主源不可用时再回退 GitHub Releases），自动匹配系统和处理器，先校验官方 OpenSSH Ed25519 签名与 SHA-256，已有版本或校验不符就停，安装后用 `aa4c version --json` 与 `aa4c doctor --json` 做无副作用验证并告诉我路径，不启动服务、不改我的 MCP 配置。
 
-### 手动或 Cargo 安装与无副作用验证
+### 官方验签安装器、手动下载或 Cargo 安装
 
-需要 Rust 1.88+（或直接从 [aa4c.com/install](https://aa4c.com/install/) / [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的预编译二进制并核对 SHA-256，或用 Docker 一键跑起中转站）：
+推荐使用 [aa4c.com/install](https://aa4c.com/install/) 提供的官方验签安装器（`/install.sh` / `/install.ps1`，先核对安装器 SHA-256 再运行；优先走 `dl.aa4c.com`，自动 206 续传与离线导入），或从 [aa4c.com/download](https://aa4c.com/download/) / [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台压缩包：
 
 ```bash
-# 方式 A：通过 Cargo 安装固定标签的无界面版 CLI（含 MCP 入口）
-cargo install --git https://github.com/AA4C-ORG/AA4C.git --tag v0.0.7 --locked aa4c
+# 方式 A：通过 Cargo 安装固定标签的无界面版 CLI（需 Rust 1.88+，含 MCP 入口）
+cargo install --git https://github.com/AA4C-ORG/AA4C.git --tag v0.0.8 --locked aa4c
 
 # 无副作用安装自检（退出 0，不建库、不生成身份、不监听端口）
 aa4c version --json
