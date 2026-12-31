@@ -1,7 +1,7 @@
 # 无界面版 aa4c（命令行）
 
 一个程序 `aa4c`，四种用途：**常驻服务**（NAS、服务器上无界面运行）、**命令行客户端**、**中转站**、**MCP 服务**。
-单个静态二进制，另有 Docker 镜像（`FROM scratch`）。
+单个静态二进制，另有独立 CLI 预编译包（`aa4c-cli-<tag>-<target>`，较桌面组合包体积减少约 60%~66%，同时分发于 `https://dl.aa4c.com` 与 GitHub Releases 并附 OpenSSH Ed25519 签名清单，详见 `docs/release-signing.md`）与 Docker 镜像（`FROM scratch`）。
 
 ## 当前已实现的快捷子命令与通用入口
 

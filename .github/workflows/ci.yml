@@ -39,3 +39,10 @@ jobs:
         with:
           tool: mdbook
       - run: mdbook build book
+
+  release-scripts:
+    name: release signing & R2 pipeline tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/release/test_release_pipeline.py
