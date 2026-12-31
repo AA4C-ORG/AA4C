@@ -565,17 +565,21 @@ impl DesktopApp {
                         if !dev.is_self {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui.button("选为接收人").clicked() {
-                                    self.controller.vm.selected_target = Some(SendTarget {
-                                        target_id: format!("my:{}", dev.name),
-                                        display_name: dev.name.clone(),
-                                        category_zh: "我的设备".to_string(),
-                                    });
+                                    self.controller.select_my_device(&dev);
                                 }
                                 if ui.button("远程桌面").clicked() {
-                                    self.controller.open_service_shortcut(&dev.name, "desktop");
+                                    self.controller.open_service_shortcut(
+                                        &dev.device_hex,
+                                        &dev.name,
+                                        "desktop",
+                                    );
                                 }
                                 if ui.button("SSH").clicked() {
-                                    self.controller.open_service_shortcut(&dev.name, "ssh");
+                                    self.controller.open_service_shortcut(
+                                        &dev.device_hex,
+                                        &dev.name,
+                                        "ssh",
+                                    );
                                 }
                             });
                         }

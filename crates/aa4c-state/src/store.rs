@@ -516,6 +516,72 @@ impl StateStore {
         commit_tx(wtx)
     }
 
+    /// 单笔强持久化事务原子提交身份切换（3.1 P0）：
+    /// 同时写入新本地身份、同步的吊销列表、联系人及其发现密钥、以及「我的设备」列表；
+    /// 任一子项失败整笔事务自动回滚，杜绝半切换造成内存与磁盘分裂。
+    pub fn commit_identity_transition(
+        &self,
+        record: &LocalIdentityRecord,
+        revocations: &[Revocation],
+        contacts: &[(ContactRecord, DiscoverySecret)],
+        my_devices: &[PersistedMyDevice],
+    ) -> Result<(), StateError> {
+        let encoded_id = encode_versioned(record)?;
+        let encoded_devices = encode_versioned(&my_devices)?;
+        let mut encoded_revs = Vec::with_capacity(revocations.len());
+        for rev in revocations {
+            let key = format!("{}:{}", rev.person.to_hex(), rev.target_device.to_hex());
+            encoded_revs.push((key, encode_versioned(rev)?));
+        }
+        let mut encoded_contacts = Vec::with_capacity(contacts.len());
+        for (contact, secret) in contacts {
+            let key = contact.person.to_hex();
+            encoded_contacts.push((key, encode_versioned(contact)?, secret.expose_bytes()));
+        }
+
+        let wtx = self.begin_immediate_write()?;
+        {
+            let mut me_table = wtx
+                .open_table(TABLE_ME)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            me_table
+                .insert(ME_KEY_LOCAL_IDENTITY, encoded_id.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+
+            let mut rev_table = wtx
+                .open_table(TABLE_REVOCATIONS)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            for (key, bytes) in &encoded_revs {
+                rev_table
+                    .insert(key.as_str(), bytes.as_slice())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+            }
+
+            let mut contacts_table = wtx
+                .open_table(TABLE_CONTACTS)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            let mut secrets_table = wtx
+                .open_table(TABLE_DISCOVERY_SECRETS)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            for (key, bytes, sec_bytes) in &encoded_contacts {
+                contacts_table
+                    .insert(key.as_str(), bytes.as_slice())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+                secrets_table
+                    .insert(key.as_str(), sec_bytes.as_slice())
+                    .map_err(|e| StateError::Database(e.to_string()))?;
+            }
+
+            let mut policy_table = wtx
+                .open_table(TABLE_POLICY)
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            policy_table
+                .insert(POLICY_KEY_MY_DEVICES, encoded_devices.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+        }
+        commit_tx(wtx)
+    }
+
     pub fn load_local_identity(&self) -> Result<Option<LocalIdentityRecord>, StateError> {
         let rtx = self
             .db
@@ -910,6 +976,164 @@ impl StateStore {
     /// 保存全部一次性发送链接记录（强持久化）。
     pub fn save_shares(&self, shares: &[ShareRecord]) -> Result<(), StateError> {
         self.save_policy_json(POLICY_KEY_SHARES, &shares)
+    }
+
+    /// 存储层单事务条件预留一次性发送链接（3.2 P0）：
+    /// 仅当记录严格处于 `Available`、未 `used`、未 `revoked` 且未过期时原子转为 `Reserved` 并记录本次 `delivery_id`。
+    pub fn try_reserve_share(
+        &self,
+        token_hash_hex: &str,
+        delivery_id: &str,
+        now: u64,
+    ) -> Result<Option<ShareRecord>, StateError> {
+        let wtx = self.begin_immediate_write()?;
+        let mut table = wtx
+            .open_table(TABLE_POLICY)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut list: Vec<ShareRecord> = match table
+            .get(POLICY_KEY_SHARES)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            Some(val) => decode_versioned(val.value())?,
+            None => Vec::new(),
+        };
+
+        let mut reserved: Option<ShareRecord> = None;
+        for rec in &mut list {
+            if rec.token_hash_hex == token_hash_hex
+                && !rec.used
+                && !rec.revoked
+                && rec.state == ShareRedemptionState::Available
+                && rec.expires_at > now
+            {
+                rec.state = ShareRedemptionState::Reserved;
+                rec.last_delivery_id = Some(delivery_id.to_string());
+                reserved = Some(rec.clone());
+                break;
+            }
+        }
+        if reserved.is_some() {
+            let encoded = encode_versioned(&list)?;
+            table
+                .insert(POLICY_KEY_SHARES, encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            drop(table);
+            commit_tx(wtx)?;
+        }
+        Ok(reserved)
+    }
+
+    /// 单事务将一次性链接正式核销为 `Redeemed`。
+    pub fn finalize_share_redeemed(
+        &self,
+        share_id: &str,
+        delivery_id: &str,
+    ) -> Result<bool, StateError> {
+        let wtx = self.begin_immediate_write()?;
+        let mut table = wtx
+            .open_table(TABLE_POLICY)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut list: Vec<ShareRecord> = match table
+            .get(POLICY_KEY_SHARES)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            Some(val) => decode_versioned(val.value())?,
+            None => return Ok(false),
+        };
+        let mut updated = false;
+        for rec in &mut list {
+            if rec.id == share_id {
+                rec.used = true;
+                rec.state = ShareRedemptionState::Redeemed;
+                rec.last_delivery_id = Some(delivery_id.to_string());
+                updated = true;
+                break;
+            }
+        }
+        if updated {
+            let encoded = encode_versioned(&list)?;
+            table
+                .insert(POLICY_KEY_SHARES, encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            drop(table);
+            commit_tx(wtx)?;
+        }
+        Ok(updated)
+    }
+
+    /// 单事务将已预留但确定未完成交付的一次性链接安全回退为 `Available`（仅匹配同一次 `delivery_id` 且未核销/未撤销）。
+    pub fn rollback_share_reservation(
+        &self,
+        share_id: &str,
+        delivery_id: &str,
+    ) -> Result<bool, StateError> {
+        let wtx = self.begin_immediate_write()?;
+        let mut table = wtx
+            .open_table(TABLE_POLICY)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut list: Vec<ShareRecord> = match table
+            .get(POLICY_KEY_SHARES)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            Some(val) => decode_versioned(val.value())?,
+            None => return Ok(false),
+        };
+        let mut rolled_back = false;
+        for rec in &mut list {
+            if rec.id == share_id
+                && !rec.used
+                && !rec.revoked
+                && rec.state == ShareRedemptionState::Reserved
+                && rec.last_delivery_id.as_deref() == Some(delivery_id)
+            {
+                rec.state = ShareRedemptionState::Available;
+                rec.last_delivery_id = None;
+                rolled_back = true;
+                break;
+            }
+        }
+        if rolled_back {
+            let encoded = encode_versioned(&list)?;
+            table
+                .insert(POLICY_KEY_SHARES, encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            drop(table);
+            commit_tx(wtx)?;
+        }
+        Ok(rolled_back)
+    }
+
+    /// 启动恢复扫描（3.2 P0）：将上次进程崩溃或核销写盘失败遗留在磁盘上的 `Reserved` 记录隔离为
+    /// `DeliveredPendingFinalize`（「结果未知，需核对」），绝不允许重启后再次自动交付。
+    pub fn reconcile_shares_on_startup(&self) -> Result<Vec<String>, StateError> {
+        let wtx = self.begin_immediate_write()?;
+        let mut table = wtx
+            .open_table(TABLE_POLICY)
+            .map_err(|e| StateError::Database(e.to_string()))?;
+        let mut list: Vec<ShareRecord> = match table
+            .get(POLICY_KEY_SHARES)
+            .map_err(|e| StateError::Database(e.to_string()))?
+        {
+            Some(val) => decode_versioned(val.value())?,
+            None => return Ok(Vec::new()),
+        };
+        let mut quarantined = Vec::new();
+        for rec in &mut list {
+            if rec.state == ShareRedemptionState::Reserved {
+                rec.used = true;
+                rec.state = ShareRedemptionState::DeliveredPendingFinalize;
+                quarantined.push(rec.id.clone());
+            }
+        }
+        if !quarantined.is_empty() {
+            let encoded = encode_versioned(&list)?;
+            table
+                .insert(POLICY_KEY_SHARES, encoded.as_slice())
+                .map_err(|e| StateError::Database(e.to_string()))?;
+            drop(table);
+            commit_tx(wtx)?;
+        }
+        Ok(quarantined)
     }
 
     /// 读取全部已安装插件记录。

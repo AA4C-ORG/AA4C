@@ -57,6 +57,7 @@ fn local_ipc_shares_identity_enforces_sandbox_broadcasts_events_and_survives_cli
     let mcp_client = EngineClient::connect_or_start(
         EngineOptions::new(host_dir.path()),
         IpcSessionConfig::Mcp {
+            read_only: false,
             read_roots,
             write_roots: BTreeMap::new(),
             allow_my_devices: true,

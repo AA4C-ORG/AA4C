@@ -17,14 +17,19 @@ aa4c run devices.list --params '{}' --json
 当前版本已实现的顶层快捷子命令：
 
 ```text
-aa4c up [--home <目录>] [--bind <地址>] [--name <名>] [--relay]   启动常驻引擎（开放本地 0600 令牌 IPC）
+aa4c --help | help [子命令]                                        查看帮助（退出 0，零磁盘/网络副作用）
+aa4c --version | version [--json]                                  输出版本、git commit、目标架构、通道与命令表 BLAKE3（零副作用）
+aa4c doctor [--home <目录>] [--json]                               离线零副作用安装与运行态检查（区分未运行 / 仅回环 / 对外常驻，含旧目录探测）
+aa4c migrate --from <旧目录> [--to <新目录>] [--copy-inbox] [--json] 通过暂存目录与指纹校验安全迁移旧身份，保留源备份绝不覆盖
+aa4c commands [--json] [--id <命令 id>]                            列出全部命令 Schema 或查看单条命令契约与验收证据（零副作用）
+aa4c up [--home <目录>] [--bind <地址>] [--relay]                  启动常驻引擎（开放本地 0600 令牌 IPC）
 aa4c status [--json]                                               本机状态
 aa4c me [--json]                                                   我的名字与指纹
-aa4c send --to <人或设备指纹> [--file <路径>] [--text "…"]         快捷发送（相对路径按调用方工作目录解析）
+aa4c send --to <目标> (--file <路径>... | --text "…") [--no-wait | --timeout-secs <秒>]  快捷发送（相对路径按调用方工作目录解析）
 aa4c relay [status|enable|disable]                                 本机中转站状态与开关
-aa4c commands [--json]                                             全部命令及参数/结果 Schema、能力级别、副作用、路径访问
-aa4c run <命令 id> --params '{…}' [--on <我的设备>] [--json]        通用入口：任意已注册命令（含插件命令）
-aa4c mcp [--read-root <名=目录>] [--write-root <名=目录>] [--allow-to <联系人>] [--no-my-devices] [--max-send-bytes <数>] [--max-session-send-bytes <数>] [--allow-share] [--allow-tunnel] [--allow-trust]
+aa4c run <命令 id> --params '{…}' [--home <目录>] [--json]         通用入口：任意已注册命令（含插件命令）
+aa4c mcp config --client <codex|claude> [--json]                   仅打印最小只读 MCP 接入命令（绝不修改外部客户端配置）
+aa4c mcp [--read-only] [--read-root <名=目录>] [--write-root <名=目录>] [--allow-to <联系人>] [--no-my-devices] [--max-send-bytes <数>] [--max-session-send-bytes <数>] [--allow-share] [--allow-tunnel] [--allow-trust]
 ```
 
 > 注：在 zsh 等 shell 下，`--read-root docs=~/Documents` 中的 `~` 不会在 `=` 后自动展开，请写作 `--read-root "docs=$HOME/Documents"`。

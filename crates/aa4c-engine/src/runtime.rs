@@ -84,6 +84,14 @@ pub struct EngineOptions {
     pub advertise_paged_space_sync: bool,
     /// P1-04 测试钩子：若设为 `Some(k)`，入站空间分页同步收到第 `k` 页并持久化断点后主动断开一次连接，用于验证断点续传。
     pub fail_space_sync_after_inbound_pages: Option<u32>,
+    /// 3.1 P0：在默认数据目录尚无数据库但检测到历史旧目录时，拒绝静默新建陌生身份，要求先迁移或显式选择。
+    pub enforce_legacy_migration_guard: bool,
+    /// 3.1 P0：可选覆盖历史旧目录扫描清单（为 `None` 时使用默认 `legacy_temp_data_dirs()`，便于隔离测试）。
+    pub legacy_candidate_dirs: Option<Vec<PathBuf>>,
+    /// 3.1 P0 测试钩子：模拟下一次身份加入/恢复落盘事务失败，验证内存、磁盘与私钥不分裂。
+    pub fail_next_identity_commit: bool,
+    /// 3.2 P0 测试钩子：模拟下一次一次性取件传输完成后终态核销写盘失败，验证重启后不可二次兑现。
+    pub fail_next_share_finalize: bool,
 }
 
 impl EngineOptions {
@@ -103,6 +111,10 @@ impl EngineOptions {
             space_sync_page_max_bytes: 512 * 1024,
             advertise_paged_space_sync: true,
             fail_space_sync_after_inbound_pages: None,
+            enforce_legacy_migration_guard: false,
+            legacy_candidate_dirs: None,
+            fail_next_identity_commit: false,
+            fail_next_share_finalize: false,
         }
     }
 
@@ -170,6 +182,30 @@ impl EngineOptions {
     /// 控制是否广播 `space-sync-paged` 能力（测试模拟旧节点行为时可置 `false`）。
     pub fn with_advertise_paged_space_sync(mut self, enabled: bool) -> Self {
         self.advertise_paged_space_sync = enabled;
+        self
+    }
+
+    /// 启用建库前历史旧目录守卫（默认目录存在旧身份时拒绝静默创建陌生新身份）。
+    pub fn with_legacy_migration_guard(mut self, enabled: bool) -> Self {
+        self.enforce_legacy_migration_guard = enabled;
+        self
+    }
+
+    /// 覆盖历史旧目录扫描清单（隔离测试用）。
+    pub fn with_legacy_candidate_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.legacy_candidate_dirs = Some(dirs);
+        self
+    }
+
+    /// 测试钩子：注入下一次身份加入/恢复落盘事务失败。
+    pub fn with_fail_next_identity_commit(mut self, fail: bool) -> Self {
+        self.fail_next_identity_commit = fail;
+        self
+    }
+
+    /// 测试钩子：注入下一次一次性取件终态落盘失败。
+    pub fn with_fail_next_share_finalize(mut self, fail: bool) -> Self {
+        self.fail_next_share_finalize = fail;
         self
     }
 
@@ -433,6 +469,9 @@ pub(crate) struct LiveRuntime {
     pub(crate) space_sync_page_max_bytes: usize,
     advertise_paged_space_sync: bool,
     pub(crate) fail_space_sync_after_inbound_pages: AtomicU32,
+    pub(crate) startup_legacy_migration: aa4c_state::LegacyMigrationReport,
+    pub(crate) fail_next_identity_commit: AtomicBool,
+    pub(crate) fail_next_share_finalize: AtomicBool,
     in_background: AtomicBool,
     seq: AtomicU64,
 }
@@ -452,6 +491,36 @@ impl LiveRuntime {
         joined: Option<JoinedIdentityInput>,
         events: Arc<EventBus>,
     ) -> Result<(Arc<Self>, tokio::runtime::Runtime), CommandError> {
+        // 3.1 P0：在创建任何目录、数据库或新身份之前独立只读探测全部历史默认目录。
+        let legacy_candidates = options
+            .legacy_candidate_dirs
+            .clone()
+            .unwrap_or_else(aa4c_state::legacy_temp_data_dirs);
+        let startup_legacy_migration =
+            aa4c_state::inspect_legacy_data_migration_report(&options.data_dir, &legacy_candidates);
+        if options.enforce_legacy_migration_guard
+            && matches!(
+                startup_legacy_migration.status,
+                aa4c_state::LegacyDataMigrationStatus::LegacyOnly
+                    | aa4c_state::LegacyDataMigrationStatus::MultipleLegacyCandidates
+            )
+        {
+            let found_paths: Vec<String> = startup_legacy_migration
+                .candidates
+                .iter()
+                .map(|c| c.path.display().to_string())
+                .collect();
+            let first = found_paths.first().cloned().unwrap_or_default();
+            return Err(CommandError::needs_human(format!(
+                "检测到早期版本旧数据目录（{}），而新默认目录 {} 尚未初始化；已停止启动以避免静默创建陌生新身份",
+                found_paths.join(", "),
+                options.data_dir.display()
+            ))
+            .with_hint(format!(
+                "请运行 `aa4c doctor --json` 查看旧身份候选，使用 `aa4c migrate --from \"{first}\"` 安全暂存迁移，或传 `--home \"{first}\"` 继续使用旧目录；若确认放弃旧身份全新初始化，请加 `--fresh-identity`"
+            )));
+        }
+
         fs::create_dir_all(&options.data_dir)
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("create data dir: {e}")))?;
         let config_path = options.data_dir.join("config.toml");
@@ -476,6 +545,19 @@ impl LiveRuntime {
 
         let store = StateStore::open(&options.data_dir)
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("open state store: {e}")))?;
+        // 3.2 P0：启动时隔离上次崩溃或核销写盘失败遗留的 Reserved 一次性链接，绝不重启后再次交付。
+        if let Ok(quarantined) = store.reconcile_shares_on_startup()
+            && !quarantined.is_empty()
+        {
+            events.publish(
+                "share.startup_quarantined",
+                json!({
+                    "share_ids": quarantined,
+                    "state": "delivered_pending_finalize",
+                    "notice_zh": "检测到上次退出时未完成核销确认的一次性发送链接，已隔离为「需核对」状态以防重复取件。",
+                }),
+            );
+        }
         let secrets = FileSecretStore::new(options.data_dir.join("secrets"))
             .map_err(|e| CommandError::new(ErrorCode::Io, format!("open secret store: {e}")))?;
 
@@ -670,6 +752,9 @@ impl LiveRuntime {
             fail_space_sync_after_inbound_pages: AtomicU32::new(
                 options.fail_space_sync_after_inbound_pages.unwrap_or(0),
             ),
+            startup_legacy_migration,
+            fail_next_identity_commit: AtomicBool::new(options.fail_next_identity_commit),
+            fail_next_share_finalize: AtomicBool::new(options.fail_next_share_finalize),
             in_background: AtomicBool::new(false),
             seq: AtomicU64::new(max_queue_seq.saturating_add(1)),
         });
@@ -2140,7 +2225,9 @@ impl LiveRuntime {
                     let msg = reason.as_deref().unwrap_or("rejected by peer").to_string();
                     this.finish_transfer_err(&tx_id, "rejected", &msg);
                     let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id)
+                        && entry.summary.status != "cancelled"
+                    {
                         entry.summary.status = "rejected".to_string();
                         entry.summary.last_error = Some(msg);
                     }
@@ -2149,15 +2236,29 @@ impl LiveRuntime {
                 }
                 Err(aa4c_files::FilesError::SourceChanged { path }) => {
                     let msg = format!(
-                        "source file `{path}` changed during transfer; please retry after verifying the file"
+                        "source file `{path}` changed during transfer; please cancel this queued task and re-select after verifying the file"
                     );
                     this.finish_transfer_err(&tx_id, "cancelled", &msg);
+                    // 3.4 P0：传输过程中源文件被改写时同步更新队列为 needs_reconfirm，
+                    // 但绝不覆写用户已显式取消（cancelled）的终态。
+                    let already_cancelled = {
+                        let guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard
+                            .send_queue
+                            .get(&queue_id)
+                            .is_some_and(|e| e.summary.status == "cancelled")
+                    };
+                    if !already_cancelled {
+                        this.mark_queued_item_needs_reconfirm(&queue_id, &msg);
+                    }
                 }
                 Err(aa4c_files::FilesError::Cancelled(reason)) => {
                     let msg = reason.as_deref().unwrap_or("cancelled").to_string();
                     this.finish_transfer_err(&tx_id, "cancelled", &msg);
                     let mut guard = this.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if let Some(entry) = guard.send_queue.get_mut(&queue_id) {
+                    if let Some(entry) = guard.send_queue.get_mut(&queue_id)
+                        && entry.summary.status != "cancelled"
+                    {
                         entry.summary.status = "cancelled".to_string();
                         entry.summary.last_error = Some(msg);
                     }
@@ -2192,12 +2293,20 @@ impl LiveRuntime {
     }
 
     fn mark_queued_item_needs_reconfirm(&self, queue_id: &str, reason: &str) {
-        {
+        let updated = {
             let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = guard.send_queue.get_mut(queue_id) {
+            if let Some(entry) = guard.send_queue.get_mut(queue_id)
+                && entry.summary.status != "cancelled"
+            {
                 entry.summary.status = "needs_reconfirm".to_string();
                 entry.summary.last_error = Some(reason.to_string());
+                true
+            } else {
+                false
             }
+        };
+        if !updated {
+            return;
         }
         let _ = self.persist_send_queue();
         self.events.publish(
@@ -2205,7 +2314,7 @@ impl LiveRuntime {
             json!({
                 "queue_id": queue_id,
                 "reason": reason,
-                "notice_zh": "待发送的源文件已变更或不可用，已停止自动重投，请重新核对文件后再发送。",
+                "notice_zh": "待发送的源文件已变更或不可用，已停止自动重投，请先取消旧任务并重新核对文件后再发送。",
             }),
         );
     }

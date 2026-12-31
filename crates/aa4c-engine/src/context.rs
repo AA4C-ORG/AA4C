@@ -195,6 +195,16 @@ impl CallerContext {
         self
     }
 
+    /// 引擎层强制只读模式（`aa4c mcp --read-only`）：
+    /// 仅允许 `Tier::Read` 命令可见与执行，彻底禁止任何 `act` / `trust` 命令（含分享与端口转发）。
+    pub fn read_only(mut self) -> Self {
+        self.max_tier = Tier::Read;
+        self.allow_share = false;
+        self.allow_tunnel = false;
+        self.max_send_bytes = Some(0);
+        self
+    }
+
     /// 授予一个预打开的只读根目录句柄（绑定根 id）。
     pub fn with_read_root(mut self, root_id: impl Into<String>, root: GrantedRoot) -> Self {
         if let RootScope::Granted(map) = &mut self.read_roots {
@@ -315,6 +325,13 @@ impl CallerContext {
             ),
         };
         let mut hidden_groups = Vec::new();
+        if self.max_tier < Tier::Act {
+            hidden_groups.push(json!({
+                "group": "act",
+                "reason": "disabled by engine-enforced --read-only mode; only read-tier inspection commands are visible and callable",
+                "flag": "remove --read-only to allow act commands within granted scopes"
+            }));
+        }
         if self.max_tier < Tier::Trust {
             hidden_groups.push(json!({
                 "group": "trust",
@@ -342,6 +359,7 @@ impl CallerContext {
         json!({
             "origin": origin_str,
             "max_tier": self.max_tier,
+            "read_only": self.max_tier == Tier::Read,
             "human_present": self.human_present,
             "human_step_policy": "Commands with human_step=true cannot be completed by MCP even when visible; stop and hand back to the user in the AA4C app.",
             "read_roots_unrestricted": read_roots_unrestricted,

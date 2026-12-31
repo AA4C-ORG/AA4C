@@ -52,6 +52,8 @@ pub enum IpcSessionConfig {
     /// MCP 受限代理入口（ADR 0011 / ADR 0018 / ADR 0020）；`human_present` 恒为 `false`。
     Mcp {
         #[serde(default)]
+        read_only: bool,
+        #[serde(default)]
         read_roots: BTreeMap<String, PathBuf>,
         #[serde(default)]
         write_roots: BTreeMap<String, PathBuf>,
@@ -105,6 +107,7 @@ impl IpcSessionConfig {
             Self::Ui { human_present } => Ok(CallerContext::ui(*human_present)),
             Self::Cli => Ok(CallerContext::cli()),
             Self::Mcp {
+                read_only,
                 read_roots,
                 write_roots,
                 allow_my_devices,
@@ -150,6 +153,9 @@ impl IpcSessionConfig {
                 }
                 if *allow_trust {
                     ctx = ctx.allow_trust();
+                }
+                if *read_only {
+                    ctx = ctx.read_only();
                 }
                 // MCP 入口永远不得伪造人在场。
                 ctx.human_present = false;

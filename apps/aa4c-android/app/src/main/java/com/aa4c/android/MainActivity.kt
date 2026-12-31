@@ -238,10 +238,21 @@ private fun Aa4cMobileApp(
     var spacesJson by remember { mutableStateOf("{\"spaces\":[]}") }
     var statusJson by remember { mutableStateOf("{}") }
     var selectedTarget by remember { mutableStateOf("") }
-    var linkDraft by remember(incomingLink) { mutableStateOf(incomingLink) }
+    var linkDraft by remember { mutableStateOf(incomingLink) }
     var linkPreview by remember { mutableStateOf<LinkPreviewState?>(null) }
+    var linkPreviewSeq by remember { mutableIntStateOf(0) }
     var linkBusy by remember { mutableStateOf(false) }
     var newSpaceName by remember { mutableStateOf("") }
+
+    // 3.6 P1：外部 Intent / 剪贴板传入新链接时立即作废旧预览并推进请求序号，
+    // 防止旧预览结果或已过期的确认按钮误操作另一条链接。
+    LaunchedEffect(incomingLink) {
+        if (incomingLink != linkDraft) {
+            linkDraft = incomingLink
+        }
+        linkPreview = null
+        linkPreviewSeq += 1
+    }
 
     // 纯只读刷新：绝不反调 refreshProximityCapabilities()，彻底杜绝自触发刷新死循环。
     suspend fun refreshAllReadOnly() {
@@ -737,6 +748,7 @@ private fun Aa4cMobileApp(
                         onValueChange = {
                             linkDraft = it
                             linkPreview = null
+                            linkPreviewSeq += 1
                         },
                         label = { Text("粘贴邀请、取件链接或 aa4c://join#... 加入码") },
                         modifier = Modifier.fillMaxWidth(),
@@ -746,6 +758,7 @@ private fun Aa4cMobileApp(
                             enabled = !linkBusy,
                             onClick = {
                                 linkPreview = null
+                                linkPreviewSeq += 1
                                 onPasteClipboard()
                             },
                         ) { Text("粘贴链接") }
@@ -753,6 +766,9 @@ private fun Aa4cMobileApp(
                             enabled = !linkBusy,
                             onClick = {
                                 val link = linkDraft.trim()
+                                linkPreview = null
+                                linkPreviewSeq += 1
+                                val reqSeq = linkPreviewSeq
                                 val kind = when {
                                     link.startsWith("https://aa4c.com/s/#") -> "share"
                                     link.startsWith("https://aa4c.com/i/#") -> "invite"
@@ -776,6 +792,10 @@ private fun Aa4cMobileApp(
                                                     true,
                                                 )
                                             }
+                                        }
+                                        // 丢弃过期异步预览返回，避免新链接到达后被旧结果覆盖。
+                                        if (reqSeq != linkPreviewSeq || linkDraft.trim() != link) {
+                                            return@launch
                                         }
                                         res.fold(
                                             onSuccess = { raw ->
@@ -831,7 +851,7 @@ private fun Aa4cMobileApp(
                             },
                         ) { Text("离线预览") }
                     }
-                    val currentPreview = linkPreview
+                    val currentPreview = linkPreview?.takeIf { it.link == linkDraft.trim() }
                     if (currentPreview != null) {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
@@ -842,8 +862,12 @@ private fun Aa4cMobileApp(
                                 Text(currentPreview.detail, style = MaterialTheme.typography.bodySmall)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     Button(
-                                        enabled = !linkBusy && !currentPreview.expired,
+                                        enabled = !linkBusy && !currentPreview.expired && currentPreview.link == linkDraft.trim(),
                                         onClick = {
+                                            if (currentPreview.link != linkDraft.trim()) {
+                                                linkPreview = null
+                                                return@Button
+                                            }
                                             linkBusy = true
                                             val (cmd, paramKey) = when (currentPreview.kind) {
                                                 "share" -> "share.accept" to "link"

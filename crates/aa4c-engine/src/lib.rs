@@ -29,3 +29,11 @@ pub use runtime::{
     ServiceAuditRecord, TransferRecord, TunnelSummary,
 };
 pub use space_runtime::PendingSpaceInvite;
+
+/// 计算内置命令注册表的确定性 BLAKE3 摘要（用于 `aa4c version --json` / `aa4c doctor --json` 区分开发版与发布包）。
+pub fn registry_fingerprint() -> String {
+    let engine = Engine::new();
+    let descriptors = engine.descriptors();
+    let bytes = serde_json::to_vec(&descriptors).unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}

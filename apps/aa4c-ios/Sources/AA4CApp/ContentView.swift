@@ -362,7 +362,9 @@ struct ContentView: View {
                         .buttonStyle(.bordered)
                         .disabled(isLinkBusy)
                     }
-                    if let preview = linkPreview {
+                    if let preview = linkPreview,
+                       preview.link == model.incomingLink.trimmingCharacters(in: .whitespacesAndNewlines)
+                    {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(preview.title).font(.headline)
                             Text(preview.detail).font(.caption).foregroundStyle(.secondary)
@@ -374,6 +376,10 @@ struct ContentView: View {
                                             ? "确认加密取回"
                                             : (preview.kind == "invite" ? "申请添加（需对方同意）" : "确认加入我的设备"))
                                 ) {
+                                    guard preview.link == model.incomingLink.trimmingCharacters(in: .whitespacesAndNewlines) else {
+                                        linkPreview = nil
+                                        return
+                                    }
                                     confirmPreviewedLink(preview)
                                 }
                                 .buttonStyle(.borderedProminent)
