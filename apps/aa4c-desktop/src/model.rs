@@ -1497,8 +1497,22 @@ impl DesktopController {
         res
     }
 
-    pub fn open_service_shortcut(&mut self, device_name: &str, service_name: &str) {
-        let target = format!("my:{device_name}");
+    /// 从「我的设备」列表选中具体设备作为接收人（3.6 P1：全程透传稳定唯一 `device_hex`，避免同名设备发送歧义）。
+    pub fn select_my_device(&mut self, dev: &DeviceCardVm) {
+        self.vm.selected_target = Some(SendTarget {
+            target_id: format!("my:{}", dev.device_hex),
+            display_name: format!("{} ({})", dev.name, dev.short_id),
+            category_zh: "我的设备".to_string(),
+        });
+    }
+
+    pub fn open_service_shortcut(
+        &mut self,
+        device_id: &str,
+        device_name: &str,
+        service_name: &str,
+    ) {
+        let target = format!("my:{device_id}");
         if let Ok(val) = self.invoke(
             DesktopAction::OpenTunnel,
             json!({

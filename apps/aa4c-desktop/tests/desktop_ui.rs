@@ -454,3 +454,170 @@ fn desktop_p1_01_two_fresh_desktops_complete_device_join_via_ui_controller() {
     eng_primary.shutdown();
     eng_new.shutdown();
 }
+
+#[test]
+fn desktop_p1_3_6_duplicate_my_device_name_selects_exact_second_device() {
+    use std::time::{Duration, Instant};
+
+    let dir_host = tempfile::tempdir().unwrap();
+    let dir_d1 = tempfile::tempdir().unwrap();
+    let dir_d2 = tempfile::tempdir().unwrap();
+
+    let now = 1_760_000_200u64;
+    let root = aa4c_id::IdentityRootKey::generate().unwrap();
+    let k_host = aa4c_id::DeviceKey::generate().unwrap();
+    let e0 = aa4c_id::PrimaryEpoch::genesis(&root, k_host.public_key(), now).unwrap();
+
+    let host = Arc::new(
+        Engine::start_joined(
+            EngineOptions::new(dir_host.path()).with_device_name("控制桌面"),
+            root.public_key(),
+            vec![e0.clone()],
+            aa4c_id::DeviceCert::issue_by_root(
+                &root,
+                k_host.public_key(),
+                aa4c_id::DeviceRole::Primary,
+                "控制桌面",
+                "macos",
+                now,
+            )
+            .unwrap(),
+            k_host,
+        )
+        .unwrap(),
+    );
+
+    let k1 = aa4c_id::DeviceKey::generate().unwrap();
+    let p1 = k1.public_key();
+    let c1 = aa4c_id::DeviceCert::issue_by_root(
+        &root,
+        p1,
+        aa4c_id::DeviceRole::Standard,
+        "同名工作机",
+        "macos",
+        now,
+    )
+    .unwrap();
+    let dev1 = Engine::start_joined(
+        EngineOptions::new(dir_d1.path()).with_device_name("同名工作机"),
+        root.public_key(),
+        vec![e0.clone()],
+        c1,
+        k1,
+    )
+    .unwrap();
+
+    let k2 = aa4c_id::DeviceKey::generate().unwrap();
+    let p2 = k2.public_key();
+    let c2 = aa4c_id::DeviceCert::issue_by_root(
+        &root,
+        p2,
+        aa4c_id::DeviceRole::Standard,
+        "同名工作机",
+        "linux",
+        now,
+    )
+    .unwrap();
+    let dev2 = Engine::start_joined(
+        EngineOptions::new(dir_d2.path()).with_device_name("同名工作机"),
+        root.public_key(),
+        vec![e0],
+        c2,
+        k2,
+    )
+    .unwrap();
+
+    host.register_my_device(aa4c_engine::MyDeviceSummary {
+        device_hex: p1.to_hex(),
+        device_fingerprint: p1.fingerprint().short_hex(),
+        name: "同名工作机".to_string(),
+        platform: "macos".to_string(),
+        role: aa4c_id::DeviceRole::Standard,
+        addr: dev1.local_addr(),
+        is_self: false,
+        revoked: false,
+    })
+    .unwrap();
+    host.register_my_device(aa4c_engine::MyDeviceSummary {
+        device_hex: p2.to_hex(),
+        device_fingerprint: p2.fingerprint().short_hex(),
+        name: "同名工作机".to_string(),
+        platform: "linux".to_string(),
+        role: aa4c_id::DeviceRole::Standard,
+        addr: dev2.local_addr(),
+        is_self: false,
+        revoked: false,
+    })
+    .unwrap();
+
+    let mut ctrl = DesktopController::new(Arc::clone(&host));
+    ctrl.refresh_all();
+
+    let card2 = ctrl
+        .vm
+        .devices
+        .iter()
+        .find(|d| d.device_hex == p2.to_hex())
+        .cloned()
+        .expect("second duplicate-name device should appear in VM");
+
+    // 1. 通过桌面「选为接收人」选中第二台同名设备：target_id 必须为稳定 device_hex，发送只命中第二台！
+    ctrl.select_my_device(&card2);
+    let target_id = ctrl
+        .vm
+        .selected_target
+        .as_ref()
+        .expect("selected target")
+        .target_id
+        .clone();
+    assert_eq!(target_id, format!("my:{}", p2.to_hex()));
+
+    ctrl.vm.draft_text = "deliver-only-to-second-device".to_string();
+    ctrl.trigger_send();
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut got_on_d2 = false;
+    while Instant::now() < deadline {
+        let inbox2 = dev2
+            .run(
+                &aa4c_engine::CallerContext::test(),
+                "inbox.list",
+                serde_json::json!({}),
+            )
+            .unwrap();
+        if inbox2["received"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty())
+        {
+            got_on_d2 = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(got_on_d2, "second device must receive the message");
+
+    let inbox1 = dev1
+        .run(
+            &aa4c_engine::CallerContext::test(),
+            "inbox.list",
+            serde_json::json!({}),
+        )
+        .unwrap();
+    assert!(
+        inbox1["received"].as_array().unwrap().is_empty(),
+        "first duplicate-name device must NOT receive anything"
+    );
+
+    // 2. 手动输入歧义名称 `my:同名工作机` 仍必须被引擎拒绝。
+    let ambig = host.run(
+        &aa4c_engine::CallerContext::ui(true),
+        "send.text",
+        serde_json::json!({ "to": "my:同名工作机", "text": "must-fail" }),
+    );
+    assert!(ambig.is_err());
+
+    drop(ctrl);
+    dev1.shutdown();
+    dev2.shutdown();
+    host.shutdown();
+}

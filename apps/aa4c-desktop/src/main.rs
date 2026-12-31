@@ -20,10 +20,22 @@ fn main() -> ExitCode {
     let mut home_override: Option<PathBuf> = None;
     let mut device_name: Option<String> = None;
     let mut screenshot_dir: Option<PathBuf> = None;
+    let mut fresh_identity = false;
 
     let mut idx = 0;
     while idx < args.len() {
         match args.get(idx).map(String::as_str) {
+            Some("-h" | "--help" | "help") => {
+                println!(
+                    "AA4C Desktop {}\nUsage: aa4c-desktop [--home <dir>] [--name <device-name>] [--fresh-identity] [--screenshot <out-dir>]",
+                    env!("CARGO_PKG_VERSION")
+                );
+                return ExitCode::SUCCESS;
+            }
+            Some("-V" | "--version") => {
+                println!("aa4c-desktop {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
             Some("--home") => {
                 let Some(val) = args.get(idx + 1) else {
                     eprintln!("--home requires a directory path");
@@ -39,6 +51,10 @@ fn main() -> ExitCode {
                 };
                 device_name = Some(val.clone());
                 idx += 2;
+            }
+            Some("--fresh-identity") => {
+                fresh_identity = true;
+                idx += 1;
             }
             Some("--screenshot") => {
                 let Some(val) = args.get(idx + 1) else {
@@ -57,6 +73,10 @@ fn main() -> ExitCode {
     }
 
     let is_screenshot = screenshot_dir.is_some();
+    let using_default_home = home_override.is_none()
+        && std::env::var("AA4C_HOME")
+            .map(|v| v.trim().is_empty())
+            .unwrap_or(true);
     let home = home_override.unwrap_or_else(|| {
         if is_screenshot {
             std::env::temp_dir().join("aa4c-desktop-screenshot")
@@ -99,7 +119,8 @@ fn main() -> ExitCode {
     }
 
     // 真实桌面模式优先连接同一数据目录上已运行的常驻引擎（如 `aa4c up`），否则作为宿主启动并开放本地 IPC。
-    let mut options = EngineOptions::for_shell(home);
+    let mut options = EngineOptions::for_shell(home)
+        .with_legacy_migration_guard(using_default_home && !fresh_identity);
     if let Some(name) = device_name {
         options = options.with_device_name(name);
     }
@@ -107,6 +128,9 @@ fn main() -> ExitCode {
         Ok(c) => Arc::new(c),
         Err(err) => {
             eprintln!("failed to start AA4C engine: {}", err.message);
+            if let Some(hint) = err.hint {
+                eprintln!("hint: {hint}");
+            }
             return ExitCode::FAILURE;
         }
     };
