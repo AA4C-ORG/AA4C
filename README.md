@@ -6,7 +6,7 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
 全部功能都通过命令行与 MCP 开放；在你信任的设备之间，agent 不用先配置就能收发文件、操作另一台设备。
 
-[![Release: v0.0.5 preview](https://img.shields.io/badge/release-v0.0.5--preview-blue)](CHANGELOG.md)
+[![Release: v0.0.6 preview](https://img.shields.io/badge/release-v0.0.6--preview-blue)](CHANGELOG.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
 [![Desktop: egui](https://img.shields.io/badge/desktop-egui-0ea5e9)](docs/adr/0023-egui-for-desktop-shell.md)
 [![Agents: CLI + MCP](https://img.shields.io/badge/agents-CLI%20%2B%20MCP-6f42c1)](book/src/surfaces/agents.md)
@@ -14,12 +14,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-green)](LICENSE)
 
 > [!NOTE]
-> **v0.0.5 开发者预览版（73 条内置命令）**：桌面与命令行预览版已支持局域网组播发现、本地 IPC 多入口共用常驻引擎、文件版本指纹锁与重名歧义拦截、三端邀请双向审批与离线预览、自建中转站 UDP + TLS/TCP 回退与设备/队列持久化。预览期间请使用可丢弃的测试文件并保留原件；跨主机公网中转、真机跨平台联调与移动端正式签名仍在推进中。Agent 只能在当前会话授权范围内操作（`trust` 级信任变更默认隐藏且仅允许人确认）。详见 [CHANGELOG.md](CHANGELOG.md) 与 [aa4c.com](https://aa4c.com)。
+> **v0.0.6 开发者预览版（81 条内置命令）**：已完成回归评审全部 7 项 P0 与代码侧 P1（自有设备端到端入组与多主设备 2-of-N 联签、发现成员核验与恢复码恢复、相册同步分层到达确认、大目录按字节分页与断点续传、MCP 能力清单与累计字节预算）。预览期间请使用可丢弃的测试文件并保留原件；跨主机公网中转、真机跨平台联调与移动端正式签名仍在推进中。Agent 只能在当前会话授权范围内操作（`trust` 级信任变更默认隐藏且仅允许人确认）。详见 [CHANGELOG.md](CHANGELOG.md) 与 [aa4c.com](https://aa4c.com)。
 
 ## 目录
 
 - [适用场景](#适用场景)
-- [快速开始（v0.0.5 预览版）](#快速开始v005-预览版)
+- [快速开始（v0.0.6 预览版）](#快速开始v006-预览版)
 - [功能](#功能)
 - [为 AI agent 设计](#为-ai-agent-设计)
 - [设计原则](#设计原则)
@@ -40,12 +40,12 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 - **自己的几台电脑和 NAS**：在单位或外面 SSH、远程桌面到家里的设备。
 - **AI agent**：让 agent 把报告发到你的手机、从 NAS 取回资料，或把文件交给另一台设备上的 agent 接着处理。
 
-## 快速开始（v0.0.5 预览版）
+## 快速开始（v0.0.6 预览版）
 
-需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.5` 预编译二进制，或用 Docker 一键跑起中转站）：
+需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.6` 预编译二进制，或用 Docker 一键跑起中转站）：
 
 ```bash
-# 查看全部已注册命令与完整参数 Schema（73 条命令）
+# 查看全部已注册命令与完整参数 Schema（81 条命令）
 cargo run -p aa4c -- commands
 cargo run -p aa4c -- commands --json
 
