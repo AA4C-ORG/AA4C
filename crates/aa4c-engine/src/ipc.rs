@@ -92,6 +92,13 @@ impl IpcSessionConfig {
         }
     }
 
+    pub fn allow_share(&self) -> bool {
+        match self {
+            Self::Ui { .. } | Self::Cli => true,
+            Self::Mcp { allow_share, .. } => *allow_share,
+        }
+    }
+
     /// 构造锁定在该连接上的不可变 [`CallerContext`]（预打开所有 `GrantedRoot` 句柄）。
     pub fn to_caller_context(&self) -> Result<CallerContext, CommandError> {
         match self {
@@ -191,6 +198,7 @@ enum RpcRequest {
     Run { command: String, params: Value },
     Descriptors,
     VisibleDescriptors,
+    SessionSummary,
     Ping,
 }
 
@@ -645,6 +653,9 @@ async fn handle_ipc_connection<R, W>(
                     RpcRequest::VisibleDescriptors => {
                         RpcResponse::ok_descriptors(dispatcher.visible_descriptors(&ctx))
                     }
+                    RpcRequest::SessionSummary => {
+                        RpcResponse::ok_result(ctx.session_summary_json())
+                    }
                     RpcRequest::Run { command, params } => {
                         let d = Arc::clone(&dispatcher);
                         let c = Arc::clone(&ctx);
@@ -988,6 +999,18 @@ impl IpcClient {
         }
     }
 
+    fn session_summary(&self) -> Result<Value, CommandError> {
+        let mut guard = self.rpc.lock().unwrap_or_else(PoisonError::into_inner);
+        let resp = guard.request(&RpcRequest::SessionSummary)?;
+        if resp.ok {
+            Ok(resp.result.unwrap_or_else(|| json!({})))
+        } else {
+            Err(resp
+                .error
+                .unwrap_or_else(|| CommandError::internal("ipc session_summary failed")))
+        }
+    }
+
     fn subscribe(&self) -> Result<Receiver<Event>, CommandError> {
         let mut writer = SyncIpcStream::connect(&self.descriptor)?;
         let reader_stream = writer
@@ -1190,6 +1213,21 @@ impl EngineClient {
         match &self.inner {
             EngineClientInner::Local { allow_tunnel, .. } => *allow_tunnel,
             EngineClientInner::Remote(ipc) => ipc.session.allow_tunnel(),
+        }
+    }
+
+    pub fn allow_share(&self) -> bool {
+        match &self.inner {
+            EngineClientInner::Local { ctx, .. } => ctx.allow_share,
+            EngineClientInner::Remote(ipc) => ipc.session.allow_share(),
+        }
+    }
+
+    /// 返回当前客户端会话的实时能力边界摘要（含单次与累计字节预算，P1-05）。
+    pub fn session_summary(&self) -> Result<Value, CommandError> {
+        match &self.inner {
+            EngineClientInner::Local { ctx, .. } => Ok(ctx.session_summary_json()),
+            EngineClientInner::Remote(ipc) => ipc.session_summary(),
         }
     }
 

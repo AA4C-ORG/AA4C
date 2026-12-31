@@ -82,8 +82,32 @@ struct SwiftFfiSmokeMain {
         }
         precondition(rejectedBadLink, "must reject non-aa4c.com link prefixes")
 
-        // 3c. syncActiveSpaces 在零空间时应返回 true 且不调用不存在的命令。
+        // 3c. syncActiveSpaces 在零空间时应返回 true 且详细状态为 idle；
+        // 创建仅本机且含未确认本地文件的空间后，syncActiveSpacesDetailed 必须报 waiting_peer（绝不误报确认）！
+        let idleReport = controller.syncActiveSpacesDetailed()
+        precondition(idleReport.status == "idle" && idleReport.isFullyConfirmedOrIdle, "expected idle when no spaces exist")
         precondition(controller.syncActiveSpaces(), "syncActiveSpaces should succeed when no spaces exist")
+
+        let spRaw = try controller.runCommand("spaces.create", params: ["name": "iOS相册测试"])
+        let spObj = try JSONSerialization.jsonObject(with: Data(spRaw.utf8)) as? [String: Any]
+        let spaceId = spObj?["space_id"] as? String ?? ""
+        precondition(!spaceId.isEmpty, "space_id expected")
+        let fldDir = tmp.appendingPathComponent("ios-folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: fldDir, withIntermediateDirectories: true)
+        try Data("ios-photo-bytes".utf8).write(to: fldDir.appendingPathComponent("photo1.jpg"))
+        _ = try controller.runCommand(
+            "folders.create",
+            params: [
+                "space_id": spaceId,
+                "name": "相册",
+                "sync_mode": "full",
+                "local_path": fldDir.path,
+            ]
+        )
+        let waitingReport = controller.syncActiveSpacesDetailed()
+        precondition(waitingReport.status == "waiting_peer", "unconfirmed local photo with 0 peers must report waiting_peer, got \(waitingReport.status)")
+        precondition(waitingReport.unconfirmedFiles == 1, "expected 1 unconfirmed file")
+        precondition(!controller.syncActiveSpaces(), "syncActiveSpaces must return false while photo awaits target confirmation")
 
         // 3d. 连续 3 次重复上报相同能力，不应触发任何额外 proximity.routes_changed 事件。
         collector.lock.lock()

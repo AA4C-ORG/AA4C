@@ -8,8 +8,8 @@ AA4C 要让 AI agent 能直接使用：「把这份报告发到我手机上」�
 
 - **命令行**：agent 可以在终端里调 `aa4c`，用 `--json` 读结果、看退出码（[无界面版 aa4c](cli.md)）。CLI 继承系统用户权限，
   不是 agent 沙箱；自动化优先使用带根目录授权的 MCP。`aa4c commands --json` 列出全部能力。
-- **MCP**：`aa4c mcp` 在标准输入输出上提供 MCP 服务，工具由命令注册表自动生成（工具名 = 命令 id，描述 = summary，参数 = JSON Schema）；
-  另提供资源 `aa4c://status`、`aa4c://devices`、`aa4c://contacts`。它连到正在运行的引擎（桌面版或 `aa4c up`），没有则提示先启动。
+- **MCP**：`aa4c mcp` 在标准输入输出上提供 MCP 服务，工具由命令注册表按当前会话授权动态过滤（工具名 = 命令 id，描述 = summary，参数 = JSON Schema，附带 `annotations` 标明能力级别、`human_step` 与是否可由 MCP 直接完成）；
+  另提供只读资源 `aa4c://status`、`aa4c://devices`、`aa4c://contacts` 与 `aa4c://session`（当前会话完整能力边界与已消耗累计字节预算）。它优先复用同一数据目录上已运行的常驻引擎，或作为本地宿主开放受 0600 令牌保护的回环 IPC。
 - **Skill**：仓库提供符合 Agent Skills 目录约定的 `skills/aa4c/SKILL.md` 和 `agents/openai.yaml`。Skill 只写选择与安全流程，
   不复制命令参数；运行时以命令注册表为准。各宿主的插件 manifest 只在真实安装链路通过测试后再加，避免先承诺一个未经验证的「一键安装」。
 
@@ -53,7 +53,7 @@ claude mcp add aa4c -- aa4c mcp \
 - **文件根目录**：MCP 会话只能发送 `--read-root` 下的文件、只能把收到的东西放进 `--write-root`；未授予的根目录视为无权限，
   路径一律相对预先打开的根目录句柄解析，拒绝 `..`、绝对路径和符号链接组件。不能用「先 canonicalize、再普通 open」的竞态实现授权；
   实现用 cap-std 的预打开目录句柄（[ADR 0020](../../../docs/adr/0020-cap-std-for-granted-roots.md)）。
-- **目标与限额**：发送默认只能去我的设备；发给联系人要 `--allow-to` 明确授予，并受单次与会话字节预算约束；没有 `--allow-share` 时不暴露一次性链接创建。
+- **目标与限额**：发送默认只能去我的设备；发给联系人要 `--allow-to` 明确授予，并受单次（`--max-send-bytes`）与整个会话累计（`--max-session-send-bytes`，重启会话归零）字节预算约束；未开启 `--allow-share` 时在 `tools/list` 中隐藏 `share.create`/`share.revoke`，未开启 `--allow-tunnel` 时隐藏 `tunnel.open`/`tunnel.close`。受限根目录只支持普通文件（传入目录显式返回 `unsupported`），且受限根下的 `share.create` 仅支持纯文字链接，避免长生命周期分享链接绕过会话期根目录授权。
   名字在 MCP 启动时必须唯一解析并固定到指纹，重名就拒绝启动并要求用指纹。单次请求大小、批量步数、回复大小也都有上限。
   这样文件里的提示注入最坏只能把获准目录里的文件挪到我另一台设备上，不能把「发到我手机」改成「发给另一个联系人」。
 - 工具描述与文件内容都是不可信数据：MCP 工具的 Schema 帮助正确调用，但**不是**授权边界；授权只由能力级别与根目录决定。
@@ -62,5 +62,5 @@ claude mcp add aa4c -- aa4c mcp \
 ## 给 agent 的输出
 
 - 错误带 `hint` 字段，用一句话说明下一步可以做什么（「对方不在线；可等待上线后自动重试」）。提示不能推荐一个使用同样不可达链路的假替代方案。
-- 长时间运行的发送返回 Transfer id，用 `transfers.show` 查询或订阅 `transfer.progress` 事件。
+- 长时间运行的发送与排队明确返回 `delivered: false` 与当前阶段状态（`in_progress` / `waiting_peer` / `delivering`），绝不把「命令受理」等同于「已送达」；需用 `transfers.show`（完成后返回 `delivered: true` 及 `delivery_evidence`）或 `folders.sync` 的 `delivery_status: "confirmed"` 核对送达完成证据。
 - 不在输出里放私钥、完整公钥、文件内容；指纹只给缩写形式。

@@ -170,25 +170,109 @@ public final class Aa4cEngineController: @unchecked Sendable {
         )
     }
 
-    /// 供 `BGProcessingTask` 与前台补传调用：遍历全部未退出的活跃空间并执行 `folders.sync`。
-    /// 任一活跃空间同步失败时返回 `false`，绝不吞错报成功。
-    public func syncActiveSpaces() -> Bool {
+    /// P1-03：空间同步分层结果（明确区分「空闲 / 已在目标确认 / 等待目标在线 / 部分完成 / 被拒绝」）。
+    public struct SpaceSyncReport: Sendable, Equatable {
+        public let status: String
+        public let confirmedSpaces: Int
+        public let waitingSpaces: Int
+        public let partialSpaces: Int
+        public let rejectedSpaces: Int
+        public let unconfirmedFiles: Int
+        public let lastError: String?
+
+        /// 仅当全部活跃空间处于 `idle` 或 `confirmed`（无等待/部分/拒绝/未确认）时才视为安全完成。
+        public var isFullyConfirmedOrIdle: Bool {
+            waitingSpaces == 0 && partialSpaces == 0 && rejectedSpaces == 0 && unconfirmedFiles == 0
+                && (status == "idle" || status == "confirmed")
+        }
+    }
+
+    /// 供 `BGProcessingTask` 与前台补传调用：遍历全部未退出的活跃空间并按引擎 `delivery_status` 汇总结果（P1-03）。
+    public func syncActiveSpacesDetailed() -> SpaceSyncReport {
         guard let raw = try? runCommand("spaces.list", params: [:], humanPresent: false),
               let data = raw.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let spaces = obj["spaces"] as? [[String: Any]]
         else {
-            return false
+            return SpaceSyncReport(
+                status: "partial",
+                confirmedSpaces: 0,
+                waitingSpaces: 1,
+                partialSpaces: 0,
+                rejectedSpaces: 0,
+                unconfirmedFiles: 0,
+                lastError: "无法读取空间列表，将在下次唤醒后重试"
+            )
         }
-        var allOk = true
+        var confirmed = 0
+        var waiting = 0
+        var partial = 0
+        var rejected = 0
+        var unconfirmed = 0
+        var activeSpaces = 0
+        var lastError: String?
+
         for sp in spaces {
             if (sp["left"] as? Bool) == true { continue }
             guard let spaceId = sp["space_id"] as? String, !spaceId.isEmpty else { continue }
-            if (try? runCommand("folders.sync", params: ["space_id": spaceId], humanPresent: false)) == nil {
-                allOk = false
+            activeSpaces += 1
+            guard let syncRaw = try? runCommand("folders.sync", params: ["space_id": spaceId], humanPresent: false),
+                  let syncData = syncRaw.data(using: .utf8),
+                  let syncObj = try? JSONSerialization.jsonObject(with: syncData) as? [String: Any]
+            else {
+                waiting += 1
+                lastError = "空间 \(spaceId) 同步调用未完成"
+                continue
+            }
+            let status = syncObj["delivery_status"] as? String ?? "waiting_peer"
+            if let err = syncObj["last_error"] as? String, !err.isEmpty {
+                lastError = err
+            }
+            if let unconf = syncObj["unconfirmed_local_files"] as? [[String: Any]] {
+                unconfirmed += unconf.count
+            }
+            switch status {
+            case "confirmed":
+                confirmed += 1
+            case "idle":
+                break
+            case "waiting_peer":
+                waiting += 1
+            case "partial":
+                partial += 1
+            case "rejected":
+                rejected += 1
+            default:
+                waiting += 1
             }
         }
-        return allOk
+
+        let summaryStatus: String
+        if rejected > 0 && confirmed == 0 && waiting == 0 && partial == 0 {
+            summaryStatus = "rejected"
+        } else if partial > 0 || (rejected > 0 && confirmed > 0) {
+            summaryStatus = "partial"
+        } else if waiting > 0 || unconfirmed > 0 {
+            summaryStatus = confirmed > 0 ? "partial" : "waiting_peer"
+        } else if activeSpaces == 0 || confirmed == 0 {
+            summaryStatus = "idle"
+        } else {
+            summaryStatus = "confirmed"
+        }
+        return SpaceSyncReport(
+            status: summaryStatus,
+            confirmedSpaces: confirmed,
+            waitingSpaces: waiting,
+            partialSpaces: partial,
+            rejectedSpaces: rejected,
+            unconfirmedFiles: unconfirmed,
+            lastError: lastError
+        )
+    }
+
+    /// 供 `BGProcessingTask` 调用的布尔兼容入口：仅在全部活跃空间为 `idle` 或 `confirmed` 时返回 `true`。
+    public func syncActiveSpaces() -> Bool {
+        syncActiveSpacesDetailed().isFullyConfirmedOrIdle
     }
 
     /// 在 iOS 前台为「我的设备」打开只监听 `127.0.0.1` 的远程服务端口转发（供 SSH / SubnetDesk 使用）。

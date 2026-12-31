@@ -47,7 +47,7 @@
 | `peers.sync` | 双向 | 我的设备之间：联系人、空间、吊销、设置、开放的服务的增量同步 |
 | `device.join.offer` / `device.join.ack` | 主设备 → 新设备 / 新设备 → 主设备 | 凭 5 分钟加入码推送主设备链、新设备普通证书与联系人/吊销上下文，经双端核对码确认后原子切换身份 |
 | `identity.sync` | 我的设备之间 | 单调递增同步主设备清单（`PrimaryEpoch`）、已验签吊销记录与新成员证书；不接受非「我的设备」推送 |
-| `space.index` / `space.fetch` | 双向 | 共享文件夹的元数据索引交换与按需取回 |
+| `space.index` / `space.index.page_ack` / `space.fetch` | 双向 | 共享文件夹按实际编码字节数分页的元数据索引交换（带快照标识、游标、断点续传确认；协商 `space-sync-paged`，对旧节点超限时拒绝静默截断）与按需/完整文件拉取 |
 | `contact.invite` | 双向 | 邀请链接的口令出示与确认 |
 | `share.redeem` | 收 → 发 | 一次性发送链接的口令出示；通过后发送方发 `send.offer` |
 | `tunnel.open` / `tunnel.ok` | 发起 → 目标 / 目标 → 发起 | 远程访问：指明服务名，确认后这条流上是双向裸字节（[远程访问](remote-access.md)）|

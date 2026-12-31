@@ -46,6 +46,13 @@ impl GrantedRoot {
         let components = split_validated_components(rel_path)?;
         let (parent, file_name) = self.open_parent_dir(&components)?;
         ensure_not_symlink_if_exists(&parent, file_name)?;
+        // Windows 上对目录调用 CreateFileW(GENERIC_READ) 会返回 ERROR_ACCESS_DENIED，
+        // 先经预打开父目录句柄判别非普通文件，保证三平台返回一致的 "target is not a regular file"。
+        if let Ok(meta) = parent.symlink_metadata(file_name)
+            && !meta.is_file()
+        {
+            return Err(StateError::SandboxDenied("target is not a regular file"));
+        }
 
         let mut opts = OpenOptions::new();
         opts.read(true);

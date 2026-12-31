@@ -131,7 +131,10 @@ impl CommandDispatcher {
             if descriptor.human_step && !ctx.human_present {
                 return Err(CommandError::needs_human(format!(
                     "{id} must be completed by a person"
-                )));
+                ))
+                .with_hint(
+                    "stop and ask the user to complete this step in the AA4C app; do not switch to CLI to bypass",
+                ));
             }
 
             command.authorize(ctx, &params)?;
@@ -468,7 +471,10 @@ impl Engine {
             if descriptor.human_step && !ctx.human_present {
                 return Err(CommandError::needs_human(format!(
                     "{id} must be completed by a person"
-                )));
+                ))
+                .with_hint(
+                    "stop and ask the user to complete this step in the AA4C app; do not switch to CLI to bypass",
+                ));
             }
 
             command.authorize(ctx, &params)?;

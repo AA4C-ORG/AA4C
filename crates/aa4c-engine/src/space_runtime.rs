@@ -4,12 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aa4c_files::{
-    fetch_space_file_over_connection, hash_file_blake3, ingest_camera_uploads, list_trash,
-    reconcile_remote_entries, scan_local_folder, serve_space_fetch_on_stream,
+    CameraUploadFailure, ConflictFetch, fetch_space_file_over_connection, hash_file_blake3,
+    ingest_camera_uploads, list_trash, reconcile_remote_entries, scan_local_folder,
+    serve_space_fetch_on_stream,
 };
 use aa4c_id::{
     DeviceRole, PublicKey, SpaceMember, SpaceMemberEpoch, SpaceRole, VerifiedSpace,
@@ -19,11 +21,15 @@ use aa4c_net::{
     ConnectionTier, DirectCandidate, PeerConnection, PeerRelation, RecvStream, SendStream,
     finish_gracefully, read_frame, write_frame,
 };
-use aa4c_state::{FolderIndexEntry, FolderSyncMode, SharedFolderRecord, SpaceRecord};
+use aa4c_state::{
+    FolderIndexEntry, FolderSyncMode, SharedFolderRecord, SpaceRecord, SpaceSyncCheckpoint,
+    SpaceSyncStatusRecord,
+};
 use aa4c_types::{CommandError, ErrorCode};
 use aa4c_wire::{
-    SpaceFetch, SpaceFetchAck, SpaceIndex, SpaceInvite, SpaceInviteAck, WireErrorMessage,
-    WireMessage, validate_relative_path,
+    MAX_FRAME_BYTES, MAX_SEND_ENTRIES, SpaceFetch, SpaceFetchAck, SpaceIndex, SpaceIndexPageAck,
+    SpaceInvite, SpaceInviteAck, WireErrorMessage, WireMessage, encode_frame,
+    validate_relative_path,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -340,6 +346,13 @@ impl LiveRuntime {
                 })
             })
             .collect();
+        let last_sync = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .list_space_sync_statuses()
+                .ok()
+                .and_then(|map| map.get(&verified.space_id).cloned())
+        };
         json!({
             "space_id": verified.space_id,
             "name": verified.space_name,
@@ -349,6 +362,7 @@ impl LiveRuntime {
             "left": rec.left,
             "members": members,
             "folders": folders,
+            "last_sync": last_sync,
         })
     }
 
@@ -1004,6 +1018,10 @@ impl LiveRuntime {
         }
 
         let mut uploaded_paths = Vec::new();
+        let mut skipped_existing = 0usize;
+        let mut failed_files: Vec<CameraUploadFailure> = Vec::new();
+        let mut source_dir_missing = false;
+        let mut source_dir_error: Option<String> = None;
         if let Some(cam_dir) = &folder.camera_upload_dir {
             let folder_dir = resolve_folder_dir(self.save_dir_path(), &folder);
             fs::create_dir_all(&folder_dir)
@@ -1012,36 +1030,63 @@ impl LiveRuntime {
             let res = ingest_camera_uploads(Path::new(cam_dir), &folder_dir, &device_sub)
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
             uploaded_paths = res.copied_rel_paths;
+            skipped_existing = res.skipped_existing;
+            failed_files = res.failed_files;
+            source_dir_missing = res.source_dir_missing;
+            source_dir_error = res.source_dir_error;
             let _ = self.scan_and_persist_folder(&space, &verified, &folder)?;
         }
 
-        // 顺手触发一次向在线设备/常开 NAS 同步。
-        let synced_peers = if enabled {
-            self.sync_space(space_id, Some(&folder.folder_id), None, None)
+        // 顺手触发一次向在线设备/常开 NAS 同步，并如实带回分层送达状态（绝不把本机导入等同于远端确认）。
+        let sync_res = if enabled {
+            self.sync_space(space_id, Some(&folder.folder_id), None, None, &[])
                 .ok()
-                .and_then(|v| v.get("synced_peers").and_then(Value::as_u64))
-                .unwrap_or(0)
         } else {
-            0
+            None
         };
+        let synced_peers = sync_res
+            .as_ref()
+            .and_then(|v| v.get("synced_peers").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let delivery_status = sync_res
+            .as_ref()
+            .and_then(|v| v.get("delivery_status").and_then(Value::as_str))
+            .unwrap_or(if enabled { "waiting_peer" } else { "idle" });
 
+        let failed_files_json: Vec<Value> = failed_files
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": f.path,
+                    "code": f.code,
+                    "message": f.message,
+                })
+            })
+            .collect();
         Ok(json!({
             "space_id": space_id,
             "folder_id": folder.folder_id,
             "enabled": enabled,
             "camera_upload_dir": folder.camera_upload_dir,
             "ingested_files": uploaded_paths,
+            "skipped_existing": skipped_existing,
+            "failed_files": failed_files_json,
+            "source_dir_missing": source_dir_missing,
+            "source_dir_error": source_dir_error,
             "synced_peers": synced_peers,
+            "delivery_status": delivery_status,
         }))
     }
 
-    /// `folders.sync`：扫描本机变更（含相册上传），并与空间内所有在线设备（含常开 NAS 与其他成员）双向同步索引与文件。
+    /// `folders.sync`：扫描本机变更（含相册上传），并与空间内所有在线设备（含常开 NAS 与其他成员）
+    /// 按字节分页双向同步索引与文件，明确区分「调用完成 / 本地导入 / 等待目标 / 部分完成 / 被拒 / 已在目标校验确认」（P1-03 / P1-04）。
     pub(crate) fn sync_space(
         self: &Arc<Self>,
         space_id: &str,
         folder_id_opt: Option<&str>,
         explicit_peer_device: Option<&str>,
         explicit_peer_addr: Option<&str>,
+        required_peers_raw: &[String],
     ) -> Result<Value, CommandError> {
         let space = self.load_space_or_err(space_id)?;
         if space.left {
@@ -1055,8 +1100,15 @@ impl LiveRuntime {
             ));
         }
 
-        // 1. 先执行本地相册导入（若已开启）与目录扫描。
+        // 1. 先执行本地相册导入（若已开启）与目录扫描；保留全部导入与失败明细，绝不吞错。
         let mut read_only_warnings = Vec::new();
+        let mut camera_imported_files = Vec::new();
+        let mut camera_skipped_existing = 0usize;
+        let mut camera_failed_files: Vec<CameraUploadFailure> = Vec::new();
+        let mut camera_dir_missing = false;
+        let mut camera_dir_errors: Vec<String> = Vec::new();
+        let mut synced_folder_ids = BTreeSet::new();
+
         for f in &space.folders {
             if let Some(fid) = folder_id_opt
                 && f.folder_id != fid
@@ -1064,22 +1116,45 @@ impl LiveRuntime {
             {
                 continue;
             }
+            synced_folder_ids.insert(f.folder_id.clone());
             if let Some(cam_dir) = &f.camera_upload_dir
                 && verified.can_write(&identity.person)
             {
                 let folder_dir = resolve_folder_dir(self.save_dir_path(), f);
-                let _ = fs::create_dir_all(&folder_dir);
-                let _ = ingest_camera_uploads(
-                    Path::new(cam_dir),
-                    &folder_dir,
-                    &self.config().me.device_name,
-                );
+                if let Err(err) = fs::create_dir_all(&folder_dir) {
+                    camera_dir_errors.push(format!("create folder dir: {err}"));
+                } else {
+                    match ingest_camera_uploads(
+                        Path::new(cam_dir),
+                        &folder_dir,
+                        &self.config().me.device_name,
+                    ) {
+                        Ok(cam_res) => {
+                            camera_imported_files.extend(cam_res.copied_rel_paths);
+                            camera_skipped_existing =
+                                camera_skipped_existing.saturating_add(cam_res.skipped_existing);
+                            camera_failed_files.extend(cam_res.failed_files);
+                            if cam_res.source_dir_missing {
+                                camera_dir_missing = true;
+                            }
+                            if let Some(err_msg) = cam_res.source_dir_error {
+                                camera_dir_errors.push(err_msg);
+                            }
+                        }
+                        Err(err) => {
+                            camera_dir_errors.push(err.to_string());
+                        }
+                    }
+                }
             }
             let scan = self.scan_and_persist_folder(&space, &verified, f)?;
             read_only_warnings.extend(scan.read_only_local_changes);
         }
 
-        // 2. 组装待同步对端设备列表（显式指定 + 我的其他设备 + 所有空间成员已知在线设备）。
+        // 解析调用方显式要求的必需确认目标（例如家里常开 NAS 的指纹或完整公钥 hex）。
+        let required_peer_keys = self.resolve_required_peer_keys(required_peers_raw)?;
+
+        // 2. 组装待同步对端设备列表（显式指定 + 必需目标 + 我的其他设备 + 所有空间成员已知在线设备）。
         let mut targets: BTreeMap<PublicKey, Vec<DirectCandidate>> = BTreeMap::new();
         if let Some(dev_hex) = explicit_peer_device {
             let pk = PublicKey::from_hex(dev_hex)
@@ -1109,66 +1184,291 @@ impl LiveRuntime {
                     }
                 }
             }
+            for req_pk in &required_peer_keys {
+                if *req_pk != identity.device && !targets.contains_key(req_pk) {
+                    let direct = self.direct_candidates_for_device(*req_pk);
+                    targets.insert(*req_pk, direct);
+                }
+            }
         }
 
-        // 3. 逐台设备执行 `SpaceIndex` 交换 + 文件按需/完整拉取 + 冲突副本落盘 + 回收站处理。
+        // 3. 逐台设备执行分页/兼容 `SpaceIndex` 交换 + 文件按需/完整拉取 + 冲突副本落盘 + 回收站处理。
         let mut synced_peers = 0u64;
         let mut fetched_files = Vec::new();
         let mut conflict_copies = Vec::new();
         let mut trashed_files = Vec::new();
         let mut rejected_peers = Vec::new();
+        let mut unreachable_peers = Vec::new();
+        let mut peer_results = Vec::new();
 
         let this = Arc::clone(self);
         let space_id_owned = space_id.to_string();
-        let (s_peers, f_files, c_copies, t_files, r_peers) = self.runtime.block_on(async move {
-            let mut synced = 0u64;
-            let mut fetched = Vec::new();
-            let mut conflicts = Vec::new();
-            let mut trashed = Vec::new();
-            let mut rejected = Vec::new();
+        let (s_peers, f_files, c_copies, t_files, r_peers, u_peers, p_results) =
+            self.runtime.block_on(async move {
+                let mut synced = 0u64;
+                let mut fetched = Vec::new();
+                let mut conflicts = Vec::new();
+                let mut trashed = Vec::new();
+                let mut rejected = Vec::new();
+                let mut unreachable = Vec::new();
+                let mut results = Vec::new();
 
-            for (dev_pk, direct) in targets {
-                let conn = match this.dial_peer_via_ladder(dev_pk, direct, None, None).await {
-                    Ok(c) => c,
-                    Err(err) if err.code == ErrorCode::PermissionDenied => {
-                        rejected.push(json!({
-                            "device": dev_pk.to_hex(),
-                            "code": err.code,
-                            "message": err.message,
-                        }));
-                        continue;
+                for (dev_pk, direct) in targets {
+                    let dev_hex = dev_pk.to_hex();
+                    let dev_fp = dev_pk.fingerprint().short_hex();
+                    let conn = match this.dial_peer_via_ladder(dev_pk, direct, None, None).await {
+                        Ok(c) => c,
+                        Err(err) if err.code == ErrorCode::PermissionDenied => {
+                            rejected.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "code": err.code,
+                                "message": err.message,
+                            }));
+                            results.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "status": "rejected",
+                                "error_code": err.code,
+                                "error_message": err.message,
+                                "pages_sent": 0,
+                                "pages_received": 0,
+                                "resumed_from_checkpoint": false,
+                            }));
+                            continue;
+                        }
+                        Err(err) => {
+                            unreachable.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "code": err.code,
+                                "message": err.message,
+                            }));
+                            results.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "status": "unreachable",
+                                "error_code": err.code,
+                                "error_message": err.message,
+                                "pages_sent": 0,
+                                "pages_received": 0,
+                                "resumed_from_checkpoint": false,
+                            }));
+                            continue;
+                        }
+                    };
+                    match this
+                        .exchange_space_index_on_conn(&conn.peer, &space_id_owned)
+                        .await
+                    {
+                        Ok(stats) => {
+                            synced += 1;
+                            fetched.extend(stats.fetched);
+                            conflicts.extend(stats.conflicts);
+                            trashed.extend(stats.trashed);
+                            results.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "status": "synced",
+                                "pages_sent": stats.pages_sent,
+                                "pages_received": stats.pages_received,
+                                "resumed_from_checkpoint": stats.resumed_from_checkpoint,
+                            }));
+                        }
+                        Err(err) if err.code == ErrorCode::Unreachable => {
+                            unreachable.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "code": err.code,
+                                "message": err.message,
+                            }));
+                            results.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "status": "unreachable",
+                                "error_code": err.code,
+                                "error_message": err.message,
+                                "pages_sent": 0,
+                                "pages_received": 0,
+                                "resumed_from_checkpoint": false,
+                            }));
+                        }
+                        Err(err) => {
+                            rejected.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "code": err.code,
+                                "message": err.message,
+                            }));
+                            results.push(json!({
+                                "device": dev_hex,
+                                "device_fingerprint": dev_fp,
+                                "status": "rejected",
+                                "error_code": err.code,
+                                "error_message": err.message,
+                                "pages_sent": 0,
+                                "pages_received": 0,
+                                "resumed_from_checkpoint": false,
+                            }));
+                        }
                     }
-                    Err(_) => continue,
-                };
-                match this
-                    .exchange_space_index_on_conn(&conn.peer, &space_id_owned)
-                    .await
-                {
-                    Ok(stats) => {
-                        synced += 1;
-                        fetched.extend(stats.fetched);
-                        conflicts.extend(stats.conflicts);
-                        trashed.extend(stats.trashed);
-                    }
-                    Err(err) => {
-                        rejected.push(json!({
-                            "device": dev_pk.to_hex(),
-                            "code": err.code,
-                            "message": err.message,
-                        }));
-                    }
+                    conn.peer.close(b"done");
+                    drop(conn.bridge);
+                    drop(conn.tcp_guard);
                 }
-                conn.peer.close(b"done");
-                drop(conn.bridge);
-                drop(conn.tcp_guard);
-            }
-            (synced, fetched, conflicts, trashed, rejected)
-        });
+                (
+                    synced,
+                    fetched,
+                    conflicts,
+                    trashed,
+                    rejected,
+                    unreachable,
+                    results,
+                )
+            });
         synced_peers += s_peers;
         fetched_files.extend(f_files);
         conflict_copies.extend(c_copies);
         trashed_files.extend(t_files);
         rejected_peers.extend(r_peers);
+        unreachable_peers.extend(u_peers);
+        peer_results.extend(p_results);
+
+        // 4. 基于同步后最新持久化索引的 `holders`（由对端实际校验落盘后回传）精确核算送达确认度（P1-03）。
+        let refreshed_space = self.load_space_or_err(space_id).unwrap_or(space);
+        let my_dev_hex = identity.device.to_hex();
+        let required_hexes: Vec<String> = required_peer_keys
+            .iter()
+            .filter(|pk| **pk != identity.device)
+            .map(PublicKey::to_hex)
+            .collect();
+
+        let mut total_local_active_files = 0usize;
+        let mut confirmed_local_files = 0usize;
+        let mut unconfirmed_local_files = Vec::new();
+        {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            for f in &refreshed_space.folders {
+                if !synced_folder_ids.is_empty() && !synced_folder_ids.contains(&f.folder_id) {
+                    continue;
+                }
+                let entries = store
+                    .list_folder_index(space_id, &f.folder_id, None, None)
+                    .unwrap_or_default();
+                for entry in entries {
+                    if entry.deleted {
+                        continue;
+                    }
+                    let held_locally = entry.holders.iter().any(|h| h == &my_dev_hex);
+                    if !held_locally {
+                        continue;
+                    }
+                    total_local_active_files = total_local_active_files.saturating_add(1);
+                    let confirmed_on_targets = if !required_hexes.is_empty() {
+                        required_hexes
+                            .iter()
+                            .all(|req_hex| entry.holders.iter().any(|h| h == req_hex))
+                    } else {
+                        entry.holders.iter().any(|h| h != &my_dev_hex)
+                    };
+                    if confirmed_on_targets {
+                        confirmed_local_files = confirmed_local_files.saturating_add(1);
+                    } else {
+                        let missing_required: Vec<String> = required_hexes
+                            .iter()
+                            .filter(|req_hex| !entry.holders.iter().any(|h| h == *req_hex))
+                            .cloned()
+                            .collect();
+                        unconfirmed_local_files.push(json!({
+                            "folder_id": entry.folder_id,
+                            "rel_path": entry.rel_path,
+                            "size": entry.size,
+                            "blake3": entry.blake3_hex,
+                            "holders": entry.holders,
+                            "missing_required_peers": missing_required,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let has_camera_errors = !camera_failed_files.is_empty() || !camera_dir_errors.is_empty();
+        let has_rejected = !rejected_peers.is_empty() || !read_only_warnings.is_empty();
+        let has_unconfirmed = !unconfirmed_local_files.is_empty();
+        let has_unreachable = !unreachable_peers.is_empty();
+
+        // 计算清晰无歧义的分层送达状态：idle | waiting_peer | partial | rejected | confirmed。
+        let delivery_status = if has_rejected {
+            if synced_peers == 0 || (confirmed_local_files == 0 && fetched_files.is_empty()) {
+                "rejected"
+            } else {
+                "partial"
+            }
+        } else if has_unconfirmed {
+            if synced_peers == 0 && confirmed_local_files == 0 {
+                "waiting_peer"
+            } else {
+                "partial"
+            }
+        } else if has_camera_errors {
+            "partial"
+        } else if total_local_active_files == 0 && fetched_files.is_empty() {
+            if has_unreachable {
+                "waiting_peer"
+            } else {
+                "idle"
+            }
+        } else if required_hexes.is_empty() && has_unreachable {
+            "partial"
+        } else {
+            "confirmed"
+        };
+
+        let last_error = if let Some(rej) = rejected_peers.first() {
+            rej.get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else if !read_only_warnings.is_empty() {
+            Some("你是此空间的只读成员，本机修改未上传".to_string())
+        } else if let Some(err) = camera_dir_errors.first() {
+            Some(err.clone())
+        } else if let Some(f) = camera_failed_files.first() {
+            Some(format!("{}: {}", f.path, f.message))
+        } else if let Some(u) = unreachable_peers.first() {
+            u.get("message").and_then(Value::as_str).map(str::to_string)
+        } else if delivery_status == "waiting_peer" {
+            Some("等待目标设备在线确认到达".to_string())
+        } else {
+            None
+        };
+
+        let now = now_secs();
+        let prev_status = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .list_space_sync_statuses()
+                .ok()
+                .and_then(|m| m.get(space_id).cloned())
+        };
+        let last_confirmed_at = if delivery_status == "confirmed" {
+            Some(now)
+        } else {
+            prev_status.and_then(|p| p.last_confirmed_at)
+        };
+        let status_record = SpaceSyncStatusRecord {
+            space_id: space_id.to_string(),
+            delivery_status: delivery_status.to_string(),
+            last_sync_at: now,
+            last_confirmed_at,
+            unconfirmed_count: unconfirmed_local_files.len(),
+            camera_imported_count: camera_imported_files.len(),
+            camera_failed_count: camera_failed_files.len(),
+            last_error: last_error.clone(),
+        };
+        {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = store.upsert_space_sync_status(&status_record);
+        }
 
         let read_only_notice = if !read_only_warnings.is_empty() {
             Some("你是此空间的只读成员，本机修改未上传")
@@ -1176,9 +1476,39 @@ impl LiveRuntime {
             None
         };
 
+        let camera_failed_json: Vec<Value> = camera_failed_files
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": f.path,
+                    "code": f.code,
+                    "message": f.message,
+                })
+            })
+            .collect();
+
         Ok(json!({
             "space_id": space_id,
+            "delivery_status": delivery_status,
+            "confirmed_on_target": delivery_status == "confirmed",
+            "last_sync_at": now,
+            "last_confirmed_at": last_confirmed_at,
+            "last_error": last_error,
             "synced_peers": synced_peers,
+            "unreachable_peers": unreachable_peers,
+            "peer_results": peer_results,
+            "total_local_files": total_local_active_files,
+            "confirmed_local_files": confirmed_local_files,
+            "unconfirmed_local_files": unconfirmed_local_files,
+            "camera_import": {
+                "imported_count": camera_imported_files.len(),
+                "imported_files": camera_imported_files,
+                "skipped_existing": camera_skipped_existing,
+                "failed_count": camera_failed_files.len(),
+                "failed_files": camera_failed_json,
+                "source_dir_missing": camera_dir_missing,
+                "source_dir_errors": camera_dir_errors,
+            },
             "fetched_files": fetched_files,
             "conflict_copies": conflict_copies,
             "trashed_files": trashed_files,
@@ -1186,6 +1516,64 @@ impl LiveRuntime {
             "read_only_notice": read_only_notice,
             "rejected_peers": rejected_peers,
         }))
+    }
+
+    fn resolve_required_peer_keys(
+        &self,
+        queries: &[String],
+    ) -> Result<Vec<PublicKey>, CommandError> {
+        let mut out = Vec::new();
+        for raw in queries {
+            let q = raw.trim();
+            if q.is_empty() {
+                continue;
+            }
+            if let Ok(pk) = PublicKey::from_hex(q) {
+                if !out.contains(&pk) {
+                    out.push(pk);
+                }
+                continue;
+            }
+            let normalized = q.strip_prefix("my:").unwrap_or(q);
+            let mut matched = None;
+            {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                for dev in state.my_devices.values() {
+                    if (dev.device_fingerprint == normalized
+                        || dev.device_hex == normalized
+                        || dev.name == normalized)
+                        && let Ok(pk) = PublicKey::from_hex(&dev.device_hex)
+                    {
+                        matched = Some(pk);
+                        break;
+                    }
+                }
+                if matched.is_none() {
+                    for list in state.known_member_devices.values() {
+                        for (pk, _) in list {
+                            if pk.fingerprint().short_hex() == normalized
+                                || pk.to_hex() == normalized
+                            {
+                                matched = Some(*pk);
+                                break;
+                            }
+                        }
+                        if matched.is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(pk) = matched else {
+                return Err(CommandError::not_found(format!(
+                    "required_peers target `{q}` not found"
+                )));
+            };
+            if !out.contains(&pk) {
+                out.push(pk);
+            }
+        }
+        Ok(out)
     }
 
     /// `folders.fetch`：从持有完整副本的在线设备（如家里常开 NAS）按需取回单个文件到本地。
@@ -1360,13 +1748,10 @@ impl LiveRuntime {
     ) -> Result<SyncExchangeStats, CommandError> {
         let space = self.load_space_or_err(space_id)?;
         let entries = self.collect_all_space_entries(&space)?;
-        let outbound = WireMessage::SpaceIndex(SpaceIndex {
-            space_id: space_id.to_string(),
-            chain: encode_json_vec(&space.chain)?,
-            folders: encode_json_vec(&space.folders)?,
-            entries: encode_json_vec(&entries)?,
-            is_reply: false,
-        });
+        let peer_supports_paged = peer
+            .shared_features()
+            .iter()
+            .any(|f| f == "space-sync-paged");
 
         // 在同一条已建好的端到端 QUIC 连接上同时受理对端反向发起的 `SpaceFetch` 流，
         // 让常开 NAS / 对端成员在 NAT 后无需反向重拨即可直接拉取本机新增文件。
@@ -1400,51 +1785,482 @@ impl LiveRuntime {
             }
         });
 
-        let map_transport_err = |e: aa4c_net::NetError| {
-            let msg = e.to_string();
-            if msg.contains("auth rejected")
-                || matches!(
-                    e,
-                    aa4c_net::NetError::PeerRevoked | aa4c_net::NetError::StrangerRejected
-                )
-            {
-                CommandError::permission_denied(msg)
-            } else {
-                CommandError::new(ErrorCode::Unreachable, msg)
-            }
+        let res = if peer_supports_paged {
+            self.exchange_space_index_paged(peer, &space, &entries)
+                .await
+        } else {
+            self.exchange_space_index_legacy_single_frame(peer, &space, &entries)
+                .await
         };
-        let (mut send, mut recv) = peer.open_bi().await.map_err(map_transport_err)?;
-        write_frame(&mut send, &outbound)
-            .await
-            .map_err(map_transport_err)?;
-        let reply = read_frame(&mut recv).await.map_err(map_transport_err)?;
-        finish_gracefully(&mut send, &mut recv).await;
 
         let _ = stop_serve_tx.send(true);
         let _ = serve_handle.await;
+        res
+    }
+
+    /// 兼容不支持 `"space-sync-paged"` 的旧客户端：仅允许单帧完整发送；超限时明确报 `Unsupported`，严禁静默截断（P1-04）。
+    async fn exchange_space_index_legacy_single_frame(
+        self: &Arc<Self>,
+        peer: &PeerConnection,
+        space: &SpaceRecord,
+        entries: &[FolderIndexEntry],
+    ) -> Result<SyncExchangeStats, CommandError> {
+        if entries.len() > MAX_SEND_ENTRIES {
+            return Err(CommandError::unsupported(format!(
+                "peer does not support paged space.index sync; {} entries exceed single-frame limit ({MAX_SEND_ENTRIES})",
+                entries.len()
+            ))
+            .with_hint("upgrade the peer device to enable byte-budgeted paged space sync"));
+        }
+        let outbound = WireMessage::SpaceIndex(SpaceIndex {
+            space_id: space.space_id.clone(),
+            chain: encode_json_vec(&space.chain)?,
+            folders: encode_json_vec(&space.folders)?,
+            entries: encode_json_vec(entries)?,
+            is_reply: false,
+            snapshot_id: None,
+            page_index: 0,
+            has_more: false,
+            paged: false,
+            cursor_folder_id: None,
+            cursor_rel_path: None,
+            total_entries: Some(entries.len() as u64),
+        });
+        if let Err(err) = encode_frame(&outbound) {
+            return Err(CommandError::unsupported(format!(
+                "peer does not support paged space.index sync; full snapshot exceeds 1 MiB single-frame limit ({err})"
+            ))
+            .with_hint("upgrade the peer device to enable byte-budgeted paged space sync"));
+        }
+
+        let (mut send, mut recv) = peer.open_bi().await.map_err(map_space_transport_err)?;
+        write_frame(&mut send, &outbound)
+            .await
+            .map_err(map_space_transport_err)?;
+        let reply = read_frame(&mut recv)
+            .await
+            .map_err(map_space_transport_err)?;
+        finish_gracefully(&mut send, &mut recv).await;
 
         match reply {
             WireMessage::SpaceIndex(remote_idx) => {
                 let peer_person = peer_person_of(peer)?;
-                self.apply_remote_space_index(peer, peer_person, remote_idx)
-                    .await
+                let mut stats = self
+                    .apply_remote_space_index(peer, peer_person, remote_idx)
+                    .await?;
+                stats.pages_sent = 1;
+                stats.pages_received = 1;
+                Ok(stats)
             }
             WireMessage::Error(e) => Err(CommandError::new(e.code, e.message)),
             _ => Err(CommandError::internal("unexpected reply to space.index")),
         }
     }
 
-    /// 将对端传来的 `SpaceIndex` 验链、合并文件夹定义、合并元数据并按本机副本模式拉取缺失文件与冲突副本。
-    async fn apply_remote_space_index(
+    /// P1-04：按真实编码字节预算切页的流式 `space.index` 双向交换与断点继续。
+    async fn exchange_space_index_paged(
+        self: &Arc<Self>,
+        peer: &PeerConnection,
+        space: &SpaceRecord,
+        entries: &[FolderIndexEntry],
+    ) -> Result<SyncExchangeStats, CommandError> {
+        let (mut send, mut recv) = peer.open_bi().await.map_err(map_space_transport_err)?;
+
+        // 1. 发起方按字节预算逐页推送本机快照，并尊重对端回执中的持久化断点跳页续传。
+        let (pages_sent, resumed_outbound) = self
+            .send_paged_space_index(&mut send, &mut recv, space, entries, false)
+            .await?;
+
+        // 2. 同一条双向流上逐页接收对端回传的最新索引（此时对端已就地拉取完毕并更新 holders），
+        //    先收齐全部页并优雅关闭索引流（让对端立即回到 `accept_bi()` 循环），
+        //    再沿存活 QUIC 连接拉取本机缺失文件与冲突副本，彻底消除双向互等。
+        let peer_person = peer_person_of(peer)?;
+        let (mut stats, pending_fetches, pending_conflicts) = self
+            .receive_paged_space_index_reply(peer, peer_person, &mut send, &mut recv)
+            .await?;
+        finish_gracefully(&mut send, &mut recv).await;
+
+        if !pending_fetches.is_empty() || !pending_conflicts.is_empty() {
+            let (fetched, conflicts) = self
+                .execute_pending_space_fetches(peer, &pending_fetches, &pending_conflicts)
+                .await;
+            stats.fetched.extend(fetched);
+            stats.conflicts.extend(conflicts);
+            if !stats.fetched.is_empty() || !stats.conflicts.is_empty() {
+                self.events.publish(
+                    "folder.changed",
+                    json!({
+                        "space_id": space.space_id,
+                        "fetched": stats.fetched.len(),
+                        "conflicts": stats.conflicts.len(),
+                        "trashed": stats.trashed.len(),
+                    }),
+                );
+            }
+        }
+        stats.pages_sent = pages_sent;
+        stats.resumed_from_checkpoint = stats.resumed_from_checkpoint || resumed_outbound;
+
+        Ok(stats)
+    }
+
+    /// 将本机空间快照按真实编码字节数切页发送，每页等待对端 `SpaceIndexPageAck` 并支持从断点跳页继续。
+    async fn send_paged_space_index(
+        &self,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        space: &SpaceRecord,
+        entries: &[FolderIndexEntry],
+        is_reply: bool,
+    ) -> Result<(u32, bool), CommandError> {
+        let latest_epoch = space.chain.last().map_or(0, |e| e.epoch);
+        let snapshot_id = compute_space_snapshot_id(&space.space_id, latest_epoch, entries);
+        let budget = self.effective_space_page_budget();
+        let chain_vals = encode_json_vec(&space.chain)?;
+        let folder_vals = encode_json_vec(&space.folders)?;
+
+        let mut cursor_idx: usize = 0;
+        let mut page_index: u32 = 0;
+        let mut pages_sent: u32 = 0;
+        let mut resumed = false;
+
+        loop {
+            let include_header = page_index == 0;
+            let (page, next_idx) = build_next_space_index_page(
+                &space.space_id,
+                if include_header { &chain_vals } else { &[] },
+                if include_header { &folder_vals } else { &[] },
+                entries,
+                cursor_idx,
+                page_index,
+                &snapshot_id,
+                is_reply,
+                budget,
+            )?;
+            let page_has_more = page.has_more;
+
+            write_frame(send, &WireMessage::SpaceIndex(page))
+                .await
+                .map_err(map_space_transport_err)?;
+            pages_sent = pages_sent.saturating_add(1);
+
+            let ack_msg = read_frame(recv).await.map_err(map_space_transport_err)?;
+            let ack = match ack_msg {
+                WireMessage::SpaceIndexPageAck(a) => a,
+                WireMessage::Error(e) => return Err(CommandError::new(e.code, e.message)),
+                _ => {
+                    return Err(CommandError::internal(
+                        "unexpected reply to paged space.index",
+                    ));
+                }
+            };
+            if !ack.accepted {
+                return Err(CommandError::permission_denied(
+                    ack.reason
+                        .unwrap_or_else(|| "peer rejected space.index page".to_string()),
+                ));
+            }
+
+            let mut target_next_idx = next_idx;
+            if let (Some(rf), Some(rp)) = (
+                ack.resume_after_folder_id.as_deref(),
+                ack.resume_after_rel_path.as_deref(),
+            ) {
+                let resume_idx = entries
+                    .partition_point(|e| (e.folder_id.as_str(), e.rel_path.as_str()) <= (rf, rp));
+                if resume_idx > target_next_idx {
+                    target_next_idx = resume_idx;
+                    resumed = true;
+                }
+            }
+
+            if !page_has_more {
+                break;
+            }
+            cursor_idx = target_next_idx;
+            page_index = page_index.saturating_add(1);
+            // 若对端断点已覆盖完余下全部条目，补发一页空尾帧 (`has_more = false`) 告知对端本轮结束。
+            if cursor_idx >= entries.len() {
+                let eof_page = SpaceIndex {
+                    space_id: space.space_id.clone(),
+                    chain: Vec::new(),
+                    folders: Vec::new(),
+                    entries: Vec::new(),
+                    is_reply,
+                    snapshot_id: Some(snapshot_id.clone()),
+                    page_index,
+                    has_more: false,
+                    paged: true,
+                    cursor_folder_id: entries.last().map(|e| e.folder_id.clone()),
+                    cursor_rel_path: entries.last().map(|e| e.rel_path.clone()),
+                    total_entries: Some(entries.len() as u64),
+                };
+                write_frame(send, &WireMessage::SpaceIndex(eof_page))
+                    .await
+                    .map_err(map_space_transport_err)?;
+                pages_sent = pages_sent.saturating_add(1);
+                let tail_ack = read_frame(recv).await.map_err(map_space_transport_err)?;
+                match tail_ack {
+                    WireMessage::SpaceIndexPageAck(a) if a.accepted => break,
+                    WireMessage::SpaceIndexPageAck(a) => {
+                        return Err(CommandError::permission_denied(a.reason.unwrap_or_else(
+                            || "peer rejected space.index tail page".to_string(),
+                        )));
+                    }
+                    WireMessage::Error(e) => return Err(CommandError::new(e.code, e.message)),
+                    _ => {
+                        return Err(CommandError::internal(
+                            "unexpected reply to paged space.index tail",
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok((pages_sent, resumed))
+    }
+
+    /// 发起方接收对端按页回传的 `SpaceIndex`，逐页落盘元数据与断点，并返回待拉取清单（在关闭索引流后执行拉取）。
+    async fn receive_paged_space_index_reply(
         self: &Arc<Self>,
         peer: &PeerConnection,
         peer_person: PublicKey,
-        remote: SpaceIndex,
-    ) -> Result<SyncExchangeStats, CommandError> {
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+    ) -> Result<PagedConsumeOutcome, CommandError> {
+        let first_msg = read_frame(recv).await.map_err(map_space_transport_err)?;
+        let first_page = match first_msg {
+            WireMessage::SpaceIndex(p) => p,
+            WireMessage::Error(e) => return Err(CommandError::new(e.code, e.message)),
+            _ => return Err(CommandError::internal("expected space.index reply page")),
+        };
+        if !first_page.paged {
+            let mut stats = self
+                .apply_remote_space_index(peer, peer_person, first_page)
+                .await?;
+            stats.pages_received = 1;
+            return Ok((stats, Vec::new(), Vec::new()));
+        }
+
+        self.consume_paged_space_index_stream(peer, peer_person, first_page, send, recv, false)
+            .await
+    }
+
+    /// 通用多页接收器（入站与回传共用）：首帧验链、每页立刻合并元数据并写断点；
+    /// 入站端（`allow_inbound_fault_hook = true`）在发尾页 ACK 前就地拉取并更新 holders，
+    /// 回传端（`false`）将待拉取清单返回给调用方在关闭索引流之后立即拉取。
+    async fn consume_paged_space_index_stream(
+        self: &Arc<Self>,
+        peer: &PeerConnection,
+        peer_person: PublicKey,
+        first_page: SpaceIndex,
+        send: &mut SendStream,
+        recv: &mut RecvStream,
+        allow_inbound_fault_hook: bool,
+    ) -> Result<PagedConsumeOutcome, CommandError> {
+        let space_id = first_page.space_id.clone();
+        let peer_dev_hex = peer.peer_device().to_hex();
+        let snapshot_id = first_page
+            .snapshot_id
+            .clone()
+            .unwrap_or_else(|| format!("snap-{}", now_secs()));
+
+        let (space, active_verified, remote_can_write) =
+            self.validate_and_merge_space_header(peer, peer_person, &first_page)?;
+        // 先扫描一次本机各文件夹最新磁盘状态，确保离线并发修改会被正确检测为冲突。
+        for folder in &space.folders {
+            let _ = self.scan_and_persist_folder(&space, &active_verified, folder);
+        }
+
+        let existing_cp = {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store
+                .get_space_sync_checkpoint(&space_id, &peer_dev_hex)
+                .ok()
+                .flatten()
+                .filter(|cp| !cp.completed && cp.snapshot_id == snapshot_id)
+        };
+        let resumed_from_checkpoint = existing_cp.is_some();
+        let mut furthest_cursor: Option<(String, String)> = existing_cp
+            .as_ref()
+            .and_then(|cp| Some((cp.last_folder_id.clone()?, cp.last_rel_path.clone()?)));
+        let mut total_applied: u64 = existing_cp.as_ref().map_or(0, |cp| cp.entries_applied);
+        let mut pages_received: u32 = 0;
+
+        let mut pending_fetches: Vec<(SharedFolderRecord, FolderIndexEntry)> = Vec::new();
+        let mut pending_conflicts: Vec<(SharedFolderRecord, ConflictFetch)> = Vec::new();
+        let mut stats = SyncExchangeStats {
+            resumed_from_checkpoint,
+            ..SyncExchangeStats::default()
+        };
+
+        let mut current_page = first_page;
+        loop {
+            if current_page.space_id != space_id {
+                return Err(CommandError::invalid_params("space_id changed mid-stream"));
+            }
+            let page_index = current_page.page_index;
+            let has_more = current_page.has_more;
+            let remote_entries = parse_entry_values(&current_page.entries)?;
+            let page_count = remote_entries.len() as u64;
+
+            let batch = self.reconcile_space_entries_batch(
+                &space,
+                &remote_entries,
+                remote_can_write,
+                now_secs(),
+            )?;
+            stats.trashed.extend(batch.trashed);
+            pending_fetches.extend(batch.fetches);
+            pending_conflicts.extend(batch.conflicts);
+
+            if let (Some(cf), Some(cp)) = (
+                current_page.cursor_folder_id.clone(),
+                current_page.cursor_rel_path.clone(),
+            ) {
+                let should_advance = match &furthest_cursor {
+                    None => true,
+                    Some((old_f, old_p)) => (&cf, &cp) > (old_f, old_p),
+                };
+                if should_advance {
+                    furthest_cursor = Some((cf, cp));
+                }
+            } else if let Some(last_entry) = remote_entries.last() {
+                let candidate = (last_entry.folder_id.clone(), last_entry.rel_path.clone());
+                let should_advance = match &furthest_cursor {
+                    None => true,
+                    Some(old) => &candidate > old,
+                };
+                if should_advance {
+                    furthest_cursor = Some(candidate);
+                }
+            }
+
+            pages_received = pages_received.saturating_add(1);
+            total_applied = total_applied.saturating_add(page_count);
+
+            // 持久化当前页断点（即使马上断线，重连时也可直接从该游标之后续传）。
+            {
+                let cp = SpaceSyncCheckpoint {
+                    space_id: space_id.clone(),
+                    peer_device_hex: peer_dev_hex.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    last_folder_id: furthest_cursor.as_ref().map(|(f, _)| f.clone()),
+                    last_rel_path: furthest_cursor.as_ref().map(|(_, p)| p.clone()),
+                    pages_applied: pages_received,
+                    entries_applied: total_applied,
+                    completed: !has_more,
+                    updated_at: now_secs(),
+                };
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = store.save_space_sync_checkpoint(&cp);
+            }
+
+            if !has_more && allow_inbound_fault_hook {
+                // 入站方（B）：A 端已有后台 serve_handle 随时响应 SpaceFetch，
+                // 因此在回发尾页 ACK 之前完成拉取并更新本机 holders，随后即可在回传页中带回确认证据。
+                let (fetched, conflicts) = self
+                    .execute_pending_space_fetches(peer, &pending_fetches, &pending_conflicts)
+                    .await;
+                stats.fetched.extend(fetched);
+                stats.conflicts.extend(conflicts);
+                {
+                    let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = store.clear_space_sync_checkpoint(&space_id, &peer_dev_hex);
+                }
+            }
+
+            let ack = SpaceIndexPageAck {
+                space_id: space_id.clone(),
+                snapshot_id: Some(snapshot_id.clone()),
+                page_index,
+                accepted: true,
+                entries_applied: total_applied,
+                resume_after_folder_id: if page_index == 0 {
+                    furthest_cursor.as_ref().map(|(f, _)| f.clone())
+                } else {
+                    None
+                },
+                resume_after_rel_path: if page_index == 0 {
+                    furthest_cursor.as_ref().map(|(_, p)| p.clone())
+                } else {
+                    None
+                },
+                reason: None,
+            };
+            write_frame(send, &WireMessage::SpaceIndexPageAck(ack))
+                .await
+                .map_err(map_space_transport_err)?;
+
+            if !has_more {
+                if !allow_inbound_fault_hook {
+                    let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    let _ = store.clear_space_sync_checkpoint(&space_id, &peer_dev_hex);
+                }
+                break;
+            }
+
+            // 测试断点中断钩子：落盘第 K 页断点并回执后主动中断一次，验证重连断点续传。
+            if allow_inbound_fault_hook {
+                let target_fail = self
+                    .fail_space_sync_after_inbound_pages
+                    .load(Ordering::Relaxed);
+                if target_fail > 0
+                    && pages_received >= target_fail
+                    && self
+                        .fail_space_sync_after_inbound_pages
+                        .compare_exchange(target_fail, 0, Ordering::SeqCst, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    return Err(CommandError::new(
+                        ErrorCode::Unreachable,
+                        "simulated mid-sync interruption after checkpoint persisted",
+                    ));
+                }
+            }
+
+            let next_msg = read_frame(recv).await.map_err(map_space_transport_err)?;
+            current_page = match next_msg {
+                WireMessage::SpaceIndex(p) => p,
+                WireMessage::Error(e) => return Err(CommandError::new(e.code, e.message)),
+                _ => return Err(CommandError::internal("expected next space.index page")),
+            };
+        }
+
+        stats.pages_received = pages_received;
+        if !stats.fetched.is_empty() || !stats.conflicts.is_empty() || !stats.trashed.is_empty() {
+            self.events.publish(
+                "folder.changed",
+                json!({
+                    "space_id": space.space_id,
+                    "fetched": stats.fetched.len(),
+                    "conflicts": stats.conflicts.len(),
+                    "trashed": stats.trashed.len(),
+                }),
+            );
+        }
+        if allow_inbound_fault_hook {
+            Ok((stats, Vec::new(), Vec::new()))
+        } else {
+            Ok((stats, pending_fetches, pending_conflicts))
+        }
+    }
+
+    fn effective_space_page_budget(&self) -> usize {
+        self.space_sync_page_max_bytes
+            .clamp(2 * 1024, MAX_FRAME_BYTES.saturating_sub(16 * 1024))
+    }
+
+    /// 校验首帧成员链、权限并合并文件夹定义。
+    fn validate_and_merge_space_header(
+        &self,
+        peer: &PeerConnection,
+        peer_person: PublicKey,
+        remote: &SpaceIndex,
+    ) -> Result<(SpaceRecord, VerifiedSpace, bool), CommandError> {
         let identity = self.local_identity();
         let remote_chain = parse_chain_values(&remote.chain)?;
         let remote_folders = parse_folder_values(&remote.folders)?;
-        let remote_entries = parse_entry_values(&remote.entries)?;
 
         // 记录对端成员设备地址，方便后续反向同步或按需取回。
         self.record_member_device(
@@ -1540,32 +2356,48 @@ impl LiveRuntime {
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         }
 
-        // 按文件夹合并元数据索引并执行拉取 / 冲突副本 / 回收站动作。
-        let mut stats = SyncExchangeStats::default();
-        let my_dev_hex = identity.device.to_hex();
-        let now = now_secs();
+        Ok((space, active_verified, remote_can_write))
+    }
 
+    /// 对一批远端条目执行合并、冲突检测与回收站动作并落盘，返回待拉取的文件与冲突副本清单。
+    fn reconcile_space_entries_batch(
+        &self,
+        space: &SpaceRecord,
+        remote_entries: &[FolderIndexEntry],
+        remote_can_write: bool,
+        now: u64,
+    ) -> Result<ReconcileBatchOutcome, CommandError> {
+        let my_dev_hex = self.local_identity().device.to_hex();
         let mut by_folder: BTreeMap<String, Vec<FolderIndexEntry>> = BTreeMap::new();
         for entry in remote_entries {
             if entry.space_id == space.space_id {
                 by_folder
                     .entry(entry.folder_id.clone())
                     .or_default()
-                    .push(entry);
+                    .push(entry.clone());
             }
         }
 
+        let mut trashed = Vec::new();
+        let mut fetches = Vec::new();
+        let mut conflicts = Vec::new();
+
         for folder in &space.folders {
-            // 先扫描本机最新磁盘状态，确保离线编辑能正确触发冲突检测。
-            let _ = self.scan_and_persist_folder(&space, &active_verified, folder);
             let Some(rem_list) = by_folder.get(&folder.folder_id) else {
                 continue;
             };
-            let local_entries = {
+            // P1-04 性能优化：只按本页出现的 rel_path 精准点查 redb，避免大目录分页同步退化为 O(N^2) 全表扫描。
+            let local_entries: Vec<FolderIndexEntry> = {
                 let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                store
-                    .list_folder_index(&space.space_id, &folder.folder_id, None, None)
-                    .unwrap_or_default()
+                rem_list
+                    .iter()
+                    .filter_map(|r| {
+                        store
+                            .get_folder_index_entry(&space.space_id, &folder.folder_id, &r.rel_path)
+                            .ok()
+                            .flatten()
+                    })
+                    .collect()
             };
             let folder_dir = resolve_folder_dir(self.save_dir_path(), folder);
             let plan = reconcile_remote_entries(
@@ -1586,59 +2418,117 @@ impl LiveRuntime {
                     .upsert_folder_index_batch(&plan.updated_entries)
                     .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
             }
-            stats.trashed.extend(plan.trashed_paths);
-
-            // `Full` 模式下就地沿当前连接拉取新文件。
+            trashed.extend(plan.trashed_paths);
             for item in plan.to_fetch {
-                let dest = folder_dir.join(&item.rel_path);
-                let req = SpaceFetch {
-                    space_id: space.space_id.clone(),
-                    folder_id: folder.folder_id.clone(),
-                    rel_path: item.rel_path.clone(),
-                    expected_blake3: Some(item.blake3_hex.clone()),
-                };
-                if fetch_space_file_over_connection(peer, req, &dest)
-                    .await
-                    .is_ok()
-                {
-                    let mut held = item.clone();
-                    if !held.holders.iter().any(|h| h == &my_dev_hex) {
-                        held.holders.push(my_dev_hex.clone());
-                        held.holders.sort();
-                        held.holders.dedup();
-                    }
-                    let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = store.upsert_folder_index_entry(&held);
-                    stats.fetched.push(item.rel_path);
-                }
+                fetches.push((folder.clone(), item));
             }
-
-            // `Full` 模式下处理并发冲突：保留原文件并把对端内容存为 `文件名（<成员名>的版本）`。
             for cf in plan.conflict_fetches {
-                let dest = folder_dir.join(&cf.conflict_rel_path);
-                let req = SpaceFetch {
-                    space_id: space.space_id.clone(),
-                    folder_id: folder.folder_id.clone(),
-                    rel_path: cf.remote_rel_path.clone(),
-                    expected_blake3: Some(cf.expected_blake3.clone()),
-                };
-                if fetch_space_file_over_connection(peer, req, &dest)
-                    .await
-                    .is_ok()
-                {
-                    let mut entry = cf.remote_entry;
-                    if !entry.holders.iter().any(|h| h == &my_dev_hex) {
-                        entry.holders.push(my_dev_hex.clone());
-                        entry.holders.sort();
-                        entry.holders.dedup();
-                    }
-                    let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-                    let _ = store.upsert_folder_index_entry(&entry);
-                    stats.conflicts.push(cf.conflict_rel_path);
-                }
+                conflicts.push((folder.clone(), cf));
             }
         }
 
+        Ok(ReconcileBatchOutcome {
+            trashed,
+            fetches,
+            conflicts,
+        })
+    }
+
+    /// 沿已建好的端到端 QUIC 连接拉取缺失文件与冲突副本，并经 BLAKE3 校验落盘后将本机加入 `holders`。
+    async fn execute_pending_space_fetches(
+        &self,
+        peer: &PeerConnection,
+        fetches: &[(SharedFolderRecord, FolderIndexEntry)],
+        conflicts: &[(SharedFolderRecord, ConflictFetch)],
+    ) -> (Vec<String>, Vec<String>) {
+        let my_dev_hex = self.local_identity().device.to_hex();
+        let mut fetched_paths = Vec::new();
+        let mut conflict_paths = Vec::new();
+
+        for (folder, item) in fetches {
+            let folder_dir = resolve_folder_dir(self.save_dir_path(), folder);
+            let dest = folder_dir.join(&item.rel_path);
+            let req = SpaceFetch {
+                space_id: folder.space_id.clone(),
+                folder_id: folder.folder_id.clone(),
+                rel_path: item.rel_path.clone(),
+                expected_blake3: Some(item.blake3_hex.clone()),
+            };
+            if fetch_space_file_over_connection(peer, req, &dest)
+                .await
+                .is_ok()
+            {
+                let mut held = item.clone();
+                if !held.holders.iter().any(|h| h == &my_dev_hex) {
+                    held.holders.push(my_dev_hex.clone());
+                    held.holders.sort();
+                    held.holders.dedup();
+                }
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = store.upsert_folder_index_entry(&held);
+                fetched_paths.push(item.rel_path.clone());
+            }
+        }
+
+        for (folder, cf) in conflicts {
+            let folder_dir = resolve_folder_dir(self.save_dir_path(), folder);
+            let dest = folder_dir.join(&cf.conflict_rel_path);
+            let req = SpaceFetch {
+                space_id: folder.space_id.clone(),
+                folder_id: folder.folder_id.clone(),
+                rel_path: cf.remote_rel_path.clone(),
+                expected_blake3: Some(cf.expected_blake3.clone()),
+            };
+            if fetch_space_file_over_connection(peer, req, &dest)
+                .await
+                .is_ok()
+            {
+                let mut entry = cf.remote_entry.clone();
+                if !entry.holders.iter().any(|h| h == &my_dev_hex) {
+                    entry.holders.push(my_dev_hex.clone());
+                    entry.holders.sort();
+                    entry.holders.dedup();
+                }
+                let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = store.upsert_folder_index_entry(&entry);
+                conflict_paths.push(cf.conflict_rel_path.clone());
+            }
+        }
+
+        (fetched_paths, conflict_paths)
+    }
+
+    /// 将单帧对端传来的 `SpaceIndex` 验链、合并文件夹定义、合并元数据并按本机副本模式拉取缺失文件与冲突副本。
+    async fn apply_remote_space_index(
+        self: &Arc<Self>,
+        peer: &PeerConnection,
+        peer_person: PublicKey,
+        remote: SpaceIndex,
+    ) -> Result<SyncExchangeStats, CommandError> {
+        let remote_entries = parse_entry_values(&remote.entries)?;
+        let (space, active_verified, remote_can_write) =
+            self.validate_and_merge_space_header(peer, peer_person, &remote)?;
+        for folder in &space.folders {
+            let _ = self.scan_and_persist_folder(&space, &active_verified, folder);
+        }
+        let batch = self.reconcile_space_entries_batch(
+            &space,
+            &remote_entries,
+            remote_can_write,
+            now_secs(),
+        )?;
+        let (fetched, conflict_paths) = self
+            .execute_pending_space_fetches(peer, &batch.fetches, &batch.conflicts)
+            .await;
+
+        let stats = SyncExchangeStats {
+            fetched,
+            conflicts: conflict_paths,
+            trashed: batch.trashed,
+            pages_sent: 0,
+            pages_received: 1,
+            resumed_from_checkpoint: false,
+        };
         if !stats.fetched.is_empty() || !stats.conflicts.is_empty() || !stats.trashed.is_empty() {
             self.events.publish(
                 "folder.changed",
@@ -1665,6 +2555,11 @@ impl LiveRuntime {
                 .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
             all.append(&mut entries);
         }
+        all.sort_by(|a, b| {
+            a.folder_id
+                .cmp(&b.folder_id)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
+        });
         Ok(all)
     }
 
@@ -1818,11 +2713,149 @@ impl LiveRuntime {
     }
 }
 
+type PagedConsumeOutcome = (
+    SyncExchangeStats,
+    Vec<(SharedFolderRecord, FolderIndexEntry)>,
+    Vec<(SharedFolderRecord, ConflictFetch)>,
+);
+
+struct ReconcileBatchOutcome {
+    trashed: Vec<String>,
+    fetches: Vec<(SharedFolderRecord, FolderIndexEntry)>,
+    conflicts: Vec<(SharedFolderRecord, ConflictFetch)>,
+}
+
 #[derive(Debug, Default)]
 struct SyncExchangeStats {
     fetched: Vec<String>,
     conflicts: Vec<String>,
     trashed: Vec<String>,
+    pages_sent: u32,
+    pages_received: u32,
+    resumed_from_checkpoint: bool,
+}
+
+fn map_space_transport_err(e: aa4c_net::NetError) -> CommandError {
+    let msg = e.to_string();
+    if msg.contains("auth rejected")
+        || matches!(
+            e,
+            aa4c_net::NetError::PeerRevoked | aa4c_net::NetError::StrangerRejected
+        )
+    {
+        CommandError::permission_denied(msg)
+    } else {
+        CommandError::new(ErrorCode::Unreachable, msg)
+    }
+}
+
+/// 根据空间 ID、成员链版本与排序后的全量条目确定性派生快照标识（P1-04）。
+fn compute_space_snapshot_id(
+    space_id: &str,
+    latest_epoch: u64,
+    sorted_entries: &[FolderIndexEntry],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(space_id.as_bytes());
+    hasher.update(&latest_epoch.to_be_bytes());
+    for entry in sorted_entries {
+        hasher.update(entry.folder_id.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(entry.rel_path.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(entry.blake3_hex.as_bytes());
+        hasher.update(&entry.version.to_be_bytes());
+        hasher.update(&[u8::from(entry.deleted)]);
+        for h in &entry.holders {
+            hasher.update(h.as_bytes());
+            hasher.update(&[0u8]);
+        }
+    }
+    let digest = hasher.finalize().to_hex();
+    let short = digest.as_str().get(..16).unwrap_or(digest.as_str());
+    format!("snap-{short}")
+}
+
+/// 按真实编码后字节预算构造下一页 `SpaceIndex`，确保每帧严格不超过 1 MiB 硬顶（P1-04）。
+#[allow(clippy::too_many_arguments)]
+fn build_next_space_index_page(
+    space_id: &str,
+    chain_vals: &[Value],
+    folder_vals: &[Value],
+    entries: &[FolderIndexEntry],
+    start_idx: usize,
+    page_index: u32,
+    snapshot_id: &str,
+    is_reply: bool,
+    page_byte_budget: usize,
+) -> Result<(SpaceIndex, usize), CommandError> {
+    const MAX_ENTRIES_PER_PAGE: usize = 1000;
+    let hard_cap = MAX_FRAME_BYTES.saturating_sub(8 * 1024);
+    let effective_budget = page_byte_budget.min(hard_cap);
+
+    let header_overhead = serde_json::to_vec(&SpaceIndex {
+        space_id: space_id.to_string(),
+        chain: chain_vals.to_vec(),
+        folders: folder_vals.to_vec(),
+        entries: Vec::new(),
+        is_reply,
+        snapshot_id: Some(snapshot_id.to_string()),
+        page_index,
+        has_more: true,
+        paged: true,
+        cursor_folder_id: Some("placeholder-folder".to_string()),
+        cursor_rel_path: Some("placeholder/path".to_string()),
+        total_entries: Some(entries.len() as u64),
+    })
+    .map(|v| v.len())
+    .unwrap_or(512)
+    .saturating_add(128);
+
+    let mut page_entries = Vec::new();
+    let mut used_bytes = header_overhead;
+    let mut idx = start_idx;
+    let mut last_cursor: Option<(String, String)> = None;
+
+    while idx < entries.len() && page_entries.len() < MAX_ENTRIES_PER_PAGE {
+        let Some(entry) = entries.get(idx) else {
+            break;
+        };
+        let val = serde_json::to_value(entry)
+            .map_err(|e| CommandError::internal(format!("serialize folder entry: {e}")))?;
+        let item_bytes = serde_json::to_vec(&val)
+            .map(|b| b.len().saturating_add(2))
+            .map_err(|e| CommandError::internal(format!("encode folder entry: {e}")))?;
+
+        if !page_entries.is_empty() && used_bytes.saturating_add(item_bytes) > effective_budget {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(item_bytes);
+        last_cursor = Some((entry.folder_id.clone(), entry.rel_path.clone()));
+        page_entries.push(val);
+        idx = idx.saturating_add(1);
+    }
+
+    let has_more = idx < entries.len();
+    let page = SpaceIndex {
+        space_id: space_id.to_string(),
+        chain: chain_vals.to_vec(),
+        folders: folder_vals.to_vec(),
+        entries: page_entries,
+        is_reply,
+        snapshot_id: Some(snapshot_id.to_string()),
+        page_index,
+        has_more,
+        paged: true,
+        cursor_folder_id: last_cursor.as_ref().map(|(f, _)| f.clone()),
+        cursor_rel_path: last_cursor.as_ref().map(|(_, p)| p.clone()),
+        total_entries: Some(entries.len() as u64),
+    };
+
+    // 最终帧编码硬断言：每页绝不超出 1 MiB 协议帧上限。
+    encode_frame(&WireMessage::SpaceIndex(page.clone())).map_err(|e| {
+        CommandError::internal(format!("paged space.index exceeded wire limit: {e}"))
+    })?;
+    Ok((page, idx))
 }
 
 fn peer_person_of(peer: &PeerConnection) -> Result<PublicKey, CommandError> {
@@ -1922,7 +2955,7 @@ fn handle_space_invite_inner(
     Ok(())
 }
 
-/// 入站处理 `space.index`：校验同空间成员身份，合并远端索引（并按需拉取），然后回传本机最新索引。
+/// 入站处理 `space.index`：校验同空间成员身份，支持 P1-04 按字节分页与断点续传及旧客户端单帧兼容。
 pub(crate) async fn handle_inbound_space_index(
     live: Arc<LiveRuntime>,
     peer: &PeerConnection,
@@ -1931,6 +2964,53 @@ pub(crate) async fn handle_inbound_space_index(
     idx: SpaceIndex,
 ) {
     let space_id = idx.space_id.clone();
+
+    if idx.paged {
+        let res: Result<(), CommandError> = async {
+            let peer_person = peer_person_of(peer)?;
+            // 1. 逐页接收、持久化元数据与断点、收齐后拉取缺失文件并更新本机 holders。
+            let _ = live
+                .consume_paged_space_index_stream(
+                    peer,
+                    peer_person,
+                    idx,
+                    &mut send,
+                    &mut recv,
+                    true,
+                )
+                .await?;
+            // 2. 将本机更新后的完整索引按字节分页发回发起方（携带新 holders 作为送达确认证据）。
+            let space = live.load_space_or_err(&space_id)?;
+            let entries = live.collect_all_space_entries(&space)?;
+            let _ = live
+                .send_paged_space_index(&mut send, &mut recv, &space, &entries, true)
+                .await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(err) = res {
+            // 模拟断流钩子返回 Unreachable 时直接重置连接，真实模拟中途断网并保留已落盘断点。
+            if err.code == ErrorCode::Unreachable {
+                peer.close(b"interrupted");
+                return;
+            }
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::Error(WireErrorMessage {
+                    code: err.code,
+                    message: err.message,
+                    hint: err.hint,
+                    retryable: err.retryable,
+                }),
+            )
+            .await;
+        }
+        finish_gracefully(&mut send, &mut recv).await;
+        return;
+    }
+
+    // 兼容旧版单帧协议：如果回传索引超出单帧 1 MiB / 条目上限，明确报错拒绝静默截断。
     let res: Result<WireMessage, CommandError> = async {
         let peer_person = peer_person_of(peer)?;
         let _ = live
@@ -1938,13 +3018,32 @@ pub(crate) async fn handle_inbound_space_index(
             .await?;
         let space = live.load_space_or_err(&space_id)?;
         let entries = live.collect_all_space_entries(&space)?;
-        Ok(WireMessage::SpaceIndex(SpaceIndex {
+        if entries.len() > MAX_SEND_ENTRIES {
+            return Err(CommandError::unsupported(format!(
+                "peer does not support paged space.index sync; reply with {} entries exceeds single-frame limit ({MAX_SEND_ENTRIES})",
+                entries.len()
+            )));
+        }
+        let msg = WireMessage::SpaceIndex(SpaceIndex {
             space_id,
             chain: encode_json_vec(&space.chain)?,
             folders: encode_json_vec(&space.folders)?,
             entries: encode_json_vec(&entries)?,
             is_reply: true,
-        }))
+            snapshot_id: None,
+            page_index: 0,
+            has_more: false,
+            paged: false,
+            cursor_folder_id: None,
+            cursor_rel_path: None,
+            total_entries: Some(entries.len() as u64),
+        });
+        if let Err(err) = encode_frame(&msg) {
+            return Err(CommandError::unsupported(format!(
+                "peer does not support paged space.index sync; reply exceeds 1 MiB single-frame limit ({err})"
+            )));
+        }
+        Ok(msg)
     }
     .await;
 

@@ -5,7 +5,7 @@ use std::fmt;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -78,6 +78,12 @@ pub struct EngineOptions {
     pub relay_tcp_bind: Option<SocketAddr>,
     /// 是否启动本地 IPC 监听（供同一数据目录的桌面 / CLI / MCP 共享此常驻引擎）。
     pub ipc_enabled: bool,
+    /// P1-04：共享空间分页索引单页最大编码字节预算（默认 512 KiB，硬顶永不超过 1 MiB 帧上限）。
+    pub space_sync_page_max_bytes: usize,
+    /// P1-04：是否在 Hello 中声明支持 `space-sync-paged`（测试模拟旧节点时可设为 `false`）。
+    pub advertise_paged_space_sync: bool,
+    /// P1-04 测试钩子：若设为 `Some(k)`，入站空间分页同步收到第 `k` 页并持久化断点后主动断开一次连接，用于验证断点续传。
+    pub fail_space_sync_after_inbound_pages: Option<u32>,
 }
 
 impl EngineOptions {
@@ -94,6 +100,9 @@ impl EngineOptions {
             relay_udp_bind: None,
             relay_tcp_bind: None,
             ipc_enabled: false,
+            space_sync_page_max_bytes: 512 * 1024,
+            advertise_paged_space_sync: true,
+            fail_space_sync_after_inbound_pages: None,
         }
     }
 
@@ -149,6 +158,24 @@ impl EngineOptions {
 
     pub fn with_ipc(mut self, enabled: bool) -> Self {
         self.ipc_enabled = enabled;
+        self
+    }
+
+    /// 设置共享空间分页同步的单页最大编码字节预算（用于 P1-04 大目录分页及测试）。
+    pub fn with_space_sync_page_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.space_sync_page_max_bytes = max_bytes;
+        self
+    }
+
+    /// 控制是否广播 `space-sync-paged` 能力（测试模拟旧节点行为时可置 `false`）。
+    pub fn with_advertise_paged_space_sync(mut self, enabled: bool) -> Self {
+        self.advertise_paged_space_sync = enabled;
+        self
+    }
+
+    /// 测试钩子：入站分页同步落盘第 `pages` 页断点后中断一次连接以验证断点续传。
+    pub fn with_fail_space_sync_after_inbound_pages(mut self, pages: Option<u32>) -> Self {
+        self.fail_space_sync_after_inbound_pages = pages;
         self
     }
 }
@@ -403,6 +430,9 @@ pub(crate) struct LiveRuntime {
     dispatcher: OnceLock<Weak<CommandDispatcher>>,
     pub(crate) shutdown_tx: watch::Sender<bool>,
     remote_target_enabled: bool,
+    pub(crate) space_sync_page_max_bytes: usize,
+    advertise_paged_space_sync: bool,
+    pub(crate) fail_space_sync_after_inbound_pages: AtomicU32,
     in_background: AtomicBool,
     seq: AtomicU64,
 }
@@ -635,6 +665,11 @@ impl LiveRuntime {
             dispatcher: OnceLock::new(),
             shutdown_tx,
             remote_target_enabled: options.remote_target_enabled,
+            space_sync_page_max_bytes: options.space_sync_page_max_bytes,
+            advertise_paged_space_sync: options.advertise_paged_space_sync,
+            fail_space_sync_after_inbound_pages: AtomicU32::new(
+                options.fail_space_sync_after_inbound_pages.unwrap_or(0),
+            ),
             in_background: AtomicBool::new(false),
             seq: AtomicU64::new(max_queue_seq.saturating_add(1)),
         });
@@ -3269,6 +3304,14 @@ impl LiveRuntime {
                 }
             }
         }
+        let mut features = vec![
+            "resume".to_string(),
+            "relay".to_string(),
+            "space-sync".to_string(),
+        ];
+        if self.advertise_paged_space_sync {
+            features.push("space-sync-paged".to_string());
+        }
         Ok(LocalHandshakeContext {
             person: identity.person,
             epoch_chain: identity.epoch_chain,
@@ -3278,11 +3321,7 @@ impl LiveRuntime {
             space_members,
             receive_mode: effective_mode,
             allow_stranger_with_token: has_active_token,
-            features: vec![
-                "resume".to_string(),
-                "relay".to_string(),
-                "space-sync".to_string(),
-            ],
+            features,
         })
     }
 

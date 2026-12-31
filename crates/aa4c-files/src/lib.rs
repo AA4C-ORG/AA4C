@@ -12,10 +12,11 @@ pub use gate::{
     GateDecision, InboxGate, MAX_PENDING_GLOBAL, MAX_PENDING_PER_PEER, REJECT_COOLDOWN_SECS,
 };
 pub use space_sync::{
-    CameraUploadResult, ConflictFetch, ReconcilePlan, ScanOutcome, TRASH_DIR_NAME,
-    TRASH_RETENTION_SECS, TrashEntry, conflict_copy_rel_path, fetch_space_file_over_connection,
-    hash_file_blake3, ingest_camera_uploads, list_trash, move_to_trash, purge_expired_trash,
-    reconcile_remote_entries, scan_local_folder, serve_space_fetch_on_stream,
+    CameraUploadFailure, CameraUploadResult, ConflictFetch, ReconcilePlan, ScanOutcome,
+    TRASH_DIR_NAME, TRASH_RETENTION_SECS, TrashEntry, conflict_copy_rel_path,
+    fetch_space_file_over_connection, hash_file_blake3, ingest_camera_uploads, list_trash,
+    move_to_trash, purge_expired_trash, reconcile_remote_entries, scan_local_folder,
+    serve_space_fetch_on_stream,
 };
 pub use transfer::{
     CancelHandle, CancelToken, FileSource, MAX_FILE_RETRIES, OfferDecision, PART_SUFFIX,

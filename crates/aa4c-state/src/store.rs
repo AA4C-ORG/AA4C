@@ -45,6 +45,8 @@ const POLICY_KEY_PLUGINS: &str = "plugins";
 const POLICY_KEY_FILE_TAGS: &str = "file_tags";
 const POLICY_KEY_MY_DEVICES: &str = "my_devices";
 const POLICY_KEY_SEND_QUEUE: &str = "send_queue";
+const POLICY_KEY_SPACE_SYNC_STATUS: &str = "space_sync_status";
+const POLICY_KEY_SPACE_SYNC_CHECKPOINTS: &str = "space_sync_checkpoints";
 
 /// 地址缓存默认保留时间：7 天（S8 定案）。
 pub const DEFAULT_ADDRESS_TTL_SECS: u64 = 7 * 24 * 3600;
@@ -325,6 +327,44 @@ pub struct FolderIndexEntry {
     /// 持有该版本完整内容的设备公钥 hex 列表（按需拉取时定位常开设备）。
     #[serde(default)]
     pub holders: Vec<String>,
+}
+
+/// 共享空间最近一次同步的分层结果记录（P1-03：区分本机调用完成与远端内容确认到达）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSyncStatusRecord {
+    pub space_id: String,
+    /// `"idle"` | `"waiting_peer"` | `"partial"` | `"rejected"` | `"confirmed"`
+    pub delivery_status: String,
+    pub last_sync_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_confirmed_at: Option<u64>,
+    #[serde(default)]
+    pub unconfirmed_count: usize,
+    #[serde(default)]
+    pub camera_imported_count: usize,
+    #[serde(default)]
+    pub camera_failed_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// 共享空间按字节分页同步的持久化断点记录（P1-04：中断后从已落盘游标之后续传）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceSyncCheckpoint {
+    pub space_id: String,
+    pub peer_device_hex: String,
+    pub snapshot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_folder_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rel_path: Option<String>,
+    #[serde(default)]
+    pub pages_applied: u32,
+    #[serde(default)]
+    pub entries_applied: u64,
+    #[serde(default)]
+    pub completed: bool,
+    pub updated_at: u64,
 }
 
 /// 本机已知可用的自建或社交中转站记录。
@@ -1185,6 +1225,70 @@ impl StateStore {
                 .map_err(|e| StateError::Database(e.to_string()))?;
         }
         commit_tx(wtx)
+    }
+
+    /// 读取各共享空间最近一次分层同步状态（P1-03）。
+    pub fn list_space_sync_statuses(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, SpaceSyncStatusRecord>, StateError> {
+        Ok(self
+            .load_policy_json(POLICY_KEY_SPACE_SYNC_STATUS)?
+            .unwrap_or_default())
+    }
+
+    /// 持久化指定共享空间的最近分层同步状态（P1-03）。
+    pub fn upsert_space_sync_status(
+        &self,
+        record: &SpaceSyncStatusRecord,
+    ) -> Result<(), StateError> {
+        let mut map = self.list_space_sync_statuses()?;
+        map.insert(record.space_id.clone(), record.clone());
+        self.save_policy_json(POLICY_KEY_SPACE_SYNC_STATUS, &map)
+    }
+
+    /// 读取 `(space_id, peer_device_hex)` 对应的分页同步断点（P1-04）。
+    pub fn get_space_sync_checkpoint(
+        &self,
+        space_id: &str,
+        peer_device_hex: &str,
+    ) -> Result<Option<SpaceSyncCheckpoint>, StateError> {
+        let map: std::collections::BTreeMap<String, SpaceSyncCheckpoint> = self
+            .load_policy_json(POLICY_KEY_SPACE_SYNC_CHECKPOINTS)?
+            .unwrap_or_default();
+        Ok(map.get(&format!("{space_id}:{peer_device_hex}")).cloned())
+    }
+
+    /// 持久化 `(space_id, peer_device_hex)` 对应的分页同步断点（P1-04）。
+    pub fn save_space_sync_checkpoint(
+        &self,
+        checkpoint: &SpaceSyncCheckpoint,
+    ) -> Result<(), StateError> {
+        let mut map: std::collections::BTreeMap<String, SpaceSyncCheckpoint> = self
+            .load_policy_json(POLICY_KEY_SPACE_SYNC_CHECKPOINTS)?
+            .unwrap_or_default();
+        map.insert(
+            format!("{}:{}", checkpoint.space_id, checkpoint.peer_device_hex),
+            checkpoint.clone(),
+        );
+        self.save_policy_json(POLICY_KEY_SPACE_SYNC_CHECKPOINTS, &map)
+    }
+
+    /// 清除指定空间与对端的分页同步断点（例如完成同步或被移出空间后）。
+    pub fn clear_space_sync_checkpoint(
+        &self,
+        space_id: &str,
+        peer_device_hex: &str,
+    ) -> Result<(), StateError> {
+        let mut map: std::collections::BTreeMap<String, SpaceSyncCheckpoint> = self
+            .load_policy_json(POLICY_KEY_SPACE_SYNC_CHECKPOINTS)?
+            .unwrap_or_default();
+        if map
+            .remove(&format!("{space_id}:{peer_device_hex}"))
+            .is_some()
+        {
+            self.save_policy_json(POLICY_KEY_SPACE_SYNC_CHECKPOINTS, &map)?;
+        }
+        Ok(())
     }
 
     /// 用于验证升级路径：写入一个旧 schema 版本号（测试及未来迁移用）。
