@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use aa4c_id::{DeviceCert, DeviceKey, PrimaryEpoch, PublicKey, verify_device};
 use aa4c_wire::{
-    ObservedAddr, RelayLookup, RelayOpenCircuit, RelayRegister, RelayRegisterAck, WireErrorMessage,
-    WireMessage, decode_frame_body, encode_frame,
+    ObservedAddr, RelayLookup, RelayOpenCircuit, RelayRegister, RelayRegisterAck, RelayVoucherAck,
+    RelayVoucherRegister, WireErrorMessage, WireMessage, decode_frame_body, encode_frame,
 };
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -169,6 +169,43 @@ pub async fn register_with_relay_via_tcp(
         shutdown_rx,
     ));
     Ok((ack, RelayTcpBridgeGuard { shutdown_tx }))
+}
+
+/// 经中转站 TLS 1.3 over TCP 回退通道登记一张一次性担保凭证（3.3 P0 / ADR 0022）。
+pub async fn register_voucher_with_relay_via_tcp(
+    relay_tcp_addr: SocketAddr,
+    relay_device: PublicKey,
+    local_device_key: &DeviceKey,
+    local_ctx: &LocalHandshakeContext,
+    voucher_digest: String,
+    expires_at: u64,
+    max_bytes: u64,
+) -> Result<RelayVoucherAck, NetError> {
+    let mut tls = tokio::time::timeout(
+        Duration::from_secs(3),
+        connect_tls_tcp_client(relay_tcp_addr, relay_device, local_device_key),
+    )
+    .await
+    .map_err(|_| NetError::Quic("tcp relay voucher dial timed out".to_string()))??;
+    exchange_client_hello(&mut tls, local_ctx).await?;
+
+    let req = WireMessage::RelayVoucherRegister(RelayVoucherRegister {
+        voucher_digest,
+        expires_at,
+        max_bytes,
+    });
+    tls.write_control_message(&req).await?;
+    match tokio::time::timeout(Duration::from_secs(3), tls.read_control_message())
+        .await
+        .map_err(|_| NetError::Quic("tcp relay voucher ack timed out".to_string()))??
+    {
+        WireMessage::RelayVoucherAck(ack) if ack.ok => Ok(ack),
+        WireMessage::RelayVoucherAck(_) => Err(NetError::RelayRejected(
+            "relay voucher rejected".to_string(),
+        )),
+        WireMessage::Error(e) => Err(NetError::RelayRejected(e.message)),
+        _ => Err(NetError::UnexpectedHandshake("expected relay.voucher.ack")),
+    }
 }
 
 /// 发起端经中转站 TLS 1.3 over TCP 回退建立完整端到端原始公钥 QUIC 连接（`ConnectionTier::RelayedTcp`）。

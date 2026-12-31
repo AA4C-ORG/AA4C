@@ -28,17 +28,21 @@ impl Command for StatusShow {
             .into_iter()
             .filter(|q| q.status == "waiting_peer" || q.status == "delivering")
             .count();
-        let legacy_status = aa4c_state::inspect_legacy_data_migration(
-            &live.data_dir,
-            &aa4c_state::legacy_temp_data_dir(),
-        );
+        let legacy_report = &live.startup_legacy_migration;
+        let local_addr = live.local_addr();
+        let advertise_addr = live.advertise_addr();
+        let loopback_only = advertise_addr
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or_else(|| local_addr.ip().is_loopback());
         Ok(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "running": true,
             "person_fingerprint": identity.person.fingerprint().short_hex(),
             "device_fingerprint": identity.device.fingerprint().short_hex(),
             "device_name": identity.device_cert.name,
-            "local_addr": live.local_addr().to_string(),
+            "local_addr": local_addr.to_string(),
+            "advertise_addr": advertise_addr.map(|a| a.to_string()),
+            "loopback_only": loopback_only,
             "receive_mode": policy.mode,
             "remote_target_enabled": live.remote_target_enabled(),
             "in_background": live.in_background(),
@@ -46,7 +50,8 @@ impl Command for StatusShow {
             "pending_inbox_count": pending.len(),
             "received_count": history.len(),
             "queued_send_count": queued_waiting,
-            "legacy_data_migration": legacy_status,
+            "legacy_data_migration": legacy_report.status,
+            "legacy_data_migration_report": legacy_report,
         }))
     }
 }

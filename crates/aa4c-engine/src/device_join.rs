@@ -117,24 +117,23 @@ impl LiveRuntime {
         let token = generate_random_token_hex()?;
         let token_hash_hex = hash_token_hex(&token);
 
-        let (relay_control_addr, relay_tcp_addr, relay_device) =
+        let (relay_control_addr, relay_tcp_addr, relay_device, voucher_transport) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
         let direct_addrs = if include_direct_addr {
-            match self.advertise_addr() {
-                Some(addr) => vec![addr.to_string()],
-                None if relay_control_addr.is_none() => {
-                    return Err(CommandError::new(
-                        ErrorCode::Unreachable,
-                        "当前无可用局域网直连地址，且未接入自建中转站，无法生成可达的设备加入码",
-                    )
-                    .with_hint("请确保设备接入局域网，或先配置自建中转站后再生成加入码"));
-                }
-                None => Vec::new(),
-            }
+            self.advertise_addr()
+                .map(|addr| vec![addr.to_string()])
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
+        if direct_addrs.is_empty() && relay_control_addr.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::Unreachable,
+                "当前既无可用直连地址，也未能向自建中转站登记担保凭证，无法生成可达的设备加入码",
+            )
+            .with_hint("请确保设备接入局域网，或先配置可达的自建中转站后再生成加入码"));
+        }
 
         let local = self.local_identity();
         let device_name = self.config().me.device_name;
@@ -174,6 +173,7 @@ impl LiveRuntime {
             "platform": local.device_cert.platform,
             "addrs": direct_addrs,
             "has_relay_voucher": relay_control_addr.is_some(),
+            "voucher_transport": voucher_transport,
             "expires_at": expires_at,
             "ttl_secs": ttl,
             "notice": "加入码 5 分钟有效且仅单次可用；安全性由双端核对码人工确认保证。",
@@ -748,15 +748,14 @@ impl LiveRuntime {
         )
         .map_err(|e| CommandError::internal(e.to_string()))?;
 
-        if go_offline {
-            let _ = self.secrets.delete_secret(SECRET_SLOT_IDENTITY_ROOT);
-        } else {
-            let mut seed = root.to_seed_bytes();
-            self.secrets
-                .put_secret(SECRET_SLOT_IDENTITY_ROOT, &seed)
-                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
-            seed.zeroize();
-        }
+        // 3.1 P0 分阶段可恢复提交：
+        // 1) 备份原身份根秘密；2) 需要在线持根时先写入新根；
+        // 3) 单笔 redb 事务原子提交身份与设备表（失败立即回滚秘密槽位，绝不修改内存身份）；
+        // 4) 落盘全部成功后再切换内存身份并清理旧根（若 go_offline）。
+        let previous_root_secret = self
+            .secrets
+            .get_secret(SECRET_SLOT_IDENTITY_ROOT)
+            .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
 
         let active_epoch_num = new_chain.last().map_or(0, |e| e.epoch);
         let new_record = LocalIdentityRecord {
@@ -766,13 +765,56 @@ impl LiveRuntime {
             device_cert: cert,
             root_offline: go_offline,
         };
+        let persisted_self = vec![aa4c_state::PersistedMyDevice {
+            device_hex: my_device.to_hex(),
+            device_fingerprint: my_device.fingerprint().short_hex(),
+            name: device_name.clone(),
+            platform: platform.clone(),
+            role: DeviceRole::Primary,
+            revoked: false,
+        }];
+
+        if !go_offline {
+            let mut seed = root.to_seed_bytes();
+            let put_res = self.secrets.put_secret(SECRET_SLOT_IDENTITY_ROOT, &seed);
+            seed.zeroize();
+            put_res.map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+        }
+
+        let commit_res = if self
+            .fail_next_identity_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            Err(aa4c_state::StateError::Database(
+                "injected identity transition commit failure".to_string(),
+            ))
+        } else {
+            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            store.commit_identity_transition(&new_record, &[], &[], &persisted_self)
+        };
+
+        if let Err(err) = commit_res {
+            if !go_offline {
+                match previous_root_secret {
+                    Some(old) => {
+                        let _ = self
+                            .secrets
+                            .put_secret(SECRET_SLOT_IDENTITY_ROOT, old.expose());
+                    }
+                    None => {
+                        let _ = self.secrets.delete_secret(SECRET_SLOT_IDENTITY_ROOT);
+                    }
+                }
+            }
+            return Err(CommandError::new(
+                ErrorCode::Io,
+                format!("failed to persist restored identity: {err}"),
+            ));
+        }
+
         {
             let mut id_guard = self.identity.lock().unwrap_or_else(PoisonError::into_inner);
-            *id_guard = new_record.clone();
-            let store = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-            store
-                .save_local_identity(&new_record)
-                .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
+            *id_guard = new_record;
         }
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -791,7 +833,9 @@ impl LiveRuntime {
                 },
             );
         }
-        let _ = self.persist_my_devices();
+        if go_offline {
+            let _ = self.secrets.delete_secret(SECRET_SLOT_IDENTITY_ROOT);
+        }
 
         self.events.publish(
             "identity.restored",
@@ -1152,8 +1196,10 @@ pub(crate) async fn handle_inbound_device_join_offer(
         return;
     }
 
-    // 4. 用户同意：原子切换本地身份并擦除新设备此前临时自建的独立身份根（绝不留下旧根，保留设备私钥）。
-    let _ = live.secrets.delete_secret(SECRET_SLOT_IDENTITY_ROOT);
+    // 4. 用户同意：3.1 P0 分阶段可恢复原子提交！
+    // 严格顺序：先单事务落盘（身份 + 吊销 + 联系人及发现密钥 + 我的设备）并校验成功 →
+    // 再切换内存身份与设备列表 → 最后才擦除临时自建的旧身份根（保留设备私钥）。
+    // 任一步落盘失败均立即中止，原身份、原根私钥与磁盘状态 100% 保持原样并允许重新加入。
     let new_local_record = LocalIdentityRecord {
         person,
         device: my_device,
@@ -1161,23 +1207,102 @@ pub(crate) async fn handle_inbound_device_join_offer(
         device_cert: cert.clone(),
         root_offline: true,
     };
-    let save_res = {
-        let mut id_guard = live.identity.lock().unwrap_or_else(PoisonError::into_inner);
-        *id_guard = new_local_record.clone();
-        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let r = store.save_local_identity(&new_local_record);
-        if r.is_ok() {
-            for rev in &synced_revocations {
-                let _ = store.record_revocation(rev);
+
+    let inviter_remote_addr = peer.quic().remote_address();
+    let mut next_my_devices_mem: std::collections::BTreeMap<String, MyDeviceSummary> =
+        std::collections::BTreeMap::new();
+    let mut next_my_devices_disk: Vec<aa4c_state::PersistedMyDevice> = Vec::new();
+    for item in synced_devices {
+        if let Ok(pk) = PublicKey::from_hex(&item.device_hex) {
+            if pk == my_device {
+                continue;
             }
-            for item in &synced_contacts {
-                if let Some(sec_bytes) = hex_decode_exact::<32>(&item.discovery_secret_hex) {
-                    let _ =
-                        store.accept_contact(&item.record, &DiscoverySecret::from_bytes(sec_bytes));
-                }
-            }
+            let parsed_addr = item
+                .addr
+                .as_deref()
+                .and_then(resolve_socket_addr)
+                .or_else(|| (pk == inviter_device).then_some(inviter_remote_addr));
+            let fp = pk.fingerprint().short_hex();
+            next_my_devices_disk.push(aa4c_state::PersistedMyDevice {
+                device_hex: item.device_hex.clone(),
+                device_fingerprint: fp.clone(),
+                name: item.name.clone(),
+                platform: item.platform.clone(),
+                role: item.role,
+                revoked: false,
+            });
+            next_my_devices_mem.insert(
+                item.device_hex.clone(),
+                MyDeviceSummary {
+                    device_hex: item.device_hex,
+                    device_fingerprint: fp,
+                    name: item.name,
+                    platform: item.platform,
+                    role: item.role,
+                    addr: parsed_addr,
+                    is_self: false,
+                    revoked: false,
+                },
+            );
         }
-        r
+    }
+    next_my_devices_disk.push(aa4c_state::PersistedMyDevice {
+        device_hex: my_device.to_hex(),
+        device_fingerprint: my_device.fingerprint().short_hex(),
+        name: cert.name.clone(),
+        platform: cert.platform.clone(),
+        role: cert.role,
+        revoked: false,
+    });
+    next_my_devices_mem.insert(
+        my_device.to_hex(),
+        MyDeviceSummary {
+            device_hex: my_device.to_hex(),
+            device_fingerprint: my_device.fingerprint().short_hex(),
+            name: cert.name.clone(),
+            platform: cert.platform.clone(),
+            role: cert.role,
+            addr: Some(live.local_addr),
+            is_self: true,
+            revoked: false,
+        },
+    );
+
+    let mut contacts_to_commit = Vec::with_capacity(synced_contacts.len());
+    for item in &synced_contacts {
+        let Some(sec_bytes) = hex_decode_exact::<32>(&item.discovery_secret_hex) else {
+            release_join_ticket_in_flight(&live);
+            let _ = write_frame(
+                &mut send,
+                &WireMessage::DeviceJoinAck(DeviceJoinAck {
+                    accepted: false,
+                    device_name: None,
+                    platform: None,
+                    reason: Some("invalid synced contact discovery secret".to_string()),
+                }),
+            )
+            .await;
+            finish_gracefully(&mut send, &mut recv).await;
+            return;
+        };
+        contacts_to_commit.push((item.record.clone(), DiscoverySecret::from_bytes(sec_bytes)));
+    }
+
+    let save_res = if live
+        .fail_next_identity_commit
+        .swap(false, std::sync::atomic::Ordering::SeqCst)
+    {
+        Err(aa4c_state::StateError::Database(
+            "injected identity transition commit failure".to_string(),
+        ))
+    } else {
+        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+        store.commit_identity_transition(
+            &new_local_record,
+            &synced_revocations,
+            &contacts_to_commit,
+            &next_my_devices_disk,
+        )
     };
     if let Err(err) = save_res {
         release_join_ticket_in_flight(&live);
@@ -1195,52 +1320,17 @@ pub(crate) async fn handle_inbound_device_join_offer(
         return;
     }
 
-    // 一次性加入码立即作废，并同步更新本地 my_devices 列表。
-    let inviter_remote_addr = peer.quic().remote_address();
+    // 落盘事务成功后才原子切换内存身份、作废加入码并最后清理旧的临时身份根私钥。
+    {
+        let mut id_guard = live.identity.lock().unwrap_or_else(PoisonError::into_inner);
+        *id_guard = new_local_record;
+    }
     {
         let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.active_join_ticket = None;
-        state.my_devices.clear();
-        for item in synced_devices {
-            if let Ok(pk) = PublicKey::from_hex(&item.device_hex) {
-                if pk == my_device {
-                    continue;
-                }
-                let parsed_addr = item
-                    .addr
-                    .as_deref()
-                    .and_then(resolve_socket_addr)
-                    .or_else(|| (pk == inviter_device).then_some(inviter_remote_addr));
-                state.my_devices.insert(
-                    item.device_hex.clone(),
-                    MyDeviceSummary {
-                        device_hex: item.device_hex,
-                        device_fingerprint: pk.fingerprint().short_hex(),
-                        name: item.name,
-                        platform: item.platform,
-                        role: item.role,
-                        addr: parsed_addr,
-                        is_self: false,
-                        revoked: false,
-                    },
-                );
-            }
-        }
-        state.my_devices.insert(
-            my_device.to_hex(),
-            MyDeviceSummary {
-                device_hex: my_device.to_hex(),
-                device_fingerprint: my_device.fingerprint().short_hex(),
-                name: cert.name.clone(),
-                platform: cert.platform.clone(),
-                role: cert.role,
-                addr: Some(live.local_addr),
-                is_self: true,
-                revoked: false,
-            },
-        );
+        state.my_devices = next_my_devices_mem;
     }
-    let _ = live.persist_my_devices();
+    let _ = live.secrets.delete_secret(SECRET_SLOT_IDENTITY_ROOT);
 
     let _ = write_frame(
         &mut send,

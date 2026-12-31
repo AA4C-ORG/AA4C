@@ -38,7 +38,8 @@ pub use relay::{
 };
 pub use relay_tcp::{
     HandshakeContextProvider, MAX_TCP_FALLBACK_QUEUE_LEN, RELAY_TCP_ALPN, RelayTcpBridgeGuard,
-    RelayTcpFallbackServer, connect_via_relay_tcp_fallback, register_with_relay_via_tcp,
+    RelayTcpFallbackServer, connect_via_relay_tcp_fallback, register_voucher_with_relay_via_tcp,
+    register_with_relay_via_tcp,
 };
 pub use session::{
     LocalHandshakeContext, PeerConnection, PeerRelation, finish_gracefully, handshake_inbound,

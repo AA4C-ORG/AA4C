@@ -15,7 +15,7 @@ use aa4c_net::{
     RelayClientBridge, RelayPeerPush, RelayPolicyLimits, connect_direct_candidates,
     connect_via_relay_circuit, connect_via_relay_tcp_fallback, derive_voucher_digest,
     diagnose_connect_failure, finish_gracefully, handshake_outbound, hex_decode_exact, hex_encode,
-    read_frame, register_with_relay_via_tcp, write_frame,
+    read_frame, register_voucher_with_relay_via_tcp, register_with_relay_via_tcp, write_frame,
 };
 use aa4c_state::{
     ContactRecord, DiscoverySecret, InviteRecord, KnownRelayRecord, RelaySettings, ShareRecord,
@@ -1085,12 +1085,18 @@ impl LiveRuntime {
         Err(CommandError::new(code, kind.user_message_zh()).with_hint(kind.suggestion_zh()))
     }
 
-    /// 登记一张一次性链接担保许可到可用的中转站（若有），返回 `(control_addr, tcp_addr, relay_device_hex)`。
+    /// 登记一张一次性链接担保许可到可用的中转站（若有，优先 UDP，失败自动回退 TLS/TCP，3.3 P0），
+    /// 返回 `(control_addr, tcp_addr, relay_device_hex, transport_used)`。
     pub(crate) fn register_voucher_if_relay_available(
         &self,
         raw_token: &str,
         expires_at: u64,
-    ) -> (Option<String>, Option<String>, Option<String>) {
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<&'static str>,
+    ) {
         let digest_hex = hex_encode(&derive_voucher_digest(raw_token));
         let self_id = self.local_identity();
 
@@ -1100,42 +1106,83 @@ impl LiveRuntime {
             store.list_known_relays().unwrap_or_default()
         };
         if let Some(relay) = known.into_iter().find(|r| !r.is_social)
-            && let Some(ctrl_addr) = resolve_socket_addr(&relay.control_addr)
             && let Ok(handshake_ctx) = self.handshake_context()
         {
-            let ok = self.runtime.block_on(async {
-                let raw = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.endpoint.dial(ctrl_addr, relay.device),
-                )
-                .await
-                .ok()?
-                .ok()?;
-                let peer = handshake_outbound(raw, &handshake_ctx).await.ok()?;
-                let (mut send, mut recv) = peer.open_bi().await.ok()?;
-                write_frame(
-                    &mut send,
-                    &WireMessage::RelayVoucherRegister(RelayVoucherRegister {
-                        voucher_digest: digest_hex.clone(),
+            let ctrl_opt = resolve_socket_addr(&relay.control_addr);
+            let tcp_opt = relay
+                .tcp_fallback_addr
+                .as_deref()
+                .and_then(resolve_socket_addr);
+            let device_key = self.load_device_key().ok();
+
+            let transport_used = self.runtime.block_on(async {
+                if let Some(ctrl_addr) = ctrl_opt {
+                    let udp_timeout = if tcp_opt.is_some() {
+                        Duration::from_millis(700)
+                    } else {
+                        Duration::from_secs(2)
+                    };
+                    let udp_ok = async {
+                        let raw = tokio::time::timeout(
+                            udp_timeout,
+                            self.endpoint.dial(ctrl_addr, relay.device),
+                        )
+                        .await
+                        .ok()?
+                        .ok()?;
+                        let peer = handshake_outbound(raw, &handshake_ctx).await.ok()?;
+                        let (mut send, mut recv) = peer.open_bi().await.ok()?;
+                        write_frame(
+                            &mut send,
+                            &WireMessage::RelayVoucherRegister(RelayVoucherRegister {
+                                voucher_digest: digest_hex.clone(),
+                                expires_at,
+                                max_bytes: DEFAULT_VOUCHER_MAX_BYTES,
+                            }),
+                        )
+                        .await
+                        .ok()?;
+                        let reply =
+                            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+                                .await
+                                .ok()?
+                                .ok()?;
+                        finish_gracefully(&mut send, &mut recv).await;
+                        peer.close(b"done");
+                        matches!(reply, WireMessage::RelayVoucherAck(a) if a.ok).then_some(())
+                    }
+                    .await;
+                    if udp_ok.is_some() {
+                        return Some("udp");
+                    }
+                }
+
+                // 3.3 P0：发送机仅可通过 TLS/TCP 联络独立中转站时，复用极窄 TCP 回退通道完成担保登记。
+                if let (Some(tcp_addr), Some(ref dev_key)) = (tcp_opt, device_key)
+                    && register_voucher_with_relay_via_tcp(
+                        tcp_addr,
+                        relay.device,
+                        dev_key,
+                        &handshake_ctx,
+                        digest_hex.clone(),
                         expires_at,
-                        max_bytes: DEFAULT_VOUCHER_MAX_BYTES,
-                    }),
-                )
-                .await
-                .ok()?;
-                let reply = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut recv))
+                        DEFAULT_VOUCHER_MAX_BYTES,
+                    )
                     .await
-                    .ok()?
-                    .ok()?;
-                finish_gracefully(&mut send, &mut recv).await;
-                peer.close(b"done");
-                matches!(reply, WireMessage::RelayVoucherAck(a) if a.ok).then_some(())
+                    .is_ok()
+                {
+                    return Some("tcp_fallback");
+                }
+
+                None
             });
-            if ok.is_some() {
+
+            if let Some(transport) = transport_used {
                 return (
                     Some(relay.control_addr),
                     relay.tcp_fallback_addr,
                     Some(relay.device.to_hex()),
+                    Some(transport),
                 );
             }
         }
@@ -1160,11 +1207,12 @@ impl LiveRuntime {
                     Some(advertised_ctrl),
                     endpoints.tcp_fallback_addr,
                     Some(self_id.device.to_hex()),
+                    Some("local_relay"),
                 );
             }
         }
 
-        (None, None, None)
+        (None, None, None, None)
     }
 
     /// 创建一次性联系人邀请链接：`https://aa4c.com/i/#<载荷>`。
@@ -1182,24 +1230,25 @@ impl LiveRuntime {
         let token_hash_hex = hash_token_hex(&token);
         let id = format!("inv-{now}-{}", self.next_seq());
 
-        let (relay_control_addr, relay_tcp_addr, relay_device) =
+        let (relay_control_addr, relay_tcp_addr, relay_device, voucher_transport) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
         let direct_addrs = if include_direct_addr {
-            match self.advertise_addr() {
-                Some(addr) => vec![addr.to_string()],
-                None if relay_control_addr.is_none() => {
-                    return Err(CommandError::new(
-                        ErrorCode::Unreachable,
-                        "当前无可用局域网直连地址，且未连接任何自建中转站，无法生成可达的邀请链接",
-                    )
-                    .with_hint("请先连接局域网，或开启/接入自建中转站后再生成邀请链接"));
-                }
-                None => Vec::new(),
-            }
+            self.advertise_addr()
+                .map(|addr| vec![addr.to_string()])
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
+        if direct_addrs.is_empty() && relay_control_addr.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::Unreachable,
+                "当前既无可用直连地址，也未能向自建中转站登记担保凭证，无法生成可达的邀请链接",
+            )
+            .with_hint(
+                "请先开启/接入可达的自建中转站（UDP 或 TLS/TCP 回退），或允许包含局域网直连地址",
+            ));
+        }
         let reachability_warning = if relay_control_addr.is_none()
             && direct_addrs
                 .iter()
@@ -1252,6 +1301,7 @@ impl LiveRuntime {
             "link": link,
             "expires_at": expires_at,
             "has_relay_voucher": relay_control_addr.is_some(),
+            "voucher_transport": voucher_transport,
             "reachability_warning": reachability_warning,
         }))
     }
@@ -1492,24 +1542,23 @@ impl LiveRuntime {
         let token_hash_hex = hash_token_hex(&token);
         let id = format!("shr-{now}-{}", self.next_seq());
 
-        let (relay_control_addr, relay_tcp_addr, relay_device) =
+        let (relay_control_addr, relay_tcp_addr, relay_device, voucher_transport) =
             self.register_voucher_if_relay_available(&token, expires_at);
 
         let direct_addrs = if include_direct_addr {
-            match self.advertise_addr() {
-                Some(addr) => vec![addr.to_string()],
-                None if relay_control_addr.is_none() => {
-                    return Err(CommandError::new(
-                        ErrorCode::Unreachable,
-                        "当前无可用局域网直连地址，且未连接任何自建中转站，无法生成可达的一次性发送链接",
-                    )
-                    .with_hint("请先连接局域网，或开启/接入自建中转站后再生成发送链接"));
-                }
-                None => Vec::new(),
-            }
+            self.advertise_addr()
+                .map(|addr| vec![addr.to_string()])
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
+        if direct_addrs.is_empty() && relay_control_addr.is_none() {
+            return Err(CommandError::new(
+                ErrorCode::Unreachable,
+                "当前既无可用直连地址，也未能向自建中转站登记担保凭证，无法生成可达的一次性发送链接",
+            )
+            .with_hint("请先开启/接入可达的自建中转站（UDP 或 TLS/TCP 回退），或允许包含局域网直连地址"));
+        }
         let reachability_warning = if relay_control_addr.is_none()
             && direct_addrs
                 .iter()
@@ -1592,6 +1641,7 @@ impl LiveRuntime {
             "expires_at": expires_at,
             "total_bytes": verified_total_bytes,
             "has_relay_voucher": relay_control_addr.is_some(),
+            "voucher_transport": voucher_transport,
             "reachability_warning": reachability_warning,
             "warning": "一次性发送链接拿到即可取件（默认 1 次有效），请勿公开转发；发送设备须保持在线。",
         }))
@@ -1604,7 +1654,9 @@ impl LiveRuntime {
             .map_err(|e| CommandError::new(ErrorCode::Io, e.to_string()))?;
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         for rec in &mut list {
-            if state.delivered_unfinalized_shares.contains(&rec.id) {
+            if state.delivered_unfinalized_shares.contains(&rec.id)
+                || rec.state == ShareRedemptionState::DeliveredPendingFinalize
+            {
                 rec.state = ShareRedemptionState::DeliveredPendingFinalize;
                 rec.used = true;
             } else if rec.revoked {
@@ -2283,7 +2335,7 @@ pub(crate) async fn handle_inbound_contact_invite(
     );
 }
 
-/// 处理入站一次性发送链接兑现：`share.redeem` → 校验并排他预留 → 构造计划并完成传输 → 成功后才核销口令（P0-4）。
+/// 处理入站一次性发送链接兑现：`share.redeem` → 存储层单事务条件预留 → 构造计划并完成传输 → 成功后核销口令（3.2 P0）。
 pub(crate) async fn handle_inbound_share_redeem(
     live: Arc<LiveRuntime>,
     peer: &PeerConnection,
@@ -2293,27 +2345,19 @@ pub(crate) async fn handle_inbound_share_redeem(
 ) {
     let now = now_secs();
     let token_hash = hash_token_hex(&redeem.token);
+    let transfer_id = live.next_transfer_id();
 
-    // 1. 只读查有效记录，绝不在构造计划和传输完成前提前标 used=true；
-    // 同时拦截任何已交付待确认（DeliveredPendingFinalize）或内存中未完成落盘核销的记录（P0-05）。
-    let matched: Option<ShareRecord> = {
+    // 1. 存储层单事务条件预留（白名单仅允许 Available、未 used、未 revoked 且未过期，同时持久化 Reserved + delivery_id），
+    // 彻底杜绝重启后磁盘残留 Reserved 被误当可取或并发双取（3.2 P0）。
+    let reserved_record: Option<ShareRecord> = {
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        let list = store.list_shares().unwrap_or_default();
-        list.into_iter().find(|rec| {
-            rec.token_hash_hex == token_hash
-                && !rec.used
-                && !rec.revoked
-                && !matches!(
-                    rec.state,
-                    ShareRedemptionState::DeliveredPendingFinalize
-                        | ShareRedemptionState::Redeemed
-                        | ShareRedemptionState::Revoked
-                )
-                && rec.expires_at > now
-        })
+        store
+            .try_reserve_share(&token_hash, &transfer_id, now)
+            .ok()
+            .flatten()
     };
 
-    let Some(record) = matched else {
+    let Some(record) = reserved_record else {
         let _ = write_frame(
             &mut send,
             &WireMessage::ShareRedeemAck(ShareRedeemAck {
@@ -2322,7 +2366,8 @@ pub(crate) async fn handle_inbound_share_redeem(
                 entries: Vec::new(),
                 text_preview_bytes: None,
                 reason: Some(
-                    "share token is invalid, expired, revoked, or already used".to_string(),
+                    "share token is invalid, expired, revoked, already used, or awaiting verification"
+                        .to_string(),
                 ),
             }),
         )
@@ -2331,8 +2376,8 @@ pub(crate) async fn handle_inbound_share_redeem(
         return;
     };
 
-    // 2. 排他预留防并发双兑，并核查内存中的待核销保护集合（P0-05）。
-    let reserved = {
+    // 2. 内存并发保护与待核销保护集合双保险（若已在内存保护集合中，立即拒绝且不回滚）。
+    let in_flight_ok = {
         let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.delivered_unfinalized_shares.contains(&record.id) {
             false
@@ -2340,7 +2385,7 @@ pub(crate) async fn handle_inbound_share_redeem(
             state.in_flight_shares.insert(record.id.clone())
         }
     };
-    if !reserved {
+    if !in_flight_ok {
         let _ = write_frame(
             &mut send,
             &WireMessage::ShareRedeemAck(ShareRedeemAck {
@@ -2358,7 +2403,6 @@ pub(crate) async fn handle_inbound_share_redeem(
         return;
     }
 
-    let transfer_id = live.next_transfer_id();
     let plan = if !record.paths.is_empty() {
         let path_bufs: Vec<PathBuf> = record.paths.iter().map(PathBuf::from).collect();
         SendPlan::from_host_paths(transfer_id.clone(), &path_bufs).ok()
@@ -2369,6 +2413,10 @@ pub(crate) async fn handle_inbound_share_redeem(
     };
 
     let Some(mut plan) = plan else {
+        {
+            let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = store.rollback_share_reservation(&record.id, &transfer_id);
+        }
         live.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2392,6 +2440,10 @@ pub(crate) async fn handle_inbound_share_redeem(
     // P0-02：取件前严格校验磁盘源文件大小与 BLAKE3 是否与创建链接时确认的版本一致，防静默交付新内容。
     if let Err(err) = crate::runtime::verify_plan_fingerprints(&mut plan, &record.file_fingerprints)
     {
+        {
+            let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = store.rollback_share_reservation(&record.id, &transfer_id);
+        }
         live.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2408,43 +2460,6 @@ pub(crate) async fn handle_inbound_share_redeem(
                     "shared source files changed after link creation: {}",
                     err.message
                 )),
-            }),
-        )
-        .await;
-        finish_gracefully(&mut send, &mut recv).await;
-        return;
-    }
-
-    // 持久化记录已进入 Reserved 状态及本次交付任务 ID（P0-05）。
-    let persist_reserved_ok = {
-        let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        match store.list_shares() {
-            Ok(mut list) => {
-                for rec in &mut list {
-                    if rec.id == record.id {
-                        rec.state = ShareRedemptionState::Reserved;
-                        rec.last_delivery_id = Some(transfer_id.clone());
-                    }
-                }
-                store.save_shares(&list).is_ok()
-            }
-            Err(_) => false,
-        }
-    };
-    if !persist_reserved_ok {
-        live.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .in_flight_shares
-            .remove(&record.id);
-        let _ = write_frame(
-            &mut send,
-            &WireMessage::ShareRedeemAck(ShareRedeemAck {
-                ok: false,
-                sender_name: None,
-                entries: Vec::new(),
-                text_preview_bytes: None,
-                reason: Some("failed to persist share reservation before transfer".to_string()),
             }),
         )
         .await;
@@ -2471,23 +2486,19 @@ pub(crate) async fn handle_inbound_share_redeem(
     let transfer_res = send_transfer(peer, &plan, &cancel_rx, |_| {}).await;
 
     // 3. 只有传输完整校验成功后才正式核销一次性链接；
-    // 若已传输成功但落盘核销失败，严禁恢复为可取，立即锁定在 delivered_unfinalized_shares 并上报告警（P0-05）。
+    // 若已传输成功但落盘核销失败，磁盘上依然保留 Reserved（重启时自动升级为 DeliveredPendingFinalize 需核对），
+    // 内存同步锁定在 delivered_unfinalized_shares 并上报告警，绝不恢复为可取（3.2 P0）。
     if transfer_res.is_ok() {
-        let finalized = {
+        let finalized = if live
+            .fail_next_share_finalize
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            false
+        } else {
             let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-            match store.list_shares() {
-                Ok(mut list) => {
-                    for rec in &mut list {
-                        if rec.id == record.id {
-                            rec.used = true;
-                            rec.state = ShareRedemptionState::Redeemed;
-                            rec.last_delivery_id = Some(transfer_id.clone());
-                        }
-                    }
-                    store.save_shares(&list).is_ok()
-                }
-                Err(_) => false,
-            }
+            store
+                .finalize_share_redeemed(&record.id, &transfer_id)
+                .unwrap_or(false)
         };
         if !finalized {
             let mut state = live.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2500,22 +2511,16 @@ pub(crate) async fn handle_inbound_share_redeem(
                     "share_id": record.id,
                     "transfer_id": transfer_id,
                     "state": "delivered_pending_finalize",
-                    "notice_zh": "一次性取件文件已发给对方，但本地核销落盘失败；已锁定该链接防止重复取件。",
+                    "notice_zh": "一次性取件文件已发给对方，但本地核销落盘失败；已锁定该链接（重启后仍保持需核对）防止重复取件。",
                 }),
             );
             return;
         }
     } else {
-        // 传输未完成（中断/拒收/发送中文件被改写）：回滚持久化状态为 Available。
+        // 仅当明确未完成交付时才按当前 delivery_id 条件回滚为 Available；
+        // 若期间用户已撤销或回滚写盘失败，绝不覆盖撤销或强行放开。
         let store = live.store.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Ok(mut list) = store.list_shares() {
-            for rec in &mut list {
-                if rec.id == record.id && !rec.used && !rec.revoked {
-                    rec.state = ShareRedemptionState::Available;
-                }
-            }
-            let _ = store.save_shares(&list);
-        }
+        let _ = store.rollback_share_reservation(&record.id, &transfer_id);
     }
     live.state
         .lock()

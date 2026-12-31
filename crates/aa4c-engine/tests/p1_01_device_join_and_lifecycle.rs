@@ -514,7 +514,7 @@ fn legacy_v003_temp_data_dir_migration_handles_missing_clean_and_conflict() {
     );
     assert!(!copy_legacy_data_if_target_empty(&legacy, &target).unwrap());
 
-    // 2. 仅旧目录有数据：安全复制不删原件
+    // 2. 损坏的伪造 state.redb 必须被暂存完整性校验拦截，绝不污染目标目录。
     std::fs::create_dir_all(legacy.join("secrets")).unwrap();
     std::fs::write(legacy.join("state.redb"), b"fake-db-v003").unwrap();
     std::fs::write(legacy.join("secrets").join("device_key"), b"key").unwrap();
@@ -522,17 +522,22 @@ fn legacy_v003_temp_data_dir_migration_handles_missing_clean_and_conflict() {
         inspect_legacy_data_migration(&target, &legacy),
         LegacyDataMigrationStatus::LegacyOnly
     );
+    assert!(copy_legacy_data_if_target_empty(&legacy, &target).is_err());
+    assert!(!target.join("state.redb").exists());
+
+    // 3. 合法旧库：暂存校验通过后安全切换，原目录完整保留。
+    std::fs::remove_file(legacy.join("state.redb")).unwrap();
+    {
+        let _store = aa4c_state::StateStore::open(&legacy).unwrap();
+    }
     assert!(copy_legacy_data_if_target_empty(&legacy, &target).unwrap());
-    assert_eq!(
-        std::fs::read(target.join("state.redb")).unwrap(),
-        b"fake-db-v003"
-    );
+    assert!(target.join("state.redb").is_file());
     assert!(
         legacy.join("state.redb").is_file(),
         "legacy backup preserved"
     );
 
-    // 3. 新旧目录均有数据（冲突）：必须检测出 ConflictBothExist 且拒绝覆盖任一份身份！
+    // 4. 新旧目录均有数据（冲突）：必须检测出 ConflictBothExist 且拒绝覆盖任一份身份！
     std::fs::write(target.join("state.redb"), b"new-identity-db").unwrap();
     assert_eq!(
         inspect_legacy_data_migration(&target, &legacy),
