@@ -2,6 +2,40 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.7] - 2026-12-31（预览版）
+
+集中完成 `v0.0.5 + PR #17` 深度复核全部 4 项核心可靠性 P0、桌面与移动端交互一致性 P1，以及面向人和 AI Agent 的无副作用 CLI 契约与不可变发布摘要加固；无界面版外部依赖保持 **`91 / 130`**（零新增 crate），内置命令维持 **81 条**，全工作区自动化测试增至 **131 passed, 0 failed**。
+
+### 修复与增强
+
+- **身份迁移安全与入组/恢复原子提交（3.1 P0）**
+  - 全量只读扫描全部早期默认路径（`aa4c-home` / `aa4c-desktop-home` / `aa4c-data`），并将探测前移至任何建目录或打开 `state.redb` 之前；默认目录尚未建库但发现旧身份时拒绝静默创建陌生新身份（显式 `--home` 与 `--fresh-identity` 均受尊重）。
+  - 新增暂存校验迁移 `migrate_legacy_data_staged()` 与 `aa4c migrate --from <旧目录> [--to <新目录>] [--copy-inbox] [--json]`：检查活跃 IPC 防热拷贝、暂存库打开验证指纹一致、切换后完整保留原目录备份。
+  - 新增单笔 redb 强持久化事务 `StateStore::commit_identity_transition()`，重构 `device_join` 与 `me.recovery.restore` 为「先事务落盘并可回滚原根秘密 → 成功后切换内存 → 最后删除旧根」顺序，彻底杜绝故障时内存、私钥与磁盘分裂。
+- **一次性发送链接重启隔离（3.2 P0）**
+  - 重构 `handle_inbound_share_redeem` 使用存储层白名单单事务 `try_reserve_share()`（仅认 `Available`），并在启动打开数据库时自动执行 `reconcile_shares_on_startup()`，将任何崩溃或核销写盘失败遗留的 `Reserved` 隔离为 `DeliveredPendingFinalize`（「结果未知，需核对」），绝不在重启后重复交付；修复 `list_shares()` 将隔离态误报为 `Redeemed` 的展示问题。
+- **独立发送机仅 TCP 回退中转担保与 QUIC 关闭原因透传（3.3 P0）**
+  - `aa4c-net` 新增 `register_voucher_with_relay_via_tcp()`，使 `share.create`、`contacts.invite.create`、`devices.join.code` 在发送机仅可通过 TLS/TCP 联络独立中转站时自动经 TCP 回退完成担保登记并回报 `voucher_transport`；无直连且无担保时直接返回 `Unreachable`，杜绝生成死链接。
+  - 修复 `aa4c-net` 中 `write_frame` / `read_frame` 在 `quinn` `ConnectionLost` 时丢失底层 `ApplicationClosed` 关闭原因（如 `auth rejected`）的跨平台竞态。
+- **发送中文件改写队列状态同步（3.4 P0）**
+  - `SourceChanged` 分支同步将队列标记为 `needs_reconfirm`、持久化并发布事件，且全部分支严守不覆盖用户已取消（`cancelled`）终态。
+- **桌面与移动端目标及预览一致性（3.6 P1）**
+  - 桌面端「我的设备」列表选中接收人与 SSH/远程桌面快捷按钮（及 `aa4c ssh-config`）全程透传稳定 `my:<device_hex>`，解决同名设备点击第二台无法发送的问题；手动输入歧义名仍保持拦截。
+  - Android（Compose）与 iOS（SwiftUI）在外部链接到达或输入变更时立即作废旧预览、按递增请求序号丢弃过期异步返回，并在确认前双重校验 `preview.link == 当前输入`。
+- **无副作用 CLI 契约、引擎层强制只读 MCP 与发布流加固（3.5 P1）**
+  - 新增零副作用 `aa4c --help` / `help [subcmd]` / `--version` / `version --json`（编译期注入 `git commit`、`target`、`channel`、`command_count`、`registry_blake3`）、离线 `aa4c doctor --json`（区分 `not_running` / `resident_loopback_only` / `resident_external_listener`、PATH 冲突与旧目录探测）、`aa4c commands --id <id> --json`；统一 `--json` 参数错误输出与退出码；`aa4c send` 新增 `--no-wait` 与 `--timeout-secs`（超时返回任务 ID、实际状态与安全轮询命令，不引导自动重投）。
+  - 新增引擎层强制执行的 `aa4c mcp --read-only`（`CallerContext` 强锁 `max_tier = Tier::Read`）、只打印不改外部配置的 `aa4c mcp config --client <codex|claude>`，并在 `aa4c://session` 补充宿主引擎回环/对外监听模式与切换提示。
+  - 加固 `.github/workflows/release.yml`（注入 `AA4C_GIT_COMMIT`；GitHub API 缺失 `digest` 时自动下载资产重算 SHA-256，绝不仅按体积放行）；对齐 `book/src/security.md` 插件内存上限为 `16 MiB` 并同步 `README.md` 与 `book/src/surfaces/cli.md`。
+  - 同步桌面/CLI/Android/iOS 版本号与构建号为 `0.0.7`（`7`）。
+
+### 工程与质量指标
+
+- `aa4c` 无界面版运行时外部依赖：**91 / 130** 个唯一 crate（零新增外部依赖）
+- 注册表命令：**81 条**内置命令 + 动态 `plugin.<id>.<name>` 命令，全量通过 `xtask` 五项门禁
+- 自动化测试：**131 passed, 0 failed, 1 ignored**，三平台 CI（Linux / macOS / Windows）与 iOS Swift 6 冒烟/类型检查全绿
+
+---
+
 ## [v0.0.6] - 2026-12-31（预览版）
 
 集中收口全部纯代码侧 P1 评审项（**P1-01 / P1-03 / P1-04 / P1-05**），补齐三端「加入我的设备」完整向导、多主设备 2-of-N 联签与恢复码恢复、发现信标防伪装、相册同步分层到达确认、大目录按编码字节数分页与断点续传，以及人 / CLI / MCP 能力边界与送达证据统一；全仓内置命令由 73 条扩展至 **81 条**，零新增外部依赖（`91 / 130`）。
