@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aa4c"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-engine",
  "aa4c-state",
@@ -15,7 +15,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-desktop"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-engine",
  "aa4c-id",
@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-engine"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-files",
  "aa4c-id",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-files"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-id",
  "aa4c-net",
@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-id"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-types",
  "blake3",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-mobile"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-engine",
  "aa4c-types",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-net"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-id",
  "aa4c-state",
@@ -110,7 +110,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-plugins"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-types",
  "serde",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-state"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-id",
  "aa4c-types",
@@ -139,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-types"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde",
  "serde_json",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "aa4c-wire"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "aa4c-types",
  "serde",
@@ -5114,7 +5114,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "serde_json",
 ]
