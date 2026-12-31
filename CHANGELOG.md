@@ -2,6 +2,43 @@
 
 本文件记录 AA4C 的重要版本变更。版本号遵循语义化版本（SemVer）；`v0.0.x` 系列为早期开发者预览版。
 
+## [v0.0.6] - 2026-12-31（预览版）
+
+集中收口全部纯代码侧 P1 评审项（**P1-01 / P1-03 / P1-04 / P1-05**），补齐三端「加入我的设备」完整向导、多主设备 2-of-N 联签与恢复码恢复、发现信标防伪装、相册同步分层到达确认、大目录按编码字节数分页与断点续传，以及人 / CLI / MCP 能力边界与送达证据统一；全仓内置命令由 73 条扩展至 **81 条**，零新增外部依赖（`91 / 130`）。
+
+### 新增与增强
+
+- **自有设备端到端入组、多主二次验证、发现加固与旧目录迁移保护（P1-01）**
+  - 新增 8 条内置命令（73 → **81 条**）：`devices.join.code`、`devices.join.preview`、`devices.join.approve`、`devices.join.pending`、`devices.join.confirm`、`devices.primary.promote`、`devices.primary.cosign`、`me.recovery.restore`；线路协议新增 `device.join.offer`、`device.join.ack`、`identity.sync`。
+  - 两台全新设备经 5 分钟单次 `aa4c://join#...` 加入码（内存仅存口令哈希）与双端对称 6 位核对码人工确认即可入组，主设备签发独立普通设备证书（不复制私钥），同意后原子切身份并擦除临时旧根。
+  - 落地 [ADR 0021](docs/adr/0021-primary-devices-and-two-step-trust.md) 单主升主与 ≥ 2 台主设备时的 2-of-N 联签及离线恢复码整机恢复；吊销设备立即终止未发队列、断开活跃隧道并广播 `identity.sync`。
+  - 加固局域网私密信标成员核验（未加入或已吊销设备绝不进入受信 `my_device` 列表）；`status.show` 显式上报 `legacy_data_migration`（`none` / `legacy_only` / `conflict_both_exist`），双边冲突绝不覆盖任一份身份。
+  - 桌面（egui）、Android（Compose）、iOS（SwiftUI）同步补齐生成加入码、离线预览→异步批准与「收到的」页待确认入组卡片；移除主仓已被独立官网仓 `AA4C-ORG/aa4c.com` 取代的旧 `website/` 目录。
+- **同步调用完成与文件安全到达分层报告（P1-03）**
+  - `ingest_camera_uploads` 输出逐文件 `CameraUploadFailure` 诊断（空/损坏媒体、权限、非法文件名、符号链接），不阻断健康照片、保留原件且重试按 BLAKE3 去重零重复导入。
+  - `folders.sync` 新增可选 `required_peers`（如指定家里常开 NAS），基于对端实际拉取并经 BLAKE3 校验后回传的 `holders` 精确计算 5 态 `delivery_status`（`idle` / `waiting_peer` / `partial` / `rejected` / `confirmed`），并持久化最近同步状态与 `last_confirmed_at` 于 `spaces.list`。
+  - Android `CameraUploadWorker` 与 iOS `Aa4cEngineController.syncActiveSpacesDetailed` 严格遵循引擎 `delivery_status`，目标离线或部分未确认时退避重试，绝不把本地调度成功误报为备份完成。
+- **大目录按实际编码字节数分页与断点继续（P1-04）**
+  - 扩展 `SpaceIndex` 快照/分页/游标字段并新增 `SpaceIndexPageAck`（`space.index.page_ack`），经 `Hello` 协商 `space-sync-paged`。
+  - 按真实编码字节预算（默认 512 KiB，严格 ≤ 1 MiB 控制帧上限）自动切页，并将每页对 `redb` 的全表扫描优化为精准点查；覆盖 9,999 / 10,000 / 10,001 条及远少于 10,000 条但超过 1 MiB 的中文长路径集合。
+  - 持久化 `SpaceSyncCheckpoint` 支持中途断线后从断点跳过已落盘页续传；对不支持分页的旧节点在超限时明确返回 `unsupported`，严禁静默截断。
+- **人 / CLI / MCP 能力清单、累计字节预算与送达证据统一（P1-05）**
+  - MCP `tools/list` 同步按 `--allow-share`、`--allow-tunnel`、`--allow-trust` 精准过滤，为每个工具附带 `annotations`（`aa4c_tier` / `aa4c_human_step` / `aa4c_callable_directly`）及人工确认提示，新增只读资源 `aa4c://session` 展示当前会话能力边界与累计用量。
+  - 强制执行跨调用累计 `--max-session-send-bytes`（新会话归零）；三平台（含 Windows）在 `GrantedRoot::open_read` 统一对目录返回明确 `unsupported`；受限根 `share.create` 明确告知仅支持纯文字链接；`send.files`/`send.text`/`send.queue` 返回 `delivered: false`，`transfers.show` 完成后才返回 `delivered: true` 与 `delivery_evidence`。
+  - 同步 Android `build.gradle.kts` 与 iOS `App`/`ShareExtension` `Info.plist` 版本号为 `0.0.6`（构建号 `6`）。
+
+### 工程与质量指标
+
+- `aa4c` 无界面版运行时外部依赖：**91 / 130** 个唯一 crate（零新增外部依赖）
+- 注册表命令：**81 条**内置命令 + 动态 `plugin.<id>.<name>` 命令，全量通过 `panic_hunt` 与 `xtask commands`
+- 自动化测试：**121 passed, 0 failed**（60 个测试集），三平台 CI（Linux / macOS / Windows）与 iOS Swift 6 / Android 双 ABI FFI 编译全绿
+
+### 已知待验项（预览版范围）
+
+- 跨物理主机与运营商 NAT 下的公网 UDP/TCP 中转实测、物理手机/电脑双端真机互传联调、Android/iOS 正式签名包分发及国内应用商店合规调研（#17）仍待下一阶段现场验收。
+
+---
+
 ## [v0.0.5] - 2026-12-30（预览版）
 
 基于 `v0.0.4` 全项目回归评审，集中修复 7 项数据正确性、身份唯一性、客户端交互、中转跨主机与常驻生命周期 P0 问题，并加固不可变发布流程与移动端版本一致性。
