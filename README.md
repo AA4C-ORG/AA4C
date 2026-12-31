@@ -4,7 +4,7 @@
 
 AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与设备互联工具，为人和 AI agent 同时设计：
 不需要账号，没有官方服务器。设备之间优先直连；直连不通时，只经你自己选择的中转站转发端到端加密的数据。
-全部功能都通过命令行与 MCP 开放；在你信任的设备之间，agent 不用先配置就能收发文件、操作另一台设备。
+命令行与 MCP 覆盖核心收发与查询能力；Agent 只在当前会话显式授权的设备和目录范围内动手，所有信任变更（加联系人、入组/吊销设备、发布服务）始终由本人确认。
 
 [![Release: v0.0.6 preview](https://img.shields.io/badge/release-v0.0.6--preview-blue)](CHANGELOG.md)
 [![Engine: Rust](https://img.shields.io/badge/engine-Rust-b7410e)](book/src/architecture/overview.md)
@@ -42,7 +42,29 @@ AA4C（AA连接，AA for Connection）是一个开源的点对点文件互传与
 
 ## 快速开始（v0.0.6 预览版）
 
-需要 Rust 1.88+（或直接从 [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的 `v0.0.6` 预编译二进制，或用 Docker 一键跑起中转站）：
+### 一句话交给有本机终端能力的 Agent 安装
+
+> 请从 `AA4C-ORG/AA4C` 的官方 GitHub Release 为当前用户安装 AA4C CLI `v0.0.6` 预览版，自动匹配系统和架构，与 `https://aa4c.com/releases/v0.0.6.json` 核对 SHA-256，已有版本或校验不符就停，安装后用 `aa4c version --json` 与 `aa4c doctor --json` 做无副作用验证并告诉我路径，不启动服务、不改我的 MCP 配置。
+
+### 手动或 Cargo 安装与无副作用验证
+
+需要 Rust 1.88+（或直接从 [aa4c.com/download](https://aa4c.com/download/) / [GitHub Releases](https://github.com/AA4C-ORG/AA4C/releases) 下载对应平台的预编译二进制并核对 SHA-256，或用 Docker 一键跑起中转站）：
+
+```bash
+# 方式 A：通过 Cargo 安装固定标签的无界面版 CLI（含 MCP 入口）
+cargo install --git https://github.com/AA4C-ORG/AA4C.git --tag v0.0.6 --locked aa4c
+
+# 无副作用安装自检（退出 0，不建库、不生成身份、不监听端口）
+aa4c version --json
+aa4c doctor --json
+aa4c commands --json
+
+# 只打印最小只读 MCP 接入命令（绝不自动修改客户端配置文件）
+aa4c mcp config --client codex
+aa4c mcp config --client claude
+```
+
+### 从源码运行与常用命令
 
 ```bash
 # 查看全部已注册命令与完整参数 Schema（81 条命令）
@@ -60,7 +82,8 @@ cargo run -p aa4c -- run inbox.list --params '{}' --json
 cargo run -p aa4c -- run contacts.list --params '{}' --json
 cargo run -p aa4c -- run devices.list --params '{}' --json
 
-# 启动 MCP 服务（使用 $HOME 避免 zsh 下等号后 ~ 不展开；优先先使用独立测试目录，trust 命令默认隐藏）
+# 启动引擎层强制只读 MCP 服务（只暴露 read 级命令），或按需显式授权测试目录
+cargo run -p aa4c -- mcp --home ./my-node --read-only
 cargo run -p aa4c -- mcp --home ./my-node --read-root "docs=$HOME/Documents"
 
 # 启动 egui 桌面版外壳（支持无窗口离屏导出四页 PNG：--screenshot <dir>）

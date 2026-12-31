@@ -36,6 +36,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binaries
+        env:
+          AA4C_GIT_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked -p aa4c -p aa4c-desktop
       - name: Package archives (Unix)
         if: runner.os != 'Windows'
@@ -116,31 +118,59 @@ jobs:
           PY
 
           # 2. 精确区分 Release 不存在（404）与网络/权限故障（非 404 立刻失败）。
+          # 若同标签已存在（无论是已公开或上次中断遗留的草稿），绝不覆盖资产，必须逐件校验大小与 SHA-256 摘要
+          # （当 GitHub API 未返回 digest 时自动下载资产重算 SHA-256，绝不退化为仅按体积放行）。
+          cat <<'PY' > /tmp/verify_release_assets.py
+          import hashlib, json, subprocess, sys, tempfile
+          from pathlib import Path
+
+          expected = json.loads(Path("/tmp/expected_assets.json").read_text(encoding="utf-8"))
+          rel = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          tag = sys.argv[2]
+          repo = sys.argv[3]
+          actual = {a["name"]: {"size": a["size"], "digest": a.get("digest")} for a in rel.get("assets", [])}
+          if set(actual.keys()) != set(expected.keys()):
+              print(
+                  f"ERROR: asset set mismatch: {sorted(actual.keys())} != {sorted(expected.keys())}",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          with tempfile.TemporaryDirectory() as td:
+              for name, exp in expected.items():
+                  got = actual[name]
+                  if got["size"] != exp["size"]:
+                      print(f"ERROR: size mismatch for {name}: {got['size']} != {exp['size']}", file=sys.stderr)
+                      sys.exit(1)
+                  digest = got.get("digest")
+                  if not digest:
+                      # API 缺摘要时回退下载并本地重算 SHA-256，严禁仅靠大小放行。
+                      subprocess.run(
+                          ["gh", "release", "download", tag, "--repo", repo, "--pattern", name, "--dir", td, "--clobber"],
+                          check=True,
+                      )
+                      calc = hashlib.sha256((Path(td) / name).read_bytes()).hexdigest()
+                      digest = f"sha256:{calc}"
+                  if digest != exp["digest"]:
+                      print(f"ERROR: digest mismatch for {name}: {digest} != {exp['digest']}", file=sys.stderr)
+                      sys.exit(1)
+          print(f"Verified {len(expected)}/{len(expected)} assets (name, size, SHA-256 digest).")
+          PY
+
           set +e
           VIEW_OUT=$(gh api "repos/${REPO}/releases/tags/${TAG}" 2>&1)
           VIEW_RC=$?
           set -e
 
           if [[ $VIEW_RC -eq 0 ]]; then
-            # 已存在同标签公开 Release：严禁使用 --clobber 覆盖！逐件校验摘要，完全一致幂等退出，任何差异立即报错。
             echo "$VIEW_OUT" > /tmp/existing_release.json
-            python3 - <<'PY'
-          import json, sys
-          expected = json.loads(open("/tmp/expected_assets.json").read())
-          rel = json.loads(open("/tmp/existing_release.json").read())
-          if rel.get("draft"):
-              sys.exit(2)
-          actual = {a["name"]: {"size": a["size"], "digest": a.get("digest")} for a in rel.get("assets", [])}
-          if len(actual) != len(expected):
-              print(f"ERROR: published release already exists with {len(actual)} assets != expected {len(expected)}; bump version instead of mutating tag", file=sys.stderr)
-              sys.exit(1)
-          for name, exp in expected.items():
-              got = actual.get(name)
-              if not got or got["size"] != exp["size"] or (got["digest"] and got["digest"] != exp["digest"]):
-                  print(f"ERROR: published asset {name} differs from current build ({got} != {exp}); bump version instead of clobbering", file=sys.stderr)
-                  sys.exit(1)
-          print("Published release already exists with identical assets; exiting idempotently.")
-          PY
+            python3 /tmp/verify_release_assets.py /tmp/existing_release.json "$TAG" "$REPO"
+            IS_DRAFT=$(python3 -c 'import json; print("true" if json.loads(open("/tmp/existing_release.json").read()).get("draft") else "false")')
+            if [[ "$IS_DRAFT" == "true" ]]; then
+              gh release edit "$TAG" --repo "$REPO" --draft=false
+              echo "Verified existing draft release and published atomically."
+            else
+              echo "Published release already exists with identical verified assets; exiting idempotently."
+            fi
             exit 0
           elif ! echo "$VIEW_OUT" | grep -q "HTTP 404"; then
             echo "ERROR: failed to query existing release (non-404): $VIEW_OUT" >&2
@@ -154,20 +184,8 @@ jobs:
           fi
           gh release create "$TAG" --repo "$REPO" --draft "${PRERELEASE_FLAG[@]}" --title "AA4C $TAG" --generate-notes artifacts/*
 
-          # 4. 校验草稿上的 6 件资产名称、大小与摘要全部匹配后再公开。
+          # 4. 校验草稿上的 6 件资产名称、大小与 SHA-256 摘要全部匹配后再公开。
           gh release view "$TAG" --repo "$REPO" --json assets > /tmp/draft_release.json
-          python3 - <<'PY'
-          import json, sys
-          expected = json.loads(open("/tmp/expected_assets.json").read())
-          rel = json.loads(open("/tmp/draft_release.json").read())
-          actual = {a["name"]: {"size": a["size"], "digest": a.get("digest")} for a in rel.get("assets", [])}
-          assert set(actual.keys()) == set(expected.keys()), f"asset set mismatch: {actual.keys()} vs {expected.keys()}"
-          for name, exp in expected.items():
-              got = actual[name]
-              assert got["size"] == exp["size"], f"size mismatch for {name}: {got} vs {exp}"
-              if got["digest"]:
-                  assert got["digest"] == exp["digest"], f"digest mismatch for {name}: {got} vs {exp}"
-          print("Draft release verified (6/6 assets match expected size & digest).")
-          PY
+          python3 /tmp/verify_release_assets.py /tmp/draft_release.json "$TAG" "$REPO"
 
           gh release edit "$TAG" --repo "$REPO" --draft=false
