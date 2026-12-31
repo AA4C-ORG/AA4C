@@ -39,34 +39,65 @@ jobs:
         env:
           AA4C_GIT_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked -p aa4c -p aa4c-desktop
-      - name: Package archives (Unix)
+      - name: Package bundle and standalone CLI archives (Unix)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
-          STAGE="aa4c-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}" dist
-          cp "target/release/aa4c" "${STAGE}/"
-          cp "target/release/aa4c-desktop" "${STAGE}/"
-          cp LICENSE README.md CHANGELOG.md "${STAGE}/"
-          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
-          (cd dist && shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
-      - name: Package archives (Windows)
+          BUNDLE_STAGE="aa4c-${TAG}-${{ matrix.target }}"
+          CLI_STAGE="aa4c-cli-${TAG}-${{ matrix.target }}"
+          mkdir -p "${BUNDLE_STAGE}" "${CLI_STAGE}" dist
+
+          # 桌面组合包（含 aa4c + aa4c-desktop + 许可与文档）
+          cp "target/release/aa4c" "${BUNDLE_STAGE}/"
+          cp "target/release/aa4c-desktop" "${BUNDLE_STAGE}/"
+          cp LICENSE README.md CHANGELOG.md "${BUNDLE_STAGE}/"
+
+          # 独立 CLI 包（复用同一批编译的 aa4c 二进制，瘦身约 60%~66%）
+          cp "target/release/aa4c" "${CLI_STAGE}/"
+          cp LICENSE README.md CHANGELOG.md "${CLI_STAGE}/"
+          cmp -s "${BUNDLE_STAGE}/aa4c" "${CLI_STAGE}/aa4c"
+
+          tar -czf "dist/${BUNDLE_STAGE}.tar.gz" "${BUNDLE_STAGE}"
+          tar -czf "dist/${CLI_STAGE}.tar.gz" "${CLI_STAGE}"
+          (
+            cd dist
+            shasum -a 256 "${BUNDLE_STAGE}.tar.gz" > "${BUNDLE_STAGE}.tar.gz.sha256"
+            shasum -a 256 "${CLI_STAGE}.tar.gz" > "${CLI_STAGE}.tar.gz.sha256"
+          )
+      - name: Package bundle and standalone CLI archives (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
-          $stage = "aa4c-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
-          Copy-Item "target/release/aa4c.exe" "$stage/"
-          Copy-Item "target/release/aa4c-desktop.exe" "$stage/"
-          Copy-Item "LICENSE", "README.md", "CHANGELOG.md" "$stage/"
-          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
-          $hash = (Get-FileHash "dist/$stage.zip" -Algorithm SHA256).Hash.ToLower()
+          $bundleStage = "aa4c-$tag-${{ matrix.target }}"
+          $cliStage = "aa4c-cli-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $bundleStage, $cliStage, "dist" | Out-Null
+
+          # 桌面组合包
+          Copy-Item "target/release/aa4c.exe" "$bundleStage/"
+          Copy-Item "target/release/aa4c-desktop.exe" "$bundleStage/"
+          Copy-Item "LICENSE", "README.md", "CHANGELOG.md" "$bundleStage/"
+
+          # 独立 CLI 包（与组合包内 aa4c.exe 逐字节一致）
+          Copy-Item "target/release/aa4c.exe" "$cliStage/"
+          Copy-Item "LICENSE", "README.md", "CHANGELOG.md" "$cliStage/"
+          $h1 = (Get-FileHash "$bundleStage/aa4c.exe" -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash "$cliStage/aa4c.exe" -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) { throw "standalone CLI binary hash mismatch" }
+
+          Compress-Archive -Path $bundleStage -DestinationPath "dist/$bundleStage.zip" -Force
+          Compress-Archive -Path $cliStage -DestinationPath "dist/$cliStage.zip" -Force
+
           # 统一输出 LF 行尾（无 BOM），保证 macOS/Linux `shasum -a 256 -c` 直接通过。
           $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path "dist") "$stage.zip.sha256"), "$hash  $stage.zip`n", $utf8NoBom)
+          $distDir = (Resolve-Path "dist").Path
+          foreach ($name in @("$bundleStage.zip", "$cliStage.zip")) {
+            $hash = (Get-FileHash (Join-Path $distDir $name) -Algorithm SHA256).Hash.ToLower()
+            [System.IO.File]::WriteAllText((Join-Path $distDir "$name.sha256"), "$hash  $name`n", $utf8NoBom)
+          }
       - name: Upload staging artifact
         uses: actions/upload-artifact@v4
         with:
@@ -75,27 +106,62 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish release
+    name: publish release (GitHub + dl.aa4c.com)
     needs: build
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - name: Verify all 6 assets and SHA-256 checksums (LF)
+      - name: Verify 12 archives, build signed manifest.json and channel pointer
         shell: bash
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          cd artifacts
-          ls -la
-          test "$(ls -1 | wc -l)" -eq 6
-          for sum in *.sha256; do
-            shasum -a 256 -c "$sum"
-          done
-      - name: Publish GitHub Release immutably (draft -> verify -> publish)
+          if [[ -z "${RELEASE_SIGNING_KEY}" ]]; then
+            echo "ERROR: RELEASE_SIGNING_KEY secret is required for signed releases" >&2
+            exit 1
+          fi
+          TAG="${GITHUB_REF_NAME}"
+          CHANNEL="stable"
+          if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
+            CHANNEL="preview"
+          fi
+          COMMIT_TS="$(git show -s --format=%cI "${GITHUB_SHA}")"
+
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "${RELEASE_SIGNING_KEY//$'\r'/}" > "$KEY_FILE"
+
+          python3 scripts/release/build_manifest.py \
+            --artifacts-dir artifacts \
+            --tag "$TAG" \
+            --commit "${GITHUB_SHA}" \
+            --channel "$CHANNEL" \
+            --allowed-signers keys/release-signing.pub \
+            --signing-key "$KEY_FILE" \
+            --channel-out-dir channel-meta \
+            --published-at "$COMMIT_TS"
+
+          rm -f "$KEY_FILE"
+          echo "RELEASE_CHANNEL=${CHANNEL}" >> "$GITHUB_ENV"
+
+          # 校验最终 14 件发布资产（3 桌面组合包 + 3 独立 CLI 包 + 6 份 .sha256 + manifest.json + manifest.json.sig）
+          (
+            cd artifacts
+            ls -la
+            test "$(ls -1 | wc -l)" -eq 14
+            for sum in *.sha256; do
+              shasum -a 256 -c "$sum"
+            done
+          )
+      - name: Publish GitHub Release immutably (draft -> verify 14/14 -> publish)
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -104,7 +170,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           REPO="${GITHUB_REPOSITORY}"
 
-          # 1. 计算本地 6 件资产的预期名称、大小与 sha256 摘要，杜绝静默缺件或漂移。
+          # 1. 计算本地 14 件资产的预期名称、大小与 sha256 摘要，杜绝静默缺件或漂移。
           python3 - <<'PY' > /tmp/expected_assets.json
           import hashlib, json
           from pathlib import Path
@@ -113,13 +179,11 @@ jobs:
               if p.is_file():
                   h = hashlib.sha256(p.read_bytes()).hexdigest()
                   items[p.name] = {"size": p.stat().st_size, "digest": f"sha256:{h}"}
-          assert len(items) == 6, f"expected 6 assets, got {len(items)}"
+          assert len(items) == 14, f"expected 14 assets, got {len(items)}"
           print(json.dumps(items, sort_keys=True))
           PY
 
-          # 2. 精确区分 Release 不存在（404）与网络/权限故障（非 404 立刻失败）。
-          # 若同标签已存在（无论是已公开或上次中断遗留的草稿），绝不覆盖资产，必须逐件校验大小与 SHA-256 摘要
-          # （当 GitHub API 未返回 digest 时自动下载资产重算 SHA-256，绝不退化为仅按体积放行）。
+          # 2. 校验目标 Release 上全部 14 件资产名称、大小与 SHA-256（缺 digest 时回退下载重算）。
           cat <<'PY' > /tmp/verify_release_assets.py
           import hashlib, json, subprocess, sys, tempfile
           from pathlib import Path
@@ -143,7 +207,6 @@ jobs:
                       sys.exit(1)
                   digest = got.get("digest")
                   if not digest:
-                      # API 缺摘要时回退下载并本地重算 SHA-256，严禁仅靠大小放行。
                       subprocess.run(
                           ["gh", "release", "download", tag, "--repo", repo, "--pattern", name, "--dir", td, "--clobber"],
                           check=True,
@@ -169,23 +232,34 @@ jobs:
               gh release edit "$TAG" --repo "$REPO" --draft=false
               echo "Verified existing draft release and published atomically."
             else
-              echo "Published release already exists with identical verified assets; exiting idempotently."
+              echo "Published GitHub release already exists with identical verified assets; continuing to R2 sync."
             fi
-            exit 0
           elif ! echo "$VIEW_OUT" | grep -q "HTTP 404"; then
             echo "ERROR: failed to query existing release (non-404): $VIEW_OUT" >&2
             exit 1
+          else
+            PRERELEASE_FLAG=()
+            if [[ "${RELEASE_CHANNEL}" == "preview" ]]; then
+              PRERELEASE_FLAG+=(--prerelease)
+            fi
+            gh release create "$TAG" --repo "$REPO" --draft "${PRERELEASE_FLAG[@]}" --title "AA4C $TAG" --generate-notes artifacts/*
+            gh release view "$TAG" --repo "$REPO" --json assets > /tmp/draft_release.json
+            python3 /tmp/verify_release_assets.py /tmp/draft_release.json "$TAG" "$REPO"
+            gh release edit "$TAG" --repo "$REPO" --draft=false
           fi
-
-          # 3. 先以草稿创建 Release 并上传全部 6 件资产，核对通过后再原子公开（绝不半途暴露残缺资产）。
-          PRERELEASE_FLAG=()
-          if [[ "$TAG" == v0.* || "$TAG" == *-* ]]; then
-            PRERELEASE_FLAG+=(--prerelease)
-          fi
-          gh release create "$TAG" --repo "$REPO" --draft "${PRERELEASE_FLAG[@]}" --title "AA4C $TAG" --generate-notes artifacts/*
-
-          # 4. 校验草稿上的 6 件资产名称、大小与 SHA-256 摘要全部匹配后再公开。
-          gh release view "$TAG" --repo "$REPO" --json assets > /tmp/draft_release.json
-          python3 /tmp/verify_release_assets.py /tmp/draft_release.json "$TAG" "$REPO"
-
-          gh release edit "$TAG" --repo "$REPO" --draft=false
+      - name: Sync verified 14 assets to Cloudflare R2 (dl.aa4c.com) and flip channel pointer atomically
+        shell: bash
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release/publish_r2.py \
+            --artifacts-dir artifacts \
+            --channel-dir channel-meta \
+            --allowed-signers keys/release-signing.pub \
+            --tag "${GITHUB_REF_NAME}" \
+            --channel "${RELEASE_CHANNEL}" \
+            --bucket aa4c-releases \
+            --public-base-url https://dl.aa4c.com
